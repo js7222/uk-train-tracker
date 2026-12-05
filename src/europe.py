@@ -123,10 +123,11 @@ def _title(name: str) -> str:
     return " ".join(out)
 
 
-def _get_json(url: str, label: str, headers: dict | None = None):
+def _get_json(url: str, label: str, headers: dict | None = None,
+              timeout: float | None = None):
     req = urllib.request.Request(url, headers=headers or {"User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        with urllib.request.urlopen(req, timeout=TIMEOUT if timeout is None else timeout) as resp:
             body = resp.read().decode()
             if not body.strip():
                 # ViaggiaTreno answers 204 No Content for a train/origin
@@ -253,8 +254,11 @@ class ItalyProvider:
         if len(parts) != 4 or parts[0] != "IT":
             raise RuntimeError(f"Unrecognised Italian service id: {service_id}")
         _, origin, number, ts = parts
+        # Firm 15s timeout (not the shared 20s): the Track flow waits
+        # on this call for the route, and a slow ViaggiaTreno must
+        # degrade to a fast clear error, never hang the route for 60s+.
         data = _get_json(f"{self.base}/andamentoTreno/{origin}/{number}/{ts}",
-                         self.label, headers={"User-Agent": UA_IT})
+                         self.label, headers={"User-Agent": UA_IT}, timeout=15)
         points = []
         for stop in data.get("fermate") or []:
             sched_ms = stop.get("programmata") or stop.get("partenza_teorica") or stop.get("arrivo_teorico")

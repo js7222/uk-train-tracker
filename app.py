@@ -786,7 +786,11 @@ let trackLayerGroup = null;
 let trackCurrent = null;   // {country, serviceId}
 let trackRouteKey = null;  // route key the map was last fitted to
 let trackView = 'map';     // 'map' or 'line'
-let trackData = null;      // last /api/nearby response {tracked, others}
+let trackData = null;      // last route load {tracked, others}
+// Sequence guard for background /api/nearby loads: only the latest
+// one may touch the list or the map, so a slow reply for a previous
+// train (or an earlier refresh) can never overwrite the current one.
+let nearbySeq = 0;
 let showOthers = true;    // "Show other trains" toggle
 let showStations = true;  // "Show stations" toggle
 let trackSearchStation = null;  // {country, key, name} from station search / dot
@@ -818,7 +822,13 @@ function setTrackView(view) {
   if (!trackData) { updateHash(); return; }
   if (view === 'map') {
     renderTrackMap(trackData.tracked, false, trackData.others || []);
-    if (trackMap) setTimeout(() => trackMap.invalidateSize(), 50);
+    if (trackMap) {
+      // The map has just become visible (it was display:none in line
+      // view): recalculate its size at once, and again after layout,
+      // so tiles load instead of a blank grey pane.
+      trackMap.invalidateSize();
+      setTimeout(() => trackMap.invalidateSize(), 50);
+    }
   } else {
     renderLineView(trackData.tracked, trackData.others || []);
   }
@@ -843,13 +853,14 @@ function startTracking() {
   trackCurrent = {country: country, serviceId: serviceId};
   trackRouteKey = null;
   pendingRestore = null;
+  nearbySeq++;  // abandon any in-flight nearby load for the old train
   clearTrackSelection();
   // Show immediately that something is happening, and drop the old
   // train at once — a slow or failing fetch must not leave the
   // previous train on the map, and must not look like nothing happened.
   trackData = null;
   clearTrackRender();
-  renderNearbyList([]);
+  document.getElementById('nearbyList').innerHTML = '<p>Loading other trains…</p>';
   document.getElementById('trackInfo').innerHTML = '<p>Loading train…</p>';
   updateHash();
   maybeLoadBeDisturbances();
@@ -859,6 +870,7 @@ function stopTracking() {
   trackCurrent = null;
   trackData = null;
   pendingRestore = null;
+  nearbySeq++;  // abandon any in-flight nearby load
   document.getElementById('trackInfo').innerHTML = '<p>Tracking stopped.</p>';
   clearTrackSelection();
   clearTrackRender();
@@ -979,7 +991,20 @@ async function loadBeDisturbances() {
   } catch (e) { /* best-effort: the box stays hidden */ }
 }
 function maybeLoadBeDisturbances() {
-  if (document.getElementById('trackCountry').value === 'be') loadBeDisturbances();
+  const box = document.getElementById('beDisturbances');
+  if (document.getElementById('trackCountry').value !== 'be') {
+    // Not Belgium any more: hide the box. It is only ever shown for
+    // Belgium, and nothing else hides it — switching back to Italy
+    // used to leave it visible. Switching back to Belgium re-shows
+    // it from the already-fetched list below, with no second fetch.
+    box.style.display = 'none';
+    return;
+  }
+  if (beDisturbancesLoaded) {
+    if (document.getElementById('beDisturbancesList').innerHTML) box.style.display = 'block';
+    return;
+  }
+  loadBeDisturbances();
 }
 function polylinePointAt(polyline, progress) {
   if (!polyline.length) return null;
@@ -1048,13 +1073,16 @@ async function loadRoute(fit) {
   const myKey = trackCurrent.country + ':' + trackCurrent.serviceId;
   const info = document.getElementById('trackInfo');
   try {
-    // One call returns the tracked route plus the other trains on
-    // this route, so the whole map refreshes together every 30s.
-    const data = await api('/api/nearby?country=' + trackCurrent.country
-      + '&serviceId=' + encodeURIComponent(trackCurrent.serviceId), 45000);
+    // Route FIRST, on its own: /api/route is the only thing the map
+    // needs, and it must never wait for the other trains. The old
+    // code fetched /api/nearby here, whose fan-out to next-station
+    // boards and a route per other train could take 100s+ live —
+    // the whole Track flow then timed out and the route never
+    // appeared, even though /api/route itself worked. Nearby now
+    // loads afterwards, in the background (loadNearby below).
+    const r = await api('/api/route?country=' + trackCurrent.country
+      + '&serviceId=' + encodeURIComponent(trackCurrent.serviceId), 25000);
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
-    const r = data.tracked;
-    const others = data.others || [];
     const pos = r.position;
     const between = pos.between ? ('between ' + pos.between[0] + ' and ' + pos.between[1]) : '';
     const at = pos.at_station ? ('at ' + pos.at_station) : between;
@@ -1064,15 +1092,21 @@ async function loadRoute(fit) {
       + (r.next_stop ? ' · Next stop: <strong>' + r.next_stop.name + '</strong> ' + r.next_stop.expected : ' · No further stops')
       + '</p><p><small>' + r.note + ' Last updated: ' + r.generated_at
       + (r.unmapped_stops ? ' · ' + r.unmapped_stops + ' stop(s) could not be placed on the map.' : '') + '</small></p>';
-    renderNearbyList(others);
-    trackData = data;
+    // Keep any other trains already loaded (from the previous
+    // refresh) until the background nearby load replaces them —
+    // a refresh must not flash the list empty every 30s.
+    const prevOthers = (trackData && trackData.others) || [];
+    trackData = {tracked: r, others: prevOthers};
+    if (prevOthers.length) renderNearbyList(prevOthers);
+    else document.getElementById('nearbyList').innerHTML = '<p>Loading other trains…</p>';
     // Fit the map bounds only the first time a route loads (when the
     // tracked service changes). Refreshes of the same train, view
     // switches and dot clicks never re-fit — the user's pan/zoom is
-    // respected afterwards.
+    // respected afterwards. (trackRouteKey itself is only recorded
+    // by renderTrackMap when it actually fits, so a route first
+    // loaded in line view still counts as never fitted.)
     const doFit = fit && trackRouteKey !== myKey;
-    renderTrackView(r, doFit, others);
-    if (doFit) trackRouteKey = myKey;
+    renderTrackView(r, doFit, prevOthers);
     updateHash();
     if (pendingRestore) {
       const pr = pendingRestore;
@@ -1084,6 +1118,9 @@ async function loadRoute(fit) {
         showTrainDetails(r.country, pr.preview, trackLabel(r.country, pr.preview));
       }
     }
+    // Other trains, in the background: this must never touch the
+    // route, its info line, or the route error above.
+    loadNearby(myKey);
   } catch (e) {
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     // A failed load must not leave the previous train on the map:
@@ -1096,6 +1133,35 @@ async function loadRoute(fit) {
     clearTrackRender();
     info.innerHTML = '<p style="color:#c00">Error loading route: ' + e.message + '</p>';
     renderNearbyList([]);
+  }
+}
+async function loadNearby(myKey) {
+  // Other trains load after the route is already on screen, and
+  // independently of it. A slow or failing nearby call only affects
+  // its own "Other trains nearby" section: that section shows a
+  // plain message, and the tracked train, route line, station dots
+  // and station panel all keep working.
+  const seq = ++nearbySeq;
+  const box = document.getElementById('nearbyList');
+  try {
+    const data = await api('/api/nearby?country=' + trackCurrent.country
+      + '&serviceId=' + encodeURIComponent(trackCurrent.serviceId), 45000);
+    if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
+    if (seq !== nearbySeq) return;  // superseded by a newer nearby load
+    const others = data.others || [];
+    if (trackData) {
+      trackData.others = others;
+      renderNearbyList(others);
+      renderTrackView(trackData.tracked, false, others);
+    }
+  } catch (e) {
+    if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
+    if (seq !== nearbySeq) return;
+    // Only replace the list if it never loaded any others: a failed
+    // refresh must not wipe the trains already shown.
+    if (!trackData || !(trackData.others || []).length) {
+      box.innerHTML = '<p>Other trains unavailable right now.</p>';
+    }
   }
 }
 function renderTrackView(r, fit, others) {
@@ -1132,7 +1198,7 @@ function renderTrackFallback(r) {
   fb.style.display = 'block';
   fb.innerHTML = '<p><strong>Map unavailable</strong> — the Leaflet map library did not load. Calling points:</p><ol>'
     + r.stations.map(s => '<li>' + s.name + ' — scheduled ' + s.scheduled + ', expected ' + s.expected
-      + (s.passed ? ' (passed)' : s.is_next ? ' (next)' : '') + '</li>').join('') + '</ol>';
+      + (s.passed ? ' (passed)' : s.is_next ? ' (next)' : '') + occupancyLabel(s.occupancy) + '</li>').join('') + '</ol>';
 }
 function trackLabel(country, serviceId) {
   if (country === 'be' && serviceId.indexOf('BE.NMBS.') === 0) return serviceId.slice(8);
@@ -1146,6 +1212,9 @@ function renderTrackMap(r, fit, others) {
   const fb = document.getElementById('trackFallback');
   if (typeof L === 'undefined') { renderTrackFallback(r); return; }
   fb.style.display = 'none';
+  // Captured BEFORE the map is created below: a fresh map has no
+  // view yet and may have measured a zero-size container.
+  const fresh = !trackMap;
   if (!trackMap) {
     trackMap = L.map('trackMap');
     L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
@@ -1197,14 +1266,21 @@ function renderTrackMap(r, fit, others) {
       .on('click', () => showTrainDetails(r.country, t.route.service_id, t.label))
       .addTo(trackLayerGroup);
   });
-  // Fit the bounds ONLY when the caller asked for it — loadRoute
-  // passes fit=true only the first time a new train loads. Refreshes,
-  // view switches and dot clicks pass false, so the user's pan/zoom
-  // is never overridden. (An earlier version also fitted whenever
-  // the route key changed, which re-fitted after a stale load.)
-  if (fit && poly.length) {
+  // Fit the bounds when the caller asked for it, or when this route
+  // has never been fitted yet: a freshly created Leaflet map has no
+  // view (world zoom), and a train first loaded in line view has
+  // never been centred — switching to the map must centre it.
+  // Refreshes, view switches and dot clicks for the SAME route never
+  // re-fit (trackRouteKey records the last fitted route), so the
+  // user's pan/zoom is respected afterwards.
+  const routeKey = r.country + ':' + r.service_id;
+  if ((fit || fresh || trackRouteKey !== routeKey) && poly.length) {
     trackMap.fitBounds(L.latLngBounds(poly.map(p => L.latLng(p[0], p[1]))).pad(0.15));
+    trackRouteKey = routeKey;
   }
+  // A map created in the same tick its container became visible may
+  // have measured a zero size: recalculate now so tiles load.
+  if (fresh) trackMap.invalidateSize();
 }
 // ------------------------------------------------------------- line view
 // Straight-line schematic of the tracked route: stations are blue
@@ -1446,6 +1522,15 @@ function updateHash() {
         if (trackSelected.kind === 'station') p.set('station', trackSelected.key);
         if (trackSelected.kind === 'train') p.set('preview', trackSelected.serviceId);
       }
+      // A station in context is preserved even when no station panel
+      // is open right now: the incoming deep link's station, or a
+      // station picked from search / a dot. Without this, a failed
+      // route load (which never sets trackSelected) rewrote the hash
+      // and silently dropped &station= from the shared link.
+      if (!p.has('station') && trackSearchStation && trackSearchStation.key
+          && trackSearchStation.country === c) {
+        p.set('station', trackSearchStation.key);
+      }
     }
     history.replaceState(null, '', '#' + p.toString());
   } catch (e) { /* hash is best-effort; never break the page */ }
@@ -1478,6 +1563,12 @@ function restoreFromHash() {
     trackCurrent = {country: countryOk, serviceId: serviceId};
     trackRouteKey = null;
     pendingRestore = {station: params.get('station') || null, preview: params.get('preview') || null};
+    // The station from the deep link is in context from the start,
+    // so updateHash() keeps &station= in the URL even if the route
+    // load fails before the station panel ever opens.
+    if (params.get('station')) {
+      trackSearchStation = {country: countryOk, key: params.get('station'), name: params.get('station')};
+    }
   }
   hashReady = true;
   showPane('track', document.getElementById('tab-track'));

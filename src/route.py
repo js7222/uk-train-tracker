@@ -41,6 +41,19 @@ AT_STATION_WINDOW = 120  # seconds either side of a point's expected time
 MAX_SAME_ROUTE = 5  # cap on same-route trains in /api/nearby
 MAX_NEARBY_EXTRA = 3  # cap on extra "nearby" (proximity) trains
 MAX_OTHERS = 8  # total cap on other trains shown on the map / in /api/nearby
+# Wall-clock budget for the whole /api/nearby fan-out (tracked route
+# plus boards plus routing each other train). Live, one slow upstream
+# (ViaggiaTreno from Render) used to blow the response past 100s,
+# which stalled the entire Track flow; the fan-out now stops starting
+# new upstream work once the budget is nearly spent and returns what
+# it has. The client loads nearby in the background anyway, so a
+# short list beats a timed-out one.
+NEARBY_BUDGET_SECONDS = 20.0
+# Stop starting new upstream work with less than this left.
+NEARBY_MIN_REMAINING = 3.0
+# ... and routing one more train needs a little more headroom, since
+# a single route build is itself an upstream fetch.
+NEARBY_ROUTE_MIN_REMAINING = 5.0
 
 
 def _norm_name(name: str) -> str:
@@ -189,6 +202,10 @@ def build_route(country: str, service_id: str) -> dict:
             "_delay": _delay_for(point, scheduled, expected),
             "_departed": departed,
             "_arrived": arrived,
+            # Belgium iRail reports how busy the train is per calling
+            # point ("low"/"medium"/"high"); the other providers
+            # report nothing, so this is None for them.
+            "_occupancy": point.get("occupancy"),
         })
     if not stations:
         raise RuntimeError(
@@ -292,12 +309,21 @@ def build_route(country: str, service_id: str) -> dict:
             delay = s["_delay"]
             break
 
-    public_stations = [{
-        "name": s["name"], "code": s["code"], "lat": s["lat"], "lon": s["lon"],
-        "scheduled": s["scheduled"], "expected": s["expected"],
-        "platform": s["platform"], "cancelled": s["cancelled"],
-        "passed": s["passed"], "is_next": s["is_next"],
-    } for s in stations]
+    # "occupancy" is only present when the provider reported a real
+    # value (Belgium iRail, "low"/"medium"/"high"). Nothing is shown
+    # for unknown occupancy — no invented data, and the other
+    # countries' responses are unchanged.
+    public_stations = []
+    for s in stations:
+        pub = {
+            "name": s["name"], "code": s["code"], "lat": s["lat"], "lon": s["lon"],
+            "scheduled": s["scheduled"], "expected": s["expected"],
+            "platform": s["platform"], "cancelled": s["cancelled"],
+            "passed": s["passed"], "is_next": s["is_next"],
+        }
+        if s["_occupancy"]:
+            pub["occupancy"] = s["_occupancy"]
+        public_stations.append(pub)
 
     return {
         "source": details.get("source", "darwin" if country == "uk" else country),
@@ -395,8 +421,25 @@ def build_nearby(country: str, service_id: str) -> dict:
     inside try/except and skipped on failure — one bad upstream
     (e.g. iRail has no journey data for Eurostar services) never
     breaks the whole response, and if the boards fail the tracked
-    route is still returned with ``others`` empty."""
+    route is still returned with ``others`` empty.
+
+    Time budget: the whole fan-out (boards plus routing each other
+    train) is capped at ``NEARBY_BUDGET_SECONDS`` wall-clock. Once
+    the budget is nearly spent, no new upstream work is started and
+    the trains found so far are returned — same-route first, so a
+    slow upstream degrades to a short list, never a hung response.
+    The tracked route itself is always built first and is not
+    subject to the budget (the client loads the route separately
+    and only asks for nearby in the background)."""
     country = (country or "").strip().lower()
+    started = time.monotonic()
+
+    def _budget_left() -> float:
+        return NEARBY_BUDGET_SECONDS - (time.monotonic() - started)
+
+    def _has_budget(min_remaining: float = NEARBY_MIN_REMAINING) -> bool:
+        return _budget_left() > min_remaining
+
     tracked = build_route(country, service_id)
     dest_norm = _norm_name(tracked["destination"])
     others: list[dict] = []
@@ -415,6 +458,8 @@ def build_nearby(country: str, service_id: str) -> dict:
     board = None
     board_station = None
     for station in board_stations:
+        if not _has_budget():
+            break
         try:
             candidate = _origin_board(country, station)
         except Exception:  # noqa: BLE001 — try the next station
@@ -429,10 +474,14 @@ def build_nearby(country: str, service_id: str) -> dict:
 
     def _try_add(svc: dict, match: str) -> bool:
         """Route one candidate train and append its summary.
-        Returns True if it was added. Failures are skipped."""
+        Returns True if it was added. Failures are skipped, and
+        nothing is started once the time budget is nearly spent —
+        a single slow route build must not stall the response."""
         if len(others) >= MAX_OTHERS:
             return False
         if svc.get("service_id") in seen or svc.get("cancelled"):
+            return False
+        if not _has_budget(NEARBY_ROUTE_MIN_REMAINING):
             return False
         seen.add(svc.get("service_id"))
         try:
@@ -458,6 +507,8 @@ def build_nearby(country: str, service_id: str) -> dict:
         for svc in board.get("services") or []:
             if len(others) >= MAX_SAME_ROUTE:
                 break
+            if not _has_budget(NEARBY_ROUTE_MIN_REMAINING):
+                break
             svc_dest = _norm_name(svc.get("destination") or "")
             if not svc_dest or not _is_same_route(svc_dest):
                 continue
@@ -466,10 +517,15 @@ def build_nearby(country: str, service_id: str) -> dict:
         # route, any destination. A train found here that still
         # matches the same-route rule is labelled "same-route";
         # the rest are "nearby". Boards that fail are skipped —
-        # the same-route others above are unaffected.
+        # the same-route others above are unaffected. The time
+        # budget applies here too: once it is nearly spent, the
+        # remaining proximity boards are skipped and what was found
+        # so far is returned.
         nearby_added = 0
         for station in stations[board_idx + 1: board_idx + 3]:
             if nearby_added >= MAX_NEARBY_EXTRA or len(others) >= MAX_OTHERS:
+                break
+            if not _has_budget():
                 break
             try:
                 prox_board = _origin_board(country, station)
@@ -477,6 +533,8 @@ def build_nearby(country: str, service_id: str) -> dict:
                 continue
             for svc in (prox_board or {}).get("services") or []:
                 if nearby_added >= MAX_NEARBY_EXTRA or len(others) >= MAX_OTHERS:
+                    break
+                if not _has_budget(NEARBY_ROUTE_MIN_REMAINING):
                     break
                 svc_dest = _norm_name(svc.get("destination") or "")
                 if not svc_dest:
