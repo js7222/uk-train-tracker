@@ -38,7 +38,9 @@ TZ = {
     "de": ZoneInfo("Europe/Berlin"),
 }
 AT_STATION_WINDOW = 120  # seconds either side of a point's expected time
-MAX_OTHERS = 5  # cap on other trains shown on the map / in /api/nearby
+MAX_SAME_ROUTE = 5  # cap on same-route trains in /api/nearby
+MAX_NEARBY_EXTRA = 3  # cap on extra "nearby" (proximity) trains
+MAX_OTHERS = 8  # total cap on other trains shown on the map / in /api/nearby
 
 
 def _norm_name(name: str) -> str:
@@ -347,12 +349,16 @@ def _route_label(country: str, service_id: str) -> str:
     return service_id
 
 
-def _route_summary(route: dict) -> dict:
+def _route_summary(route: dict, match: str = "same-route") -> dict:
     """Slimmed route for the other trains on the map: position and
     next stop, but no stations list and no polyline, to keep the
-    /api/nearby payload small."""
+    /api/nearby payload small. ``match`` is "same-route" (same
+    destination / ahead on the tracked train's route) or "nearby"
+    (a train at a station along the route, not necessarily going
+    the same way)."""
     return {
         "service_id": route["service_id"],
+        "match": match,
         "label": _route_label(route["country"], route["service_id"]),
         "operator": route["operator"],
         "origin": route["origin"],
@@ -370,24 +376,31 @@ def _route_summary(route: dict) -> dict:
 
 def build_nearby(country: str, service_id: str) -> dict:
     """The tracked train's full route plus up to ``MAX_OTHERS`` other
-    trains on a similar route, for the Track map.
+    trains, for the Track map.
 
-    Similar means: a service departing from the tracked train's
-    origin station (falling back to its next stop's station if that
-    board fails) whose destination is the tracked train's
-    destination, or one of the tracked train's calling points after
-    that board station (stops already passed do not count — a train
-    to one of those is going the other way).
-    The tracked service itself and cancelled services are excluded.
-    Each other train is routed with ``build_route`` inside
-    try/except and skipped on failure — one bad upstream (e.g.
-    iRail has no journey data for Eurostar services) never breaks
-    the whole response, and if both boards fail the tracked route
-    is still returned with ``others`` empty."""
+    Same-route trains first (up to ``MAX_SAME_ROUTE``): services
+    departing from the tracked train's origin station (falling back
+    to its next stop's station if that board fails) whose
+    destination is the tracked train's destination, or one of the
+    tracked train's calling points after that board station (stops
+    already passed do not count — a train to one of those is going
+    the other way).
+    Then proximity trains (up to ``MAX_NEARBY_EXTRA`` extra):
+    services departing from up to the next 2 stations along the
+    tracked train's route, any destination — trains nearby on the
+    corridor, not necessarily going the same way.
+    Each other train carries a ``match`` field, "same-route" or
+    "nearby". The tracked service itself and cancelled services are
+    excluded. Each other train is routed with ``build_route``
+    inside try/except and skipped on failure — one bad upstream
+    (e.g. iRail has no journey data for Eurostar services) never
+    breaks the whole response, and if the boards fail the tracked
+    route is still returned with ``others`` empty."""
     country = (country or "").strip().lower()
     tracked = build_route(country, service_id)
     dest_norm = _norm_name(tracked["destination"])
     others: list[dict] = []
+    seen = {tracked["service_id"]}
 
     stations = tracked["stations"]
     board_stations: list[dict] = []
@@ -410,6 +423,27 @@ def build_nearby(country: str, service_id: str) -> dict:
             board = candidate
             board_station = station
             break
+
+    def _is_same_route(svc_dest_norm: str) -> bool:
+        return svc_dest_norm == dest_norm or svc_dest_norm in later_names
+
+    def _try_add(svc: dict, match: str) -> bool:
+        """Route one candidate train and append its summary.
+        Returns True if it was added. Failures are skipped."""
+        if len(others) >= MAX_OTHERS:
+            return False
+        if svc.get("service_id") in seen or svc.get("cancelled"):
+            return False
+        seen.add(svc.get("service_id"))
+        try:
+            other_route = build_route(country, svc["service_id"])
+        except Exception:  # noqa: BLE001 — skip this train
+            return False
+        others.append(_route_summary(other_route, match=match))
+        return True
+
+    later_names: set[str] = set()
+    board_idx = 0
     if board:
         # Only stops AHEAD of the board station count as "later calling
         # points": a destination the tracked train already passed (e.g.
@@ -422,22 +456,34 @@ def build_nearby(country: str, service_id: str) -> dict:
             0)
         later_names = {_norm_name(s["name"]) for s in stations[board_idx + 1:]}
         for svc in board.get("services") or []:
-            if len(others) >= MAX_OTHERS:
+            if len(others) >= MAX_SAME_ROUTE:
                 break
-            if svc.get("service_id") == tracked["service_id"]:
-                continue
-            if svc.get("cancelled"):
-                continue
             svc_dest = _norm_name(svc.get("destination") or "")
-            if not svc_dest:
+            if not svc_dest or not _is_same_route(svc_dest):
                 continue
-            if svc_dest != dest_norm and svc_dest not in later_names:
-                continue
+            _try_add(svc, "same-route")
+        # Proximity: boards at up to the next 2 stations along the
+        # route, any destination. A train found here that still
+        # matches the same-route rule is labelled "same-route";
+        # the rest are "nearby". Boards that fail are skipped —
+        # the same-route others above are unaffected.
+        nearby_added = 0
+        for station in stations[board_idx + 1: board_idx + 3]:
+            if nearby_added >= MAX_NEARBY_EXTRA or len(others) >= MAX_OTHERS:
+                break
             try:
-                other_route = build_route(country, svc["service_id"])
-            except Exception:  # noqa: BLE001 — skip this train
+                prox_board = _origin_board(country, station)
+            except Exception:  # noqa: BLE001 — try the next station
                 continue
-            others.append(_route_summary(other_route))
+            for svc in (prox_board or {}).get("services") or []:
+                if nearby_added >= MAX_NEARBY_EXTRA or len(others) >= MAX_OTHERS:
+                    break
+                svc_dest = _norm_name(svc.get("destination") or "")
+                if not svc_dest:
+                    continue
+                match = "same-route" if _is_same_route(svc_dest) else "nearby"
+                if _try_add(svc, match) and match == "nearby":
+                    nearby_added += 1
 
     return {
         "tracked": tracked,

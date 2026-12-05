@@ -99,7 +99,7 @@ DARWIN_API_KEY=<your key> .venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
 | `GET /api/arrivals?station=HRH&rows=10` | Arrival board |
 | `GET /api/service?serviceId=...` | Calling points for one service |
 | `GET /api/route?country=uk\|it\|be\|de&serviceId=...` | Route polyline + train position for the map (see below) |
-| `GET /api/nearby?country=uk\|it\|be\|de&serviceId=...` | Tracked route + up to 5 other trains on a similar route (see below) |
+| `GET /api/nearby?country=uk\|it\|be\|de&serviceId=...` | Tracked route + up to 8 other trains: same-route (max 5) + nearby at stations along the route (max 3 extra), each with a `match` field (see below) |
 | `GET /api/history?station=HRH&date=YYYY-MM-DD` | Stored snapshots |
 | `GET /api/stats?station=HRH&days=7` | Punctuality stats from history |
 | `GET/POST/DELETE /api/watchlist` | Stations polled automatically |
@@ -133,8 +133,21 @@ stations are blue dots spaced evenly along a horizontal line in
 calling order, trains are orange dots positioned by their progress
 along the route, with the train's destination and next stop shown
 as text. Switching views never loses the tracked train or the
-other trains. The line view needs no Leaflet, so it works even
-when the map library fails to load.
+other trains, and never re-tracks anything — it only changes the
+view (the URL hash is updated synchronously with the switch). The
+line view needs no Leaflet, so it works even when the map library
+fails to load. Station labels alternate between two rows so long
+names do not overlap, and the first/last labels are clamped
+inside the container so end labels (e.g. Bognor Regis) are not
+clipped at the edge; train labels are clamped the same way. The
+route line is drawn on every render in both views (grey full
+route + blue travelled part on the map, horizontal blue line in
+the line view); if the backend returns no mappable points the
+route endpoint 502s instead of drawing an empty map. The map fits
+its bounds to the route only the first time a train loads — the
+30-second refreshes, view switches and dot clicks never re-fit,
+so panning/zooming by the user is respected afterwards; the line
+view likewise never re-scrolls on refresh.
 
 **Clickable dots and detail panels.** Every dot is clickable, in
 both views:
@@ -166,28 +179,88 @@ position on the map (a small ring), and offset vertically in the
 line view when they share nearly the same progress. A note under
 the view says so when spreading is applied.
 
-Other trains on the same route are shown too, as smaller orange
-markers, and listed under the map. They come from one call,
+Other trains nearby are shown too, as smaller orange markers,
+and listed under the map in the "Other trains nearby" list. They
+come from one call,
 `GET /api/nearby?country=uk|it|be|de&serviceId=...`, which returns
 `{tracked: <full route object as /api/route>, others: [<route
 summaries>], generated_at}`; a summary is `{service_id, label,
 operator, origin, destination, scheduled, expected, delay_minutes,
-cancelled, status, position, next_stop, stations_count}` — no
-stations list and no polyline, to keep the payload small. "Similar
-route" means a service departing from the tracked train's origin
-station (falling back to its next stop's station if that board
-fails) whose destination is the tracked train's destination, or one
-of its calling points *after* that board station — stops already
-passed do not count, so an opposite-direction train is not
-matched. The origin board is fetched with 20 rows (not 10) so
+cancelled, status, position, next_stop, stations_count, match}` —
+no stations list and no polyline, to keep the payload small.
+`match` is `"same-route"` or `"nearby"`, and the list shows which
+each train is. Same-route trains (up to 5) are services departing
+from the tracked train's origin station (falling back to its next
+stop's station if that board fails) whose destination is the
+tracked train's destination, or one of its calling points *after*
+that board station — stops already passed do not count, so an
+opposite-direction train is not matched. Nearby trains (up to 3
+extra, 8 others in total) are services departing from up to the
+next 2 stations along the tracked train's route, any destination —
+trains at stations along the corridor, not necessarily going the
+same way. The origin board is fetched with 20 rows (not 10) so
 more same-destination trains are found. The tracked service and
-cancelled services are excluded, and at most 5 others are
-returned, in board order. Each other train is routed individually
-and skipped if it fails (e.g. iRail has no journey data for
-Eurostar services), and if both boards fail `others` is just
-empty — the tracked route is still returned. The map re-fetches
-`/api/nearby` every 30 seconds while the tab is open, so the
-other trains move in real time too.
+cancelled services are excluded. Each other train is routed
+individually and skipped if it fails (e.g. iRail has no journey
+data for Eurostar services), and if the boards fail `others` is
+just empty — the tracked route is still returned. The map
+re-fetches `/api/nearby` every 30 seconds while the tab is open,
+so the other trains move in real time too. Two trains sitting at
+the same place are spread slightly (see "Overlapping trains"
+above) so they are all visible.
+
+**Show other trains / Show stations.** Two checkboxes above the
+map/line view, both on by default. "Show other trains" off hides
+all other-train markers (map + line) and the "Other trains
+nearby" list; the tracked train and its route stay. "Show
+stations" off hides all station markers/dots (map + line); the
+route line and the train markers stay. Toggling either re-draws
+from the data already loaded — no need to re-track — and both
+are encoded in the URL hash (`others=on|off`,
+`stations=on|off`) and restored on load.
+
+**Find a train or station.** At the top of the Track tab, above
+the map/line view, a search section lets you pick a train or a
+station without already knowing a service ID. It reuses the tab's
+country selector (UK / Italy / Belgium / Germany):
+- **Station search:** type at least 2 characters; matching
+  stations are searched live (UK `/api/stations?q=...`, Europe
+  `/api/europe/stations?country=<c>&q=...`) and up to 8 results
+  are shown as a clickable list (name + code/id). Clicking one
+  opens that station's details panel (departures + arrivals,
+  each row clickable to track that train) and sets the tab's
+  station context. No match shows "No stations matching
+  '<query>'." The correct identifier is used per country (UK
+  CRS, Italy S-code, Germany numeric id, Belgium name).
+- **Train number search:** enter a train number (e.g. 16016,
+  IC542, 2978) and click **Find train**. It fetches the selected
+  station's departures board (20 rows) and filters services whose
+  train number (`uid`) or service ID contains the typed number
+  (case-insensitive). Matching trains are shown as a clickable
+  list (time, number, destination, delay/status); clicking one
+  tracks it immediately, through the same path as the Track
+  button, with the same loading/error display. The station used
+  is the one just picked (or the top result of the last station
+  search); with no station at all it asks you to pick one first.
+  No match shows "No train <number> found departing from
+  <station> — try a different station or check the number."
+- The direct service-ID input below the search stays as an
+  alternative for users who already know the ID. Searches update
+  the URL hash like any other selection, so a train or station
+  found by searching is shareable too.
+
+**Loading and errors.** Tracking a train shows "Loading train…"
+immediately and clears the previous train from the map, so a slow
+fetch never looks like nothing happened and a failed one never
+leaves a stale train behind. Every data fetch in the tab times
+out (25 seconds, 45 for the `/api/nearby` call, which fans out
+to several upstream boards and route lookups) and any failure is
+shown as a visible error in the panel ("Error loading route: …",
+"Could not load details for this train: …", "Could not load
+departures: …"), never swallowed. A response that arrives after
+the user has already tracked a different train (or stopped) is
+discarded, so a slow reply cannot overwrite the current view or
+re-fit the map.
 
 **Shareable URL.** The current view is encoded in the URL hash,
 so a link can be sent to someone and opens the same view — e.g.
@@ -197,14 +270,20 @@ Venezia S. Lucia's details open. The hash encodes:
 `pane` (live/service/history/it/be/de/track), the Track tab's
 `country`, `serviceId`, `view` (map/line), `station` (selected
 station key) and `preview` (service ID of a train whose details
-panel is open), and the board tabs' `station` (e.g.
+panel is open), `others` (on/off) and `stations` (on/off) for the
+two toggles, and the board tabs' `station` (e.g.
 `#pane=live&station=HRH`, `#pane=it&station=S01700`). The hash is
 updated with `history.replaceState` on every selection — pane
-switch, tracking a train, view switch, station/train selection —
-so it never reloads the page and never spams the browser history.
-On load the hash is parsed and the view restored; invalid or
-missing values fall back to the defaults (Track tab, no tracked
-train) and never break the page.
+switch, tracking a train, view switch, station/train selection,
+toggle change — so it never reloads the page and never spams the
+browser history. On load the hash is parsed and the view restored
+(the hash as loaded is captured before any startup code can
+overwrite it, and hash writes are held until restore has run, so
+a deep link is never clobbered on arrival); invalid or missing
+values fall back to the defaults (Track tab, no tracked train)
+and never break the page. A station selected without a tracked
+train (e.g. from search) is also restorable: its country +
+station key in the hash re-opens its details panel on load.
 
 **Tab scope (for now).** The dashboard is focused on **Track a
 train**: it is the only enabled tab and the default view. Live
