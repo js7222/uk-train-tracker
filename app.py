@@ -32,7 +32,7 @@ from pathlib import Path
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from src import darwin, history
+from src import darwin, europe, history
 from src import upstash_store
 
 ROOT = Path(__file__).resolve().parent
@@ -148,17 +148,78 @@ def service(serviceId: str = Query(..., min_length=1)):
 
 
 @app.get("/api/history")
-def history_endpoint(station: str = Query(..., min_length=3, max_length=3),
+def history_endpoint(station: str = Query(..., min_length=1, max_length=64),
                      date: str = Query(default_factory=lambda: date.today().isoformat())):
+    # Station may be a UK CRS (HRH) or a European history key
+    # (IT:S01700, BE:Brussels-South, DE:8011160).
     snaps = history.get_history(station, date)
     return {"station": station.upper(), "date": date, "count": len(snaps),
             "snapshots": snaps}
 
 
 @app.get("/api/stats")
-def stats(station: str = Query(..., min_length=3, max_length=3),
+def stats(station: str = Query(..., min_length=1, max_length=64),
           days: int = Query(7, ge=1, le=90)):
     return history.stats_for(station, days=days)
+
+
+# -------------------------------------------------------------- Europe
+
+@app.get("/api/europe/status")
+def europe_status():
+    return europe.status()
+
+
+@app.get("/api/europe/stations")
+def europe_stations(country: str = Query(...),
+                     q: str = Query("", min_length=1)):
+    try:
+        provider = europe.get_provider(country)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    try:
+        return {"country": provider.country, "query": q,
+                "stations": provider.search_stations(q)}
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=502)
+
+
+def _europe_board(country: str, station: str, kind: str, rows: int):
+    try:
+        provider = europe.get_provider(country)
+        board = provider.get_board(station, kind=kind, rows=rows)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=502)
+    history.record_board(board, kind=kind)
+    return board
+
+
+@app.get("/api/europe/departures")
+def europe_departures(country: str = Query(...),
+                      station: str = Query(..., min_length=1, max_length=64),
+                      rows: int = Query(10, ge=1, le=50)):
+    return _europe_board(country, station, "departure", rows)
+
+
+@app.get("/api/europe/arrivals")
+def europe_arrivals(country: str = Query(...),
+                    station: str = Query(..., min_length=1, max_length=64),
+                    rows: int = Query(10, ge=1, le=50)):
+    return _europe_board(country, station, "arrival", rows)
+
+
+@app.get("/api/europe/service")
+def europe_service(country: str = Query(...),
+                   serviceId: str = Query(..., min_length=1)):
+    try:
+        provider = europe.get_provider(country)
+        return provider.get_service_details(serviceId)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except Exception as exc:  # noqa: BLE001
+        return JSONResponse({"error": str(exc)}, status_code=502)
 
 
 @app.get("/api/watchlist")
@@ -220,6 +281,7 @@ small{color:#555}
 <button class="tab active" onclick="showPane('live',this)">Live board</button>
 <button class="tab" onclick="showPane('service',this)">Service details</button>
 <button class="tab" onclick="showPane('history',this)">History &amp; stats</button>
+<button class="tab" onclick="showPane('europe',this)">Europe</button>
 </div>
 
 <div id="pane-live" class="pane active">
@@ -257,6 +319,31 @@ small{color:#555}
 <button onclick="loadStats()">Show stats (last 7 days)</button></p>
 <div id="histStats"></div>
 <div id="histTable"></div>
+</div>
+
+<div id="pane-europe" class="pane">
+<h2>Europe — live boards, no account needed</h2>
+<p id="euNote" class="banner demo">Italy (ViaggiaTreno), Belgium (iRail) and Germany (db.transport.rest). All keyless; see the per-country notes below.</p>
+<p><label>Country: <select id="euCountry" onchange="euCountryChanged()">
+<option value="it">Italy — ViaggiaTreno</option>
+<option value="be">Belgium — iRail</option>
+<option value="de">Germany — db.transport.rest</option>
+</select></label>
+<label>Station: <input id="euStationSearch" placeholder="e.g. Milano, Brussels, Berlin" size="22" oninput="euSearchStations()"></label>
+<span id="euSearchResults"></span></p>
+<p><label>Station ID: <input id="euStation" value="S01700" size="20"></label>
+<label>Rows: <input id="euRows" type="number" value="10" min="1" max="50" style="width:60px"></label></p>
+<p>
+<button onclick="euLoadBoard('departure')">Departures</button>
+<button onclick="euLoadBoard('arrival')">Arrivals</button>
+<label><input type="checkbox" id="euAutoRefresh" checked> Auto-refresh every 30s</label>
+</p>
+<p><small>Italy uses S-codes (e.g. S01700 Milano Centrale, S08409 Roma Termini). Belgium uses station names (e.g. Brussels-South). Germany uses numeric stop IDs (e.g. 8011160 Berlin Hbf). Last updated: <span id="euUpdated">—</span></small></p>
+<div id="euBoard"></div>
+<h3>Service details</h3>
+<p><label>Service ID: <input id="euServiceId" size="40" placeholder="e.g. IT:S01700:9552:1796425200000"></label>
+<button onclick="euLoadService()">Show calling points</button></p>
+<div id="euService"></div>
 </div>
 
 <script>
@@ -410,11 +497,98 @@ async function removeWatch(crs) {
   await fetch('/api/watchlist?station=' + crs, {method: 'DELETE'});
   loadWatchlist();
 }
+let euKind = 'departure';
+async function euLoadStatus() {
+  try {
+    const s = await api('/api/europe/status');
+    const c = document.getElementById('euCountry').value;
+    const info = s.countries[c];
+    document.getElementById('euNote').textContent = info.name + ' — ' + info.label + ': ' + info.note
+      + (info.verified_live ? ' Verified live from this server.' : ' NOT verified live from this server — boards may return a 502.');
+  } catch (e) { /* leave the default note */ }
+}
+function euCountryChanged() {
+  const c = document.getElementById('euCountry').value;
+  document.getElementById('euStation').value = c === 'it' ? 'S01700' : c === 'be' ? 'Brussels-South' : '8011160';
+  document.getElementById('euSearchResults').innerHTML = '';
+  euLoadStatus();
+}
+async function euSearchStations() {
+  const q = document.getElementById('euStationSearch').value.trim();
+  const c = document.getElementById('euCountry').value;
+  const box = document.getElementById('euSearchResults');
+  if (q.length < 2) { box.innerHTML = ''; return; }
+  try {
+    const r = await api('/api/europe/stations?country=' + c + '&q=' + encodeURIComponent(q));
+    box.innerHTML = r.stations.slice(0, 8).map(s =>
+      '<div onclick="euPickStation(\\'' + s.stationId + '\\')">' + s.stationName + ' (' + s.stationId + ')</div>').join('');
+  } catch (e) { box.innerHTML = '<div>' + e.message + '</div>'; }
+}
+function euPickStation(id) {
+  document.getElementById('euStation').value = id;
+  document.getElementById('euSearchResults').innerHTML = '';
+  euLoadBoard('departure');
+}
+function euServiceRow(s, kind) {
+  const other = kind === 'arrival' ? s.origin : s.destination;
+  const cls = s.cancelled ? 'cancelled' : (s.delay_minutes ? 'late' : 'ontime');
+  const exp = s.cancelled ? 'Cancelled' : s.expected;
+  return '<tr><td><a href="#" onclick="euShowService(\\'' + s.service_id + '\\');return false">' + s.service_id + '</a></td>'
+    + '<td>' + s.scheduled + '</td><td class="' + cls + '">' + exp + '</td>'
+    + '<td>' + other + '</td><td>' + (s.operator || '') + '</td>'
+    + '<td>' + (s.platform || '—') + '</td>'
+    + '<td class="' + cls + '">' + (s.cancelled ? 'Cancelled' : (s.delay_minutes ? s.delay_minutes + ' min late' : 'On time')) + '</td></tr>';
+}
+async function euLoadBoard(kind) {
+  euKind = kind || euKind;
+  const c = document.getElementById('euCountry').value;
+  const station = document.getElementById('euStation').value.trim();
+  const rows = document.getElementById('euRows').value || 10;
+  const box = document.getElementById('euBoard');
+  box.innerHTML = '<p>Loading…</p>';
+  try {
+    const path = euKind === 'arrival'
+      ? '/api/europe/arrivals?country=' + c + '&station=' + encodeURIComponent(station) + '&rows=' + rows
+      : '/api/europe/departures?country=' + c + '&station=' + encodeURIComponent(station) + '&rows=' + rows;
+    const b = await api(path);
+    document.getElementById('euUpdated').textContent = b.generated_at || new Date().toLocaleTimeString();
+    const head = euKind === 'arrival' ? 'Arrivals' : 'Departures';
+    const otherCol = euKind === 'arrival' ? 'From' : 'To';
+    box.innerHTML = '<h3>' + head + ' — ' + (b.station_name || b.station_id) + ' (' + b.station_id + ')</h3>'
+      + (b.note ? '<p class="banner demo">' + b.note + '</p>' : '')
+      + '<table><tr><th>Service</th><th>Scheduled</th><th>Expected</th><th>' + otherCol + '</th><th>Operator</th><th>Platform</th><th>Status</th></tr>'
+      + b.services.map(s => euServiceRow(s, euKind)).join('') + '</table>';
+  } catch (e) { box.innerHTML = '<p style="color:#c00">Error: ' + e.message + '</p>'; }
+}
+function euShowService(id) {
+  document.getElementById('euServiceId').value = id;
+  euLoadService();
+}
+async function euLoadService() {
+  const c = document.getElementById('euCountry').value;
+  const id = document.getElementById('euServiceId').value.trim();
+  const box = document.getElementById('euService');
+  if (!id) { box.innerHTML = '<p>Enter a service ID.</p>'; return; }
+  box.innerHTML = '<p>Loading…</p>';
+  try {
+    const d = await api('/api/europe/service?country=' + c + '&serviceId=' + encodeURIComponent(id));
+    box.innerHTML = '<h3>' + d.origin + ' → ' + d.destination + ' (' + d.operator + ')</h3>'
+      + '<p>Scheduled ' + d.scheduled + ' · Expected ' + d.expected + ' · Platform ' + (d.platform || '—')
+      + (d.cancelled ? ' · <span class="cancelled">Cancelled</span>' : '') + '</p>'
+      + (d.note ? '<p class="banner demo">' + d.note + '</p>' : '')
+      + '<table><tr><th>Station</th><th>Scheduled</th><th>Expected</th><th>Platform</th><th>Status</th></tr>'
+      + d.calling_points.map(cp => '<tr><td>' + cp.name + ' (' + cp.crs + ')</td><td>' + cp.scheduled
+        + '</td><td>' + cp.expected + '</td><td>' + (cp.platform || '—') + '</td><td>'
+        + (cp.cancelled ? '<span class="cancelled">Cancelled</span>' : 'On time') + '</td></tr>').join('') + '</table>';
+  } catch (e) { box.innerHTML = '<p style="color:#c00">Error: ' + e.message + '</p>'; }
+}
 document.getElementById('histDate').value = new Date().toISOString().slice(0, 10);
-loadStatus(); loadBoard('departure'); loadWatchlist();
+loadStatus(); loadBoard('departure'); loadWatchlist(); euLoadStatus();
 refreshTimer = setInterval(() => {
   if (document.getElementById('autoRefresh').checked
       && document.getElementById('pane-live').classList.contains('active')) loadBoard();
+  if (document.getElementById('euAutoRefresh').checked
+      && document.getElementById('pane-europe').classList.contains('active')) euLoadBoard();
 }, 30000);
 </script>
 </body></html>

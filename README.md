@@ -43,6 +43,34 @@ operators and destinations for known stations). Every demo response
 includes `"source": "demo"` and a note saying it is demo data, so it
 can never be mistaken for live information.
 
+## Europe — live, no account needed
+
+The dashboard's fourth pane, and `GET /api/europe/*`, cover Italy,
+Belgium and Germany with **no key and no registration**. All three go
+through one normalised model in `src/europe.py`: every provider
+returns the same service shape
+`{service_id, uid, operator, scheduled "HH:MM", expected "HH:MM" |
+"On time" | "Cancelled", platform, status, delay_minutes, cancelled,
+cancel_reason, delay_reason, destination/origin, destination_crs/
+origin_crs}` and the same board shape
+`{source, country, station, station_id, station_name, generated_at,
+kind, filter_to, services}`. No provider-specific field names leak
+into `app.py`, the dashboard, or history. Times are converted to the
+station's local timezone (Europe/Rome, Europe/Brussels,
+Europe/Berlin); `delay_minutes` is the single source of truth for
+lateness. Station identifiers differ per country — Italy uses
+S-codes (`S01700` Milano Centrale, `S08409` Roma Termini), Belgium
+uses station names (`Brussels-South`), Germany uses numeric stop IDs
+(`8011160` Berlin Hbf) — and history keys are prefixed accordingly:
+`IT:S01700`, `BE:Brussels-South`, `DE:8011160`, so `/api/history`
+and `/api/stats` work for European stations too.
+
+| Country | Source | Auth | Endpoints | Verified |
+|---|---|---|---|---|
+| Italy | ViaggiaTreno (Trenitalia/RFI) | none, but send a browser-like `User-Agent` (plain HTTP, not HTTPS) or it 403s | `cercaStazione/{prefix}`, `partenze/{id}/{date}`, `arrivi/{id}/{date}`, `andamentoTreno/{originId}/{train}/{originTsMs}` | **Yes, live 5 Dec 2026** — Roma Termini S08409, Milano Centrale departures (e.g. train 9552 to Torino Porta Nuova, 16 min late). Covers Trenitalia + regional RFI operators, **not Italo**. Unofficial/undocumented, may change without notice. |
+| Belgium | iRail (SNCB/NMBS) | none | `https://api.irail.be/v1/liveboard/?station={name}&format=json`, `/stations/`, `/vehicle/?id={id}` | **Yes, live 5 Dec 2026** — Brussels-South, 39 departures. Delay is in **seconds**; `time` is the scheduled time. Rate limit 3 req/sec. |
+| Germany | db.transport.rest (DB HAFAS) | none | `https://v6.db.transport.rest/locations`, `/stops/{id}/departures`, `/stops/{id}/arrivals`, `/trips/{id}` | **No — not verified live.** Live checks from this server repeatedly fail with the connection closing (RemoteDisconnected), and the bahn.de direct departures endpoint answers `OPS_BLOCKED` for this client (its station search does work). The provider is implemented against the documented v6 shape and returns a clear 502 with the upstream error when it fails. **No data is faked as live.** |
+
 ## Run locally
 
 ```bash
@@ -57,7 +85,12 @@ DARWIN_API_KEY=<your key> .venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
 | Endpoint | Description |
 |---|---|
 | `GET /health` | `{"ok": true, "service": "uk-train-tracker"}` |
-| `GET /` | Dashboard (live board / service / history panes) |
+| `GET /` | Dashboard (live board / service / history / Europe panes) |
+| `GET /api/europe/status` | Per-country European source + verified-live flag |
+| `GET /api/europe/stations?country=it&q=roma` | European station search |
+| `GET /api/europe/departures?country=it&station=S01700` | European departure board |
+| `GET /api/europe/arrivals?country=be&station=Brussels-South` | European arrival board |
+| `GET /api/europe/service?country=be&serviceId=BE.NMBS.IC1919` | European service calling points |
 | `GET /api/status` | Source in use (`darwin` or `demo`) + history store |
 | `GET /api/stations?q=horsham` | Station search |
 | `GET /api/departures?station=HRH&to=VIC&rows=10` | Departure board |

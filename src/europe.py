@@ -1,0 +1,577 @@
+"""European train providers, behind ONE common normalised model.
+
+Providers (all no account / no key):
+  it — ViaggiaTreno (Trenitalia / RFI), unofficial, undocumented
+  be — iRail (SNCB/NMBS, Belgium), community JSON API
+  de — db.transport.rest (Deutsche Bahn / HAFAS, Germany + cross-border),
+       community proxy, best-effort
+
+Common model — no provider-specific field names leak past this file.
+A service is:
+  {service_id, uid, operator, scheduled "HH:MM", expected "HH:MM" |
+   "On time" | "Cancelled", platform, status, delay_minutes int|None,
+   cancelled bool, cancel_reason, delay_reason,
+   destination/origin, destination_crs/origin_crs}
+A board is:
+  {source, country, station, station_id, station_name, generated_at,
+   kind, filter_to, services: [...], note?}
+``station`` is the history key, e.g. "IT:S01700" / "BE:Brussels-South" /
+"DE:8011160", so the existing history store works for Europe too.
+``station_id`` is the provider's native identifier.
+
+Timezones: every epoch / ISO time is converted to the station's local
+time (Europe/Rome, Europe/Brussels, Europe/Berlin) for scheduled and
+expected. ``delay_minutes`` is the single source of truth for lateness:
+expected is derived from scheduled + delay_minutes, never copied from
+a provider's own "expected" string.
+"""
+from __future__ import annotations
+
+import json
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+
+TIMEOUT = 20
+UA_IT = "Mozilla/5.0 (uk-train-tracker/0.1)"
+UA = "uk-train-tracker/0.1"
+
+
+# ------------------------------------------------------------ common model
+
+def _hhmm(dt: datetime) -> str:
+    return dt.strftime("%H:%M")
+
+
+def _expected(scheduled: datetime, delay_minutes: int | None, cancelled: bool) -> str:
+    if cancelled:
+        return "Cancelled"
+    if delay_minutes is None:
+        return _hhmm(scheduled)
+    if delay_minutes == 0:
+        return "On time"
+    return _hhmm(scheduled + timedelta(minutes=delay_minutes))
+
+
+def _status(delay_minutes: int | None, cancelled: bool) -> str:
+    if cancelled:
+        return "Cancelled"
+    if delay_minutes is None:
+        return "Scheduled"
+    if delay_minutes <= 0:
+        return "On time"
+    return f"{delay_minutes} min late"
+
+
+def _service(*, service_id: str, uid: str, operator: str, scheduled: datetime,
+             delay_minutes: int | None, cancelled: bool, platform: str,
+             other_name: str, other_crs: str, kind: str,
+             cancel_reason: str = "", delay_reason: str = "") -> dict:
+    svc = {
+        "service_id": service_id,
+        "uid": uid,
+        "operator": operator,
+        "scheduled": _hhmm(scheduled),
+        "expected": _expected(scheduled, delay_minutes, cancelled),
+        "platform": platform or "",
+        "status": _status(delay_minutes, cancelled),
+        "delay_minutes": delay_minutes,
+        "cancelled": bool(cancelled),
+        "cancel_reason": cancel_reason,
+        "delay_reason": delay_reason,
+    }
+    if kind == "departure":
+        svc["destination"] = other_name
+        svc["destination_crs"] = other_crs
+    else:
+        svc["origin"] = other_name
+        svc["origin_crs"] = other_crs
+    return svc
+
+
+def _board(*, source: str, country: str, station_id: str, station_name: str,
+           kind: str, services: list, filter_to: str | None = None,
+           note: str | None = None) -> dict:
+    board = {
+        "source": source,
+        "country": country,
+        "station": f"{country.upper()}:{station_id}",
+        "station_id": station_id,
+        "station_name": station_name,
+        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "kind": kind,
+        "filter_to": filter_to,
+        "services": services,
+    }
+    if note:
+        board["note"] = note
+    return board
+
+
+def _title(name: str) -> str:
+    out = []
+    for w in (name or "").strip().split():
+        # Keep short all-caps abbreviations (e.g. "L.L.", "S.M.N.") as-is.
+        out.append(w if (w.isupper() and len(w) <= 5) else w.capitalize())
+    return " ".join(out)
+
+
+def _get_json(url: str, label: str, headers: dict | None = None):
+    req = urllib.request.Request(url, headers=headers or {"User-Agent": UA})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode(errors="replace")[:300]
+        raise RuntimeError(f"{label} HTTP {exc.code}: {body}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"{label} request failed: {exc}") from exc
+
+
+def _parse_iso(value: str) -> datetime | None:
+    if not value:
+        return None
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def _dt_from_epoch(value, tz: ZoneInfo) -> datetime | None:
+    try:
+        return datetime.fromtimestamp(int(value) / 1000 if int(value) > 10_000_000_000 else int(value), tz)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+# ------------------------------------------------------------------- Italy
+
+IT_NOTE = (
+    "ViaggiaTreno (Trenitalia/RFI) — unofficial, undocumented API; "
+    "may change without notice. Covers Trenitalia and regional RFI "
+    "operators, NOT Italo."
+)
+IT_FALLBACK = [
+    {"stationName": "Roma Termini", "stationId": "S08409"},
+    {"stationName": "Milano Centrale", "stationId": "S01700"},
+]
+
+
+class ItalyProvider:
+    country = "it"
+    label = "ViaggiaTreno"
+    source = "viaggiatreno"
+    tz = ZoneInfo("Europe/Rome")
+    note = IT_NOTE
+    verified_live = True
+    base = "http://www.viaggiatreno.it/infomobilita/resteasy/viaggiatreno"
+
+    def search_stations(self, q: str) -> list[dict]:
+        try:
+            data = _get_json(f"{self.base}/cercaStazione/{urllib.parse.quote(q.strip().upper())}",
+                             self.label, headers={"User-Agent": UA_IT})
+        except Exception:  # noqa: BLE001 — fall back to the known stations
+            needle = q.strip().lower()
+            return [s for s in IT_FALLBACK if needle in s["stationName"].lower()]
+        return [{"stationName": _title(d.get("nomeBreve") or d.get("nomeLungo") or ""),
+                 "stationId": d.get("id", "")}
+                for d in (data or []) if isinstance(d, dict) and d.get("id")][:20]
+
+    def _date_str(self) -> str:
+        return datetime.now(self.tz).strftime("%a %b %d %Y %H:%M:%S")
+
+    def get_board(self, station: str, kind: str = "departure",
+                  rows: int = 10, to: str | None = None) -> dict:
+        station = station.strip().upper()
+        endpoint = "arrivi" if kind == "arrival" else "partenze"
+        url = (f"{self.base}/{endpoint}/{station}/"
+               f"{urllib.parse.quote(self._date_str())}")
+        data = _get_json(url, self.label, headers={"User-Agent": UA_IT})
+        services = []
+        for item in data or []:
+            if not isinstance(item, dict):
+                continue
+            if kind == "arrival":
+                sched_ms = item.get("orarioArrivo")
+                other = item.get("origine") or ""
+                other_crs = item.get("codOrigine") or ""
+                platform = (item.get("binarioEffettivoArrivoDescrizione")
+                            or item.get("binarioProgrammatoArrivoDescrizione") or "")
+            else:
+                sched_ms = item.get("orarioPartenza")
+                other = item.get("destinazione") or ""
+                other_crs = item.get("codDestinazione") or ""
+                platform = (item.get("binarioEffettivoPartenzaDescrizione")
+                            or item.get("binarioProgrammatoPartenzaDescrizione") or "")
+            if to and other_crs and other_crs.upper() != to.upper():
+                continue
+            scheduled = _dt_from_epoch(sched_ms, self.tz)
+            if scheduled is None:
+                continue
+            delay = item.get("ritardo")
+            delay_minutes = int(delay) if isinstance(delay, (int, float)) else None
+            cancelled = item.get("provvedimento") == 1
+            origin = item.get("codOrigine") or station
+            ts = item.get("dataPartenzaTreno")
+            services.append(_service(
+                service_id=f"IT:{origin}:{item.get('numeroTreno')}:{ts}",
+                uid=str(item.get("numeroTreno") or ""),
+                operator="Trenitalia",
+                scheduled=scheduled, delay_minutes=delay_minutes,
+                cancelled=cancelled, platform=str(platform or ""),
+                other_name=_title(other), other_crs=other_crs, kind=kind,
+                cancel_reason="Cancelled by operator" if cancelled else "",
+            ))
+            if len(services) >= rows:
+                break
+        station_name = next((s["stationName"] for s in IT_FALLBACK
+                             if s["stationId"] == station), station)
+        return _board(source=self.source, country=self.country,
+                      station_id=station, station_name=station_name,
+                      kind=kind, services=services, filter_to=to, note=self.note)
+
+    def get_service_details(self, service_id: str) -> dict:
+        # service_id: "IT:{originId}:{trainNumber}:{originTimestampMs}"
+        parts = service_id.split(":")
+        if len(parts) != 4 or parts[0] != "IT":
+            raise RuntimeError(f"Unrecognised Italian service id: {service_id}")
+        _, origin, number, ts = parts
+        data = _get_json(f"{self.base}/andamentoTreno/{origin}/{number}/{ts}",
+                         self.label, headers={"User-Agent": UA_IT})
+        points = []
+        for stop in data.get("fermate") or []:
+            sched_ms = stop.get("programmata") or stop.get("partenza_teorica") or stop.get("arrivo_teorico")
+            scheduled = _dt_from_epoch(sched_ms, self.tz)
+            if scheduled is None:
+                continue
+            delay = stop.get("ritardo")
+            delay_minutes = int(delay) if isinstance(delay, (int, float)) else None
+            platform = (stop.get("binarioEffettivoPartenzaDescrizione")
+                        or stop.get("binarioEffettivoArrivoDescrizione")
+                        or stop.get("binarioProgrammatoPartenzaDescrizione")
+                        or stop.get("binarioProgrammatoArrivoDescrizione") or "")
+            points.append({
+                "name": _title(stop.get("stazione") or ""),
+                "crs": stop.get("id") or "",
+                "scheduled": _hhmm(scheduled),
+                "expected": _expected(scheduled, delay_minutes, False),
+                "actual": "",
+                "platform": str(platform or ""),
+                "cancelled": False,
+            })
+        if not points:
+            raise RuntimeError("ViaggiaTreno returned no calling points for this train")
+        first, last = points[0], points[-1]
+        return {
+            "source": self.source, "country": self.country,
+            "service_id": service_id, "operator": "Trenitalia",
+            "scheduled": first["scheduled"], "expected": first["expected"],
+            "platform": first["platform"], "cancelled": False,
+            "origin": first["name"], "destination": last["name"],
+            "calling_points": points, "note": self.note,
+        }
+
+
+# ---------------------------------------------------------------- Belgium
+
+BE_NOTE = "iRail (SNCB/NMBS) — community JSON API, no key. Rate limit 3 req/sec."
+BE_FALLBACK = [
+    {"stationName": "Brussels-South", "stationId": "Brussels-South"},
+    {"stationName": "Brussels-Central", "stationId": "Brussels-Central"},
+    {"stationName": "Antwerp-Central", "stationId": "Antwerp-Central"},
+    {"stationName": "Ghent-Sint-Pieters", "stationId": "Ghent-Sint-Pieters"},
+    {"stationName": "Bruges", "stationId": "Bruges"},
+    {"stationName": "Leuven", "stationId": "Leuven"},
+    {"stationName": "Liège-Guillemins", "stationId": "Liège-Guillemins"},
+]
+
+
+class BelgiumProvider:
+    country = "be"
+    label = "iRail"
+    source = "irail"
+    tz = ZoneInfo("Europe/Brussels")
+    note = BE_NOTE
+    verified_live = True
+    base = "https://api.irail.be/v1"
+
+    def search_stations(self, q: str) -> list[dict]:
+        try:
+            data = _get_json(f"{self.base}/stations/?format=json&lang=en", self.label)
+            all_stations = data.get("station") or []
+        except Exception:  # noqa: BLE001
+            all_stations = []
+        needle = q.strip().lower()
+        if all_stations:
+            out = []
+            for s in all_stations:
+                name = s.get("name") or ""
+                if needle in name.lower() or needle in (s.get("standardname") or "").lower():
+                    out.append({"stationName": name, "stationId": name})
+                if len(out) >= 10:
+                    break
+            return out
+        return [s for s in BE_FALLBACK if needle in s["stationName"].lower()]
+
+    def get_board(self, station: str, kind: str = "departure",
+                  rows: int = 10, to: str | None = None) -> dict:
+        station = station.strip()
+        url = (f"{self.base}/liveboard/?station={urllib.parse.quote(station)}"
+               f"&format=json&lang=en")
+        data = _get_json(url, self.label)
+        key = "arrivals" if kind == "arrival" else "departures"
+        raw = (data.get(key) or {}).get("departure" if kind == "departure" else "arrival") or []
+        if isinstance(raw, dict):
+            raw = [raw]
+        services = []
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            scheduled = _dt_from_epoch(item.get("time"), self.tz)
+            if scheduled is None:
+                continue
+            delay_sec = item.get("delay")
+            delay_minutes = (round(int(delay_sec) / 60)
+                             if isinstance(delay_sec, (int, float, str)) and str(delay_sec).lstrip("-").isdigit()
+                             else None)
+            cancelled = str(item.get("canceled")) == "1"
+            platform = item.get("platform") or ""
+            if platform == "?":
+                platform = ""
+            info = item.get("stationinfo") or {}
+            vehicle = item.get("vehicle") or ""
+            vinfo = item.get("vehicleinfo") or {}
+            services.append(_service(
+                service_id=vehicle, uid=str(vinfo.get("number") or vehicle),
+                operator="SNCB/NMBS", scheduled=scheduled,
+                delay_minutes=delay_minutes, cancelled=cancelled,
+                platform=str(platform),
+                other_name=item.get("station") or "",
+                other_crs=info.get("id") or "", kind=kind,
+                cancel_reason="Cancelled by operator" if cancelled else "",
+            ))
+            if len(services) >= rows:
+                break
+        return _board(source=self.source, country=self.country,
+                      station_id=station, station_name=data.get("station") or station,
+                      kind=kind, services=services, filter_to=to, note=self.note)
+
+    def get_service_details(self, service_id: str) -> dict:
+        vehicle = service_id[3:] if service_id.startswith("BE:") else service_id
+        data = _get_json(f"{self.base}/vehicle/?id={urllib.parse.quote(vehicle)}&format=json",
+                         self.label)
+        stops = (data.get("stops") or {}).get("stop") or []
+        if isinstance(stops, dict):
+            stops = [stops]
+        points = []
+        for stop in stops:
+            sched = stop.get("scheduledDepartureTime") or stop.get("scheduledArrivalTime")
+            scheduled = _dt_from_epoch(sched, self.tz)
+            if scheduled is None:
+                continue
+            delay_sec = stop.get("departureDelay") or stop.get("arrivalDelay") or stop.get("delay")
+            delay_minutes = (round(int(delay_sec) / 60)
+                             if delay_sec is not None and str(delay_sec).lstrip("-").isdigit()
+                             else None)
+            cancelled = (str(stop.get("departureCanceled")) == "1"
+                         or str(stop.get("arrivalCanceled")) == "1")
+            platform = stop.get("platform") or ""
+            if platform == "?":
+                platform = ""
+            points.append({
+                "name": stop.get("station") or "",
+                "crs": (stop.get("stationinfo") or {}).get("id") or "",
+                "scheduled": _hhmm(scheduled),
+                "expected": _expected(scheduled, delay_minutes, cancelled),
+                "actual": "",
+                "platform": str(platform),
+                "cancelled": cancelled,
+            })
+        if not points:
+            raise RuntimeError("iRail returned no stops for this train")
+        first, last = points[0], points[-1]
+        vinfo = data.get("vehicleinfo") or {}
+        return {
+            "source": self.source, "country": self.country,
+            "service_id": vehicle, "operator": "SNCB/NMBS",
+            "scheduled": first["scheduled"], "expected": first["expected"],
+            "platform": first["platform"],
+            "cancelled": any(p["cancelled"] for p in points),
+            "origin": first["name"], "destination": last["name"],
+            "calling_points": points, "note": self.note,
+        }
+
+
+# ---------------------------------------------------------------- Germany
+
+DE_NOTE = (
+    "db.transport.rest (Deutsche Bahn HAFAS) — free, no key, community "
+    "proxy, best-effort. Live checks from this server repeatedly fail "
+    "with the connection closing, so German boards may return a 502; "
+    "the bahn.de departures endpoint is also blocked for this client "
+    "(OPS_BLOCKED). No data is faked."
+)
+DE_FALLBACK = [
+    {"stationName": "Berlin Hbf", "stationId": "8011160"},
+    {"stationName": "München Hbf", "stationId": "8000261"},
+    {"stationName": "Hamburg Hbf", "stationId": "8002549"},
+    {"stationName": "Frankfurt (Main) Hbf", "stationId": "8000105"},
+    {"stationName": "Köln Hbf", "stationId": "8000207"},
+    {"stationName": "Stuttgart Hbf", "stationId": "8000096"},
+    {"stationName": "Düsseldorf Hbf", "stationId": "8000086"},
+    {"stationName": "Leipzig Hbf", "stationId": "8010205"},
+]
+
+
+class GermanyProvider:
+    country = "de"
+    label = "db.transport.rest"
+    source = "db-transport-rest"
+    tz = ZoneInfo("Europe/Berlin")
+    note = DE_NOTE
+    verified_live = False
+    base = "https://v6.db.transport.rest"
+
+    def search_stations(self, q: str) -> list[dict]:
+        try:
+            data = _get_json(f"{self.base}/locations?query={urllib.parse.quote(q.strip())}&results=10",
+                             self.label)
+            return [{"stationName": d.get("name", ""), "stationId": str(d.get("id", ""))}
+                    for d in (data or []) if isinstance(d, dict) and d.get("id")][:10]
+        except Exception:  # noqa: BLE001 — v6 is flaky from here; fall back
+            needle = q.strip().lower()
+            return [s for s in DE_FALLBACK if needle in s["stationName"].lower()]
+
+    def _board_list(self, station: str, kind: str, rows: int) -> list:
+        endpoint = "arrivals" if kind == "arrival" else "departures"
+        url = (f"{self.base}/stops/{urllib.parse.quote(station)}/{endpoint}"
+               f"?duration=120&results={rows}")
+        data = _get_json(url, self.label)
+        if isinstance(data, dict):
+            return data.get(endpoint) or data.get("departures") or data.get("arrivals") or []
+        return data or []
+
+    def get_board(self, station: str, kind: str = "departure",
+                  rows: int = 10, to: str | None = None) -> dict:
+        station = station.strip()
+        raw = self._board_list(station, kind, rows)
+        services = []
+        station_name = station
+        for item in raw:
+            if not isinstance(item, dict):
+                continue
+            stop = item.get("stop") or {}
+            if stop.get("name"):
+                station_name = stop["name"]
+            when = _parse_iso(item.get("when") or "")
+            planned = _parse_iso(item.get("plannedWhen") or "")
+            scheduled = planned or (when - timedelta(seconds=item.get("delay") or 0) if when else None)
+            if scheduled is None:
+                continue
+            if scheduled.tzinfo is None:
+                scheduled = scheduled.replace(tzinfo=self.tz)
+            else:
+                scheduled = scheduled.astimezone(self.tz)
+            delay_sec = item.get("delay")
+            delay_minutes = (round(delay_sec / 60)
+                             if isinstance(delay_sec, (int, float)) else None)
+            cancelled = bool(item.get("cancelled"))
+            line = item.get("line") or {}
+            operator = (line.get("operator") or {}).get("name") or "Deutsche Bahn"
+            trip_id = item.get("tripId") or ""
+            services.append(_service(
+                service_id=f"DE:{trip_id}" if trip_id else f"DE:{line.get('name','')}:{item.get('when','')}",
+                uid=trip_id,
+                operator=operator, scheduled=scheduled,
+                delay_minutes=delay_minutes, cancelled=cancelled,
+                platform=str(item.get("platform") or item.get("plannedPlatform") or ""),
+                other_name=item.get("direction") or "",
+                other_crs="", kind=kind,
+                cancel_reason="Cancelled by operator" if cancelled else "",
+            ))
+            if len(services) >= rows:
+                break
+        return _board(source=self.source, country=self.country,
+                      station_id=station, station_name=station_name,
+                      kind=kind, services=services, filter_to=to, note=self.note)
+
+    def get_service_details(self, service_id: str) -> dict:
+        trip_id = service_id[3:] if service_id.startswith("DE:") else service_id
+        data = _get_json(f"{self.base}/trips/{urllib.parse.quote(trip_id)}", self.label)
+        trip = data.get("trip") if isinstance(data, dict) else data
+        if not isinstance(trip, dict):
+            raise RuntimeError("db.transport.rest returned no trip for this id")
+        stopovers = trip.get("stopovers") or []
+        points = []
+        for so in stopovers:
+            stop = so.get("stop") or {}
+            sched_s = so.get("plannedDeparture") or so.get("plannedArrival")
+            exp_s = so.get("departure") or so.get("arrival")
+            scheduled = _parse_iso(sched_s or "")
+            expected_dt = _parse_iso(exp_s or "")
+            if scheduled is None:
+                continue
+            if scheduled.tzinfo is not None:
+                scheduled = scheduled.astimezone(self.tz)
+            delay_minutes = None
+            if expected_dt is not None:
+                if expected_dt.tzinfo is not None:
+                    expected_dt = expected_dt.astimezone(self.tz)
+                delay_minutes = round((expected_dt - scheduled).total_seconds() / 60)
+            cancelled = bool(so.get("cancelled"))
+            points.append({
+                "name": stop.get("name") or "",
+                "crs": str(stop.get("id") or ""),
+                "scheduled": _hhmm(scheduled),
+                "expected": _expected(scheduled, delay_minutes, cancelled),
+                "actual": "",
+                "platform": str(so.get("platform") or so.get("plannedPlatform") or ""),
+                "cancelled": cancelled,
+            })
+        if not points:
+            raise RuntimeError("db.transport.rest returned no stopovers for this trip")
+        first, last = points[0], points[-1]
+        line = trip.get("line") or {}
+        return {
+            "source": self.source, "country": self.country,
+            "service_id": service_id,
+            "operator": (line.get("operator") or {}).get("name") or "Deutsche Bahn",
+            "scheduled": first["scheduled"], "expected": first["expected"],
+            "platform": first["platform"],
+            "cancelled": any(p["cancelled"] for p in points),
+            "origin": first["name"], "destination": last["name"],
+            "calling_points": points, "note": self.note,
+        }
+
+
+PROVIDERS = {
+    "it": ItalyProvider(),
+    "be": BelgiumProvider(),
+    "de": GermanyProvider(),
+}
+
+COUNTRY_NAMES = {"it": "Italy", "be": "Belgium", "de": "Germany"}
+
+
+def get_provider(country: str):
+    provider = PROVIDERS.get((country or "").strip().lower())
+    if provider is None:
+        raise ValueError(f"Unknown country: {country!r} (use it, be or de)")
+    return provider
+
+
+def status() -> dict:
+    return {
+        "countries": {
+            code: {
+                "name": COUNTRY_NAMES[code],
+                "source": p.source,
+                "label": p.label,
+                "verified_live": p.verified_live,
+                "note": p.note,
+            }
+            for code, p in PROVIDERS.items()
+        }
+    }
