@@ -1,5 +1,6 @@
 data/history.jsonl
 data/watchlist.json
+data/station_coords.json
 __pycache__/
 .venv/
 *.pyc

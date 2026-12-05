@@ -45,8 +45,10 @@ can never be mistaken for live information.
 
 ## Europe — live, no account needed
 
-The dashboard's fourth pane, and `GET /api/europe/*`, cover Italy,
-Belgium and Germany with **no key and no registration**. All three go
+Italy, Belgium and Germany each have their own dashboard tab
+(Italy / Belgium / Germany — no shared "Europe" pane and no country
+selector), and `GET /api/europe/*` covers them with **no key and no
+registration**. All three go
 through one normalised model in `src/europe.py`: every provider
 returns the same service shape
 `{service_id, uid, operator, scheduled "HH:MM", expected "HH:MM" |
@@ -85,7 +87,7 @@ DARWIN_API_KEY=<your key> .venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
 | Endpoint | Description |
 |---|---|
 | `GET /health` | `{"ok": true, "service": "uk-train-tracker"}` |
-| `GET /` | Dashboard (live board / service / history / Europe panes) |
+| `GET /` | Dashboard (Live board / Service details / History & stats / Italy / Belgium / Germany / Track a train panes) |
 | `GET /api/europe/status` | Per-country European source + verified-live flag |
 | `GET /api/europe/stations?country=it&q=roma` | European station search |
 | `GET /api/europe/departures?country=it&station=S01700` | European departure board |
@@ -96,9 +98,53 @@ DARWIN_API_KEY=<your key> .venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
 | `GET /api/departures?station=HRH&to=VIC&rows=10` | Departure board |
 | `GET /api/arrivals?station=HRH&rows=10` | Arrival board |
 | `GET /api/service?serviceId=...` | Calling points for one service |
+| `GET /api/route?country=uk\|it\|be\|de&serviceId=...` | Route polyline + train position for the map (see below) |
 | `GET /api/history?station=HRH&date=YYYY-MM-DD` | Stored snapshots |
 | `GET /api/stats?station=HRH&days=7` | Punctuality stats from history |
 | `GET/POST/DELETE /api/watchlist` | Stations polled automatically |
+
+## Track a train — live map
+
+The dashboard's **Track a train** tab draws the train's route on a
+Leaflet/OpenStreetMap map and updates it every 30 seconds while the
+tab is open. Pick a train from any board (the **Track** link next to
+each service, in the UK board, the UK service pane, and each country
+pane) or paste a service ID and choose the country.
+
+`GET /api/route?country=uk|it|be|de&serviceId=...` (country defaults
+to `uk`; unknown country → 400, upstream failure or no mappable
+points → 502) returns one normalised route in `src/route.py`:
+`{source, country, service_id, operator, origin, destination,
+scheduled, expected, delay_minutes, cancelled, generated_at, status,
+position: {lat, lon, source: "live"|"estimated"|"station", between,
+at_station, progress}, next_stop, stations: [{name, code, lat, lon,
+scheduled, expected, platform, cancelled, passed, is_next}],
+polyline: [[lat, lon], ...], unmapped_stops, note}`. The map draws
+the full route in grey, the travelled part in blue, station markers
+(passed green, next orange, future grey) and the train as a blue
+circle. If the Leaflet CDN fails to load, the tab falls back to a
+plain list of calling points instead of a blank area.
+
+Position accuracy, stated honestly on the map and in the response's
+`note`:
+
+| Country | Position |
+|---|---|
+| Belgium | **Live** — iRail's vehicle endpoint reports the train's actual lat/lon (`vehicleinfo`), used as-is. |
+| UK | **Estimated from the timetable** — Darwin reports calling-point times, not a location. The train is shown at a station when due there within 2 minutes, otherwise interpolated in time between the last departed stop and the next stop. |
+| Italy | **Estimated from the timetable** — same as the UK, from ViaggiaTreno's calling points and delays. |
+| Germany | **Estimated from the timetable** when the upstream works at all — db.transport.rest is flaky and the route returns a 502 when it fails. |
+
+Station coordinates come from `src/geo.py`: a built-in seed table
+(UK CRS codes, Italian S-codes, German stop IDs, plus station names),
+then an on-disk cache `data/station_coords.json` (gitignored), then
+Nominatim (OpenStreetMap, throttled to 1 request/second). Stops that
+cannot be placed are dropped from the polyline and counted in
+`unmapped_stops` — coordinates are never invented. Service details
+were extended with per-point `scheduled_ts` / `expected_ts`,
+`lat` / `lon`, `arrived` / `departed` (and Belgium's top-level
+`live_position`) in `src/darwin.py` and `src/europe.py`; the
+existing dashboard ignores the extra fields.
 
 ## History & Upstash
 

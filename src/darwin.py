@@ -256,19 +256,51 @@ def live_board(station: str, to: str | None = None, rows: int = 10,
     }
 
 
+def _hhmm_ts(hhmm: str, now: datetime) -> int | None:
+    """Unix seconds for a Darwin "HH:MM" time, assuming today, with
+    midnight rollover (shift by a day if more than 12h from now)."""
+    if not hhmm or ":" not in str(hhmm):
+        return None
+    try:
+        hour, minute = (int(p) for p in str(hhmm).split(":")[:2])
+    except ValueError:
+        return None
+    candidate = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if candidate > now + timedelta(hours=12):
+        candidate -= timedelta(days=1)
+    elif candidate < now - timedelta(hours=12):
+        candidate += timedelta(days=1)
+    return int(candidate.timestamp())
+
+
 def live_service_details(service_id: str) -> dict:
     """Live Darwin GetServiceDetails for one service."""
     raw = _darwin_get(f"/GetServiceDetails/{urllib.parse.quote(service_id, safe='')}")
+    from zoneinfo import ZoneInfo
+    now = datetime.now(ZoneInfo("Europe/London"))
     calling = []
     for cp in raw.get("callingPoints") or []:
+        scheduled = cp.get("st") or ""
+        expected = cp.get("et") or ""
+        actual = cp.get("at") or ""
+        sched_ts = _hhmm_ts(scheduled, now)
+        exp_ts = _hhmm_ts(expected, now)
+        if exp_ts is None:
+            exp_ts = sched_ts
+        happened = bool(actual) and actual.lower() not in ("on time",)
         calling.append({
             "name": cp.get("locationName", ""),
             "crs": cp.get("crs", ""),
-            "scheduled": cp.get("st") or "",
-            "expected": cp.get("et") or "",
-            "actual": cp.get("at") or "",
+            "scheduled": scheduled,
+            "expected": expected,
+            "actual": actual,
             "platform": cp.get("platform") or "",
             "cancelled": bool(cp.get("isCancelled")),
+            "scheduled_ts": sched_ts,
+            "expected_ts": exp_ts,
+            "delay_minutes": _delay_minutes(scheduled, expected),
+            "arrived": happened,
+            "departed": happened,
         })
     return {
         "source": "darwin",
@@ -368,31 +400,53 @@ def demo_board(station: str, to: str | None = None, rows: int = 10,
 
 
 def demo_service_details(service_id: str) -> dict:
-    """Demo calling points for a demo service id (or any id)."""
+    """Demo calling points for a demo service id (or any id).
+
+    For a real demo board id (``DEMO-{station}-{HHMM}-{i}``) the
+    destination and start time are taken from the id, using the same
+    deterministic seed/index as ``demo_board``, so the route matches
+    the board row the user clicked.
+    """
     parts = service_id.split("-")
     station = parts[1] if len(parts) > 2 and parts[0] == "DEMO" else "HRH"
     routes = DEMO_ROUTES.get(station, GENERIC_ROUTES)
-    dest_name, dest_crs, operator = routes[0]
-    now = datetime.now().replace(minute=0, second=0, microsecond=0)
+    now = datetime.now()
+    start = now.replace(minute=0, second=0, microsecond=0)
+    idx = 0
+    if len(parts) > 3 and parts[0] == "DEMO":
+        try:
+            hhmm = parts[2]
+            start = now.replace(hour=int(hhmm[:2]), minute=int(hhmm[2:]),
+                                second=0, microsecond=0)
+            idx = int(parts[3])
+        except (ValueError, IndexError):
+            pass
+    seed = _demo_seed(station, now)
+    dest_name, dest_crs, operator = routes[(seed + idx) % len(routes)]
     points = []
     stops = [("Horsham", "HRH"), ("Crawley", "CRW"), ("Three Bridges", "TBD"),
              ("Gatwick Airport", "GTW"), ("East Croydon", "ECR"),
              (dest_name, dest_crs)]
     for j, (name, crs) in enumerate(stops):
-        t = now + timedelta(minutes=12 * j)
+        t = start + timedelta(minutes=12 * j)
         points.append({
             "name": name, "crs": crs,
             "scheduled": t.strftime("%H:%M"),
             "expected": t.strftime("%H:%M"),
             "actual": "", "platform": str(1 + j % 3), "cancelled": False,
+            "scheduled_ts": int(t.timestamp()),
+            "expected_ts": int(t.timestamp()),
+            "delay_minutes": 0,
+            "arrived": False,
+            "departed": False,
         })
     return {
         "source": "demo",
         "note": DEMO_NOTE,
         "service_id": service_id,
         "operator": operator,
-        "scheduled": now.strftime("%H:%M"),
-        "expected": now.strftime("%H:%M"),
+        "scheduled": start.strftime("%H:%M"),
+        "expected": start.strftime("%H:%M"),
         "platform": "2",
         "cancelled": False,
         "origin": stops[0][0],

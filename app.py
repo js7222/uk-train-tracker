@@ -12,6 +12,8 @@ app runs in demo mode with clearly labelled generated data.
   GET  /api/departures?station=HRH&to=VIC&rows=10
   GET  /api/arrivals?station=HRH&rows=10
   GET  /api/service?serviceId=...
+  GET  /api/route?country=uk|it|be|de&serviceId=...
+         -> route polyline + live/estimated train position for the map
   GET  /api/history?station=HRH&date=YYYY-MM-DD
   GET  /api/stats?station=HRH&days=7
   GET/POST/DELETE /api/watchlist  -> stations polled every 5 minutes
@@ -32,7 +34,7 @@ from pathlib import Path
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from src import darwin, europe, history
+from src import darwin, europe, history, route
 from src import upstash_store
 
 ROOT = Path(__file__).resolve().parent
@@ -222,6 +224,22 @@ def europe_service(country: str = Query(...),
         return JSONResponse({"error": str(exc)}, status_code=502)
 
 
+@app.get("/api/route")
+def route_endpoint(country: str = Query("uk"),
+                   serviceId: str = Query(..., min_length=1)):
+    country = (country or "").strip().lower()
+    if country not in ("uk", "it", "be", "de"):
+        return JSONResponse(
+            {"error": f"Unknown country: {country!r} (use uk, it, be or de)"},
+            status_code=400)
+    try:
+        return route.build_route(country, serviceId)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except Exception as exc:  # noqa: BLE001 — provider failure / no mappable points
+        return JSONResponse({"error": str(exc)}, status_code=502)
+
+
 @app.get("/api/watchlist")
 def watchlist_get():
     return {"watchlist": _load_watchlist()}
@@ -260,7 +278,10 @@ def watchlist_remove(station: str = Query(..., min_length=3, max_length=3)):
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>UK Train Tracker</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
+#trackMap{height:480px;width:100%;border:1px solid #888;border-radius:6px}
+.track-fallback{border:1px solid #888;border-radius:6px;padding:10px}
 body{font-family:system-ui,sans-serif;max-width:900px;margin:2em auto;padding:0 1em}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 10px;text-align:left}
 th{background:#f0f0f0}
@@ -278,10 +299,13 @@ small{color:#555}
 <h1>UK Train Tracker</h1>
 <div id="banner" class="banner demo">Checking data source…</div>
 <div>
-<button class="tab active" onclick="showPane('live',this)">Live board</button>
-<button class="tab" onclick="showPane('service',this)">Service details</button>
-<button class="tab" onclick="showPane('history',this)">History &amp; stats</button>
-<button class="tab" onclick="showPane('europe',this)">Europe</button>
+<button class="tab active" id="tab-live" onclick="showPane('live',this)">Live board</button>
+<button class="tab" id="tab-service" onclick="showPane('service',this)">Service details</button>
+<button class="tab" id="tab-history" onclick="showPane('history',this)">History &amp; stats</button>
+<button class="tab" id="tab-it" onclick="showPane('it',this)">Italy</button>
+<button class="tab" id="tab-be" onclick="showPane('be',this)">Belgium</button>
+<button class="tab" id="tab-de" onclick="showPane('de',this)">Germany</button>
+<button class="tab" id="tab-track" onclick="showPane('track',this)">Track a train</button>
 </div>
 
 <div id="pane-live" class="pane active">
@@ -321,31 +345,86 @@ small{color:#555}
 <div id="histTable"></div>
 </div>
 
-<div id="pane-europe" class="pane">
-<h2>Europe — live boards, no account needed</h2>
-<p id="euNote" class="banner demo">Italy (ViaggiaTreno), Belgium (iRail) and Germany (db.transport.rest). All keyless; see the per-country notes below.</p>
-<p><label>Country: <select id="euCountry" onchange="euCountryChanged()">
-<option value="it">Italy — ViaggiaTreno</option>
-<option value="be">Belgium — iRail</option>
-<option value="de">Germany — db.transport.rest</option>
-</select></label>
-<label>Station: <input id="euStationSearch" placeholder="e.g. Milano, Brussels, Berlin" size="22" oninput="euSearchStations()"></label>
-<span id="euSearchResults"></span></p>
-<p><label>Station ID: <input id="euStation" value="S01700" size="20"></label>
-<label>Rows: <input id="euRows" type="number" value="10" min="1" max="50" style="width:60px"></label></p>
+<div id="pane-it" class="pane">
+<h2>Italy — live boards, no account needed</h2>
+<p class="banner demo">ViaggiaTreno (Trenitalia/RFI) — unofficial, undocumented API; may change without notice. Covers Trenitalia and regional RFI operators, NOT Italo.</p>
+<p><label>Station: <input id="itStationSearch" placeholder="e.g. Milano, Roma" size="22" oninput="countrySearch('it')"></label>
+<span id="itSearchResults"></span></p>
+<p><label>Station ID: <input id="itStation" value="S01700" size="20"></label>
+<label>Rows: <input id="itRows" type="number" value="10" min="1" max="50" style="width:60px"></label></p>
 <p>
-<button onclick="euLoadBoard('departure')">Departures</button>
-<button onclick="euLoadBoard('arrival')">Arrivals</button>
-<label><input type="checkbox" id="euAutoRefresh" checked> Auto-refresh every 30s</label>
+<button onclick="countryLoadBoard('it','departure')">Departures</button>
+<button onclick="countryLoadBoard('it','arrival')">Arrivals</button>
+<label><input type="checkbox" id="itAutoRefresh" checked> Auto-refresh every 30s</label>
 </p>
-<p><small>Italy uses S-codes (e.g. S01700 Milano Centrale, S08409 Roma Termini). Belgium uses station names (e.g. Brussels-South). Germany uses numeric stop IDs (e.g. 8011160 Berlin Hbf). Last updated: <span id="euUpdated">—</span></small></p>
-<div id="euBoard"></div>
+<p><small>Italy uses S-codes (e.g. S01700 Milano Centrale, S08409 Roma Termini). Last updated: <span id="itUpdated">—</span></small></p>
+<div id="itBoard"></div>
 <h3>Service details</h3>
-<p><label>Service ID: <input id="euServiceId" size="40" placeholder="e.g. IT:S01700:9552:1796425200000"></label>
-<button onclick="euLoadService()">Show calling points</button></p>
-<div id="euService"></div>
+<p><label>Service ID: <input id="itServiceId" size="40" placeholder="e.g. IT:S01700:9552:1796425200000"></label>
+<button onclick="countryLoadService('it')">Show calling points</button></p>
+<div id="itService"></div>
 </div>
 
+<div id="pane-be" class="pane">
+<h2>Belgium — live boards, no account needed</h2>
+<p class="banner demo">iRail (SNCB/NMBS) — community JSON API, no key. Rate limit 3 req/sec.</p>
+<p><label>Station: <input id="beStationSearch" placeholder="e.g. Brussels, Antwerp" size="22" oninput="countrySearch('be')"></label>
+<span id="beSearchResults"></span></p>
+<p><label>Station ID: <input id="beStation" value="Brussels-South" size="20"></label>
+<label>Rows: <input id="beRows" type="number" value="10" min="1" max="50" style="width:60px"></label></p>
+<p>
+<button onclick="countryLoadBoard('be','departure')">Departures</button>
+<button onclick="countryLoadBoard('be','arrival')">Arrivals</button>
+<label><input type="checkbox" id="beAutoRefresh" checked> Auto-refresh every 30s</label>
+</p>
+<p><small>Belgium uses station names (e.g. Brussels-South). Last updated: <span id="beUpdated">—</span></small></p>
+<div id="beBoard"></div>
+<h3>Service details</h3>
+<p><label>Service ID: <input id="beServiceId" size="40" placeholder="e.g. BE.NMBS.IC3120"></label>
+<button onclick="countryLoadService('be')">Show calling points</button></p>
+<div id="beService"></div>
+</div>
+
+<div id="pane-de" class="pane">
+<h2>Germany — live boards, no account needed</h2>
+<p class="banner demo">db.transport.rest (Deutsche Bahn HAFAS) — free, no key, community proxy, best-effort. <strong>Not verified live from this server</strong>: live checks repeatedly fail with the connection closing, so German boards may return a 502. No data is faked.</p>
+<p><label>Station: <input id="deStationSearch" placeholder="e.g. Berlin, München" size="22" oninput="countrySearch('de')"></label>
+<span id="deSearchResults"></span></p>
+<p><label>Station ID: <input id="deStation" value="8011160" size="20"></label>
+<label>Rows: <input id="deRows" type="number" value="10" min="1" max="50" style="width:60px"></label></p>
+<p>
+<button onclick="countryLoadBoard('de','departure')">Departures</button>
+<button onclick="countryLoadBoard('de','arrival')">Arrivals</button>
+<label><input type="checkbox" id="deAutoRefresh" checked> Auto-refresh every 30s</label>
+</p>
+<p><small>Germany uses numeric stop IDs (e.g. 8011160 Berlin Hbf). Last updated: <span id="deUpdated">—</span></small></p>
+<div id="deBoard"></div>
+<h3>Service details</h3>
+<p><label>Service ID: <input id="deServiceId" size="40" placeholder="e.g. DE:1|123456|0|81|..."></label>
+<button onclick="countryLoadService('de')">Show calling points</button></p>
+<div id="deService"></div>
+</div>
+
+<div id="pane-track" class="pane">
+<h2>Track a train</h2>
+<p>Pick a train — from any board (use the <strong>Track</strong> link next to a service) or paste a service ID — and watch it move along its route on the map. The map refreshes while this pane is open.</p>
+<p><label>Country: <select id="trackCountry">
+<option value="uk">UK</option>
+<option value="it">Italy</option>
+<option value="be">Belgium</option>
+<option value="de">Germany</option>
+</select></label>
+<label>Service ID: <input id="trackServiceId" size="40" placeholder="e.g. DEMO-HRH-2030-0"></label>
+<button onclick="startTracking()">Track</button>
+<button onclick="stopTracking()">Stop</button>
+<label><input type="checkbox" id="trackAutoRefresh" checked> Auto-refresh every 30s</label></p>
+<div id="trackInfo"><p>No train selected yet.</p></div>
+<div id="trackMap"></div>
+<div id="trackFallback" class="track-fallback" style="display:none"></div>
+<p><small>Position accuracy: <strong>Belgium</strong> — live position reported by iRail. <strong>UK, Italy, Germany</strong> — estimated from the timetable between stops (Darwin / ViaggiaTreno do not report a live location); the map says so on each train. Germany's upstream is flaky and may return a 502 instead of a route.</small></p>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 let currentKind = 'departure';
 let refreshTimer = null;
@@ -361,6 +440,16 @@ function showPane(name, btn) {
   document.querySelectorAll('button.tab').forEach(b => b.classList.remove('active'));
   document.getElementById('pane-' + name).classList.add('active');
   btn.classList.add('active');
+  if (name === 'track' && typeof trackMap !== 'undefined' && trackMap) {
+    // Leaflet needs a size recalculation after being hidden.
+    setTimeout(() => trackMap.invalidateSize(), 50);
+  }
+}
+function trackTrain(country, serviceId) {
+  document.getElementById('trackCountry').value = country;
+  document.getElementById('trackServiceId').value = serviceId;
+  showPane('track', document.getElementById('tab-track'));
+  startTracking();
 }
 async function loadStatus() {
   try {
@@ -395,7 +484,8 @@ function serviceRow(s, kind) {
   const other = kind === 'arrival' ? s.origin : s.destination;
   const cls = s.cancelled ? 'cancelled' : (s.delay_minutes ? 'late' : 'ontime');
   const exp = s.cancelled ? 'Cancelled' : s.expected;
-  return '<tr><td><a href="#" onclick="showService(\\'' + s.service_id + '\\');return false">' + s.service_id + '</a></td>'
+  return '<tr><td><a href="#" onclick="showService(\\'' + s.service_id + '\\');return false">' + s.service_id + '</a>'
+    + ' <a href="#" onclick="trackTrain(\\'uk\\',\\'' + s.service_id + '\\');return false">Track</a></td>'
     + '<td>' + s.scheduled + '</td><td class="' + cls + '">' + exp + '</td>'
     + '<td>' + other + '</td><td>' + (s.operator || '') + '</td>'
     + '<td>' + (s.platform || '—') + '</td>'
@@ -436,7 +526,8 @@ async function loadService() {
     const d = await api('/api/service?serviceId=' + encodeURIComponent(id));
     box.innerHTML = '<h3>' + d.origin + ' → ' + d.destination + ' (' + d.operator + ')</h3>'
       + '<p>Scheduled ' + d.scheduled + ' · Expected ' + d.expected + ' · Platform ' + (d.platform || '—')
-      + (d.cancelled ? ' · <span class="cancelled">Cancelled</span>' : '') + '</p>'
+      + (d.cancelled ? ' · <span class="cancelled">Cancelled</span>' : '')
+      + ' · <a href="#" onclick="trackTrain(\\'uk\\',\\'' + id + '\\');return false">Track this train</a></p>'
       + (d.note ? '<p class="banner demo">' + d.note + '</p>' : '')
       + '<table><tr><th>Station</th><th>Scheduled</th><th>Expected</th><th>Platform</th><th>Status</th></tr>'
       + d.calling_points.map(cp => '<tr><td>' + cp.name + ' (' + cp.crs + ')</td><td>' + cp.scheduled
@@ -497,84 +588,72 @@ async function removeWatch(crs) {
   await fetch('/api/watchlist?station=' + crs, {method: 'DELETE'});
   loadWatchlist();
 }
-let euKind = 'departure';
-async function euLoadStatus() {
-  try {
-    const s = await api('/api/europe/status');
-    const c = document.getElementById('euCountry').value;
-    const info = s.countries[c];
-    document.getElementById('euNote').textContent = info.name + ' — ' + info.label + ': ' + info.note
-      + (info.verified_live ? ' Verified live from this server.' : ' NOT verified live from this server — boards may return a 502.');
-  } catch (e) { /* leave the default note */ }
-}
-function euCountryChanged() {
-  const c = document.getElementById('euCountry').value;
-  document.getElementById('euStation').value = c === 'it' ? 'S01700' : c === 'be' ? 'Brussels-South' : '8011160';
-  document.getElementById('euSearchResults').innerHTML = '';
-  euLoadStatus();
-}
-async function euSearchStations() {
-  const q = document.getElementById('euStationSearch').value.trim();
-  const c = document.getElementById('euCountry').value;
-  const box = document.getElementById('euSearchResults');
+// ------------------------------------------------- per-country boards
+// One parameterised set of functions serves the Italy, Belgium and
+// Germany panes — each pane is hard-wired to its own country, there
+// is no country selector anywhere in them.
+const countryKind = {it: 'departure', be: 'departure', de: 'departure'};
+async function countrySearch(country) {
+  const q = document.getElementById(country + 'StationSearch').value.trim();
+  const box = document.getElementById(country + 'SearchResults');
   if (q.length < 2) { box.innerHTML = ''; return; }
   try {
-    const r = await api('/api/europe/stations?country=' + c + '&q=' + encodeURIComponent(q));
+    const r = await api('/api/europe/stations?country=' + country + '&q=' + encodeURIComponent(q));
     box.innerHTML = r.stations.slice(0, 8).map(s =>
-      '<div onclick="euPickStation(\\'' + s.stationId + '\\')">' + s.stationName + ' (' + s.stationId + ')</div>').join('');
+      '<div onclick="countryPick(\\'' + country + '\\',\\'' + s.stationId + '\\')">' + s.stationName + ' (' + s.stationId + ')</div>').join('');
   } catch (e) { box.innerHTML = '<div>' + e.message + '</div>'; }
 }
-function euPickStation(id) {
-  document.getElementById('euStation').value = id;
-  document.getElementById('euSearchResults').innerHTML = '';
-  euLoadBoard('departure');
+function countryPick(country, id) {
+  document.getElementById(country + 'Station').value = id;
+  document.getElementById(country + 'SearchResults').innerHTML = '';
+  countryLoadBoard(country, 'departure');
 }
-function euServiceRow(s, kind) {
+function countryServiceRow(country, s, kind) {
   const other = kind === 'arrival' ? s.origin : s.destination;
   const cls = s.cancelled ? 'cancelled' : (s.delay_minutes ? 'late' : 'ontime');
   const exp = s.cancelled ? 'Cancelled' : s.expected;
-  return '<tr><td><a href="#" onclick="euShowService(\\'' + s.service_id + '\\');return false">' + s.service_id + '</a></td>'
+  return '<tr><td><a href="#" onclick="countryShowService(\\'' + country + '\\',\\'' + s.service_id + '\\');return false">' + s.service_id + '</a>'
+    + ' <a href="#" onclick="trackTrain(\\'' + country + '\\',\\'' + s.service_id + '\\');return false">Track</a></td>'
     + '<td>' + s.scheduled + '</td><td class="' + cls + '">' + exp + '</td>'
     + '<td>' + other + '</td><td>' + (s.operator || '') + '</td>'
     + '<td>' + (s.platform || '—') + '</td>'
     + '<td class="' + cls + '">' + (s.cancelled ? 'Cancelled' : (s.delay_minutes ? s.delay_minutes + ' min late' : 'On time')) + '</td></tr>';
 }
-async function euLoadBoard(kind) {
-  euKind = kind || euKind;
-  const c = document.getElementById('euCountry').value;
-  const station = document.getElementById('euStation').value.trim();
-  const rows = document.getElementById('euRows').value || 10;
-  const box = document.getElementById('euBoard');
+async function countryLoadBoard(country, kind) {
+  countryKind[country] = kind || countryKind[country];
+  const station = document.getElementById(country + 'Station').value.trim();
+  const rows = document.getElementById(country + 'Rows').value || 10;
+  const box = document.getElementById(country + 'Board');
   box.innerHTML = '<p>Loading…</p>';
   try {
-    const path = euKind === 'arrival'
-      ? '/api/europe/arrivals?country=' + c + '&station=' + encodeURIComponent(station) + '&rows=' + rows
-      : '/api/europe/departures?country=' + c + '&station=' + encodeURIComponent(station) + '&rows=' + rows;
+    const path = countryKind[country] === 'arrival'
+      ? '/api/europe/arrivals?country=' + country + '&station=' + encodeURIComponent(station) + '&rows=' + rows
+      : '/api/europe/departures?country=' + country + '&station=' + encodeURIComponent(station) + '&rows=' + rows;
     const b = await api(path);
-    document.getElementById('euUpdated').textContent = b.generated_at || new Date().toLocaleTimeString();
-    const head = euKind === 'arrival' ? 'Arrivals' : 'Departures';
-    const otherCol = euKind === 'arrival' ? 'From' : 'To';
+    document.getElementById(country + 'Updated').textContent = b.generated_at || new Date().toLocaleTimeString();
+    const head = countryKind[country] === 'arrival' ? 'Arrivals' : 'Departures';
+    const otherCol = countryKind[country] === 'arrival' ? 'From' : 'To';
     box.innerHTML = '<h3>' + head + ' — ' + (b.station_name || b.station_id) + ' (' + b.station_id + ')</h3>'
       + (b.note ? '<p class="banner demo">' + b.note + '</p>' : '')
       + '<table><tr><th>Service</th><th>Scheduled</th><th>Expected</th><th>' + otherCol + '</th><th>Operator</th><th>Platform</th><th>Status</th></tr>'
-      + b.services.map(s => euServiceRow(s, euKind)).join('') + '</table>';
+      + b.services.map(s => countryServiceRow(country, s, countryKind[country])).join('') + '</table>';
   } catch (e) { box.innerHTML = '<p style="color:#c00">Error: ' + e.message + '</p>'; }
 }
-function euShowService(id) {
-  document.getElementById('euServiceId').value = id;
-  euLoadService();
+function countryShowService(country, id) {
+  document.getElementById(country + 'ServiceId').value = id;
+  countryLoadService(country);
 }
-async function euLoadService() {
-  const c = document.getElementById('euCountry').value;
-  const id = document.getElementById('euServiceId').value.trim();
-  const box = document.getElementById('euService');
+async function countryLoadService(country) {
+  const id = document.getElementById(country + 'ServiceId').value.trim();
+  const box = document.getElementById(country + 'Service');
   if (!id) { box.innerHTML = '<p>Enter a service ID.</p>'; return; }
   box.innerHTML = '<p>Loading…</p>';
   try {
-    const d = await api('/api/europe/service?country=' + c + '&serviceId=' + encodeURIComponent(id));
+    const d = await api('/api/europe/service?country=' + country + '&serviceId=' + encodeURIComponent(id));
     box.innerHTML = '<h3>' + d.origin + ' → ' + d.destination + ' (' + d.operator + ')</h3>'
       + '<p>Scheduled ' + d.scheduled + ' · Expected ' + d.expected + ' · Platform ' + (d.platform || '—')
-      + (d.cancelled ? ' · <span class="cancelled">Cancelled</span>' : '') + '</p>'
+      + (d.cancelled ? ' · <span class="cancelled">Cancelled</span>' : '')
+      + ' · <a href="#" onclick="trackTrain(\\'' + country + '\\',\\'' + id + '\\');return false">Track this train</a></p>'
       + (d.note ? '<p class="banner demo">' + d.note + '</p>' : '')
       + '<table><tr><th>Station</th><th>Scheduled</th><th>Expected</th><th>Platform</th><th>Status</th></tr>'
       + d.calling_points.map(cp => '<tr><td>' + cp.name + ' (' + cp.crs + ')</td><td>' + cp.scheduled
@@ -582,13 +661,142 @@ async function euLoadService() {
         + (cp.cancelled ? '<span class="cancelled">Cancelled</span>' : 'On time') + '</td></tr>').join('') + '</table>';
   } catch (e) { box.innerHTML = '<p style="color:#c00">Error: ' + e.message + '</p>'; }
 }
+
+// ------------------------------------------------------- track a train
+let trackMap = null;
+let trackLayerGroup = null;
+let trackCurrent = null;   // {country, serviceId}
+let trackRouteKey = null;  // route key the map is currently fitted to
+
+function startTracking() {
+  const country = document.getElementById('trackCountry').value;
+  const serviceId = document.getElementById('trackServiceId').value.trim();
+  if (!serviceId) { document.getElementById('trackInfo').innerHTML = '<p>Enter a service ID.</p>'; return; }
+  trackCurrent = {country: country, serviceId: serviceId};
+  trackRouteKey = null;
+  loadRoute(true);
+}
+function stopTracking() {
+  trackCurrent = null;
+  document.getElementById('trackInfo').innerHTML = '<p>Tracking stopped.</p>';
+}
+function polylinePointAt(polyline, progress) {
+  if (!polyline.length) return null;
+  if (progress <= 0) return polyline[0];
+  if (progress >= 1) return polyline[polyline.length - 1];
+  let total = 0;
+  const lens = [];
+  for (let i = 0; i < polyline.length - 1; i++) {
+    const d = Math.hypot(polyline[i + 1][0] - polyline[i][0], polyline[i + 1][1] - polyline[i][1]);
+    lens.push(d); total += d;
+  }
+  if (total === 0) return polyline[0];
+  let target = progress * total;
+  for (let i = 0; i < lens.length; i++) {
+    if (target <= lens[i]) {
+      const f = lens[i] === 0 ? 0 : target / lens[i];
+      return [polyline[i][0] + (polyline[i + 1][0] - polyline[i][0]) * f,
+              polyline[i][1] + (polyline[i + 1][1] - polyline[i][1]) * f];
+    }
+    target -= lens[i];
+  }
+  return polyline[polyline.length - 1];
+}
+function travelledPolyline(polyline, progress) {
+  const pts = [];
+  let total = 0;
+  const lens = [];
+  for (let i = 0; i < polyline.length - 1; i++) {
+    const d = Math.hypot(polyline[i + 1][0] - polyline[i][0], polyline[i + 1][1] - polyline[i][1]);
+    lens.push(d); total += d;
+  }
+  if (total === 0) return [polyline[0]];
+  let walked = 0;
+  pts.push(polyline[0]);
+  for (let i = 0; i < lens.length; i++) {
+    const end = (walked + lens[i]) / total;
+    if (end <= progress) { pts.push(polyline[i + 1]); walked += lens[i]; continue; }
+    const at = polylinePointAt(polyline, progress);
+    if (at) pts.push(at);
+    break;
+  }
+  return pts;
+}
+async function loadRoute(fit) {
+  if (!trackCurrent) return;
+  const info = document.getElementById('trackInfo');
+  try {
+    const r = await api('/api/route?country=' + trackCurrent.country
+      + '&serviceId=' + encodeURIComponent(trackCurrent.serviceId));
+    const pos = r.position;
+    const between = pos.between ? ('between ' + pos.between[0] + ' and ' + pos.between[1]) : '';
+    const at = pos.at_station ? ('at ' + pos.at_station) : between;
+    info.innerHTML = '<h3>' + r.origin + ' → ' + r.destination + ' (' + r.operator + ')</h3>'
+      + '<p><strong>Train is ' + at + '</strong> · Status: ' + r.status
+      + (r.delay_minutes === null ? '' : ' · ' + (r.delay_minutes > 0 ? r.delay_minutes + ' min late' : 'On time'))
+      + (r.next_stop ? ' · Next stop: <strong>' + r.next_stop.name + '</strong> ' + r.next_stop.expected : ' · No further stops')
+      + '</p><p><small>' + r.note + ' Last updated: ' + r.generated_at
+      + (r.unmapped_stops ? ' · ' + r.unmapped_stops + ' stop(s) could not be placed on the map.' : '') + '</small></p>';
+    renderTrackMap(r, fit);
+  } catch (e) {
+    info.innerHTML = '<p style="color:#c00">Error loading route: ' + e.message + '</p>';
+  }
+}
+function renderTrackFallback(r) {
+  const fb = document.getElementById('trackFallback');
+  fb.style.display = 'block';
+  fb.innerHTML = '<p><strong>Map unavailable</strong> — the Leaflet map library did not load. Calling points:</p><ol>'
+    + r.stations.map(s => '<li>' + s.name + ' — scheduled ' + s.scheduled + ', expected ' + s.expected
+      + (s.passed ? ' (passed)' : s.is_next ? ' (next)' : '') + '</li>').join('') + '</ol>';
+}
+function renderTrackMap(r, fit) {
+  const fb = document.getElementById('trackFallback');
+  if (typeof L === 'undefined') { renderTrackFallback(r); return; }
+  fb.style.display = 'none';
+  if (!trackMap) {
+    trackMap = L.map('trackMap');
+    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 18,
+      attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+    }).addTo(trackMap);
+    trackLayerGroup = L.layerGroup().addTo(trackMap);
+  }
+  trackLayerGroup.clearLayers();
+  const poly = r.polyline;
+  L.polyline(poly, {color: '#999', weight: 4}).addTo(trackLayerGroup);
+  const travelled = travelledPolyline(poly, r.position.progress);
+  if (travelled.length > 1) L.polyline(travelled, {color: '#2563eb', weight: 5}).addTo(trackLayerGroup);
+  r.stations.forEach(s => {
+    const color = s.cancelled ? '#c00' : s.passed ? '#28a745' : s.is_next ? '#e67e22' : '#999';
+    L.circleMarker([s.lat, s.lon], {radius: 6, color: color, fillColor: color, fillOpacity: 0.9})
+      .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled
+        + ' · Expected ' + s.expected + (s.platform ? '<br>Platform ' + s.platform : ''))
+      .addTo(trackLayerGroup);
+  });
+  const pos = r.position;
+  const popup = '<strong>' + r.origin + ' → ' + r.destination + '</strong><br>'
+    + (pos.at_station ? 'At ' + pos.at_station : pos.between ? 'Between ' + pos.between[0] + ' and ' + pos.between[1] : '')
+    + (r.next_stop ? '<br>Next stop: ' + r.next_stop.name + ' ' + r.next_stop.expected : '')
+    + (r.delay_minutes === null ? '' : '<br>' + (r.delay_minutes > 0 ? r.delay_minutes + ' min late' : 'On time'));
+  L.circleMarker([pos.lat, pos.lon], {radius: 11, color: '#fff', weight: 2, fillColor: '#2563eb', fillOpacity: 1})
+    .bindPopup(popup).addTo(trackLayerGroup);
+  const key = r.country + ':' + r.service_id;
+  if (fit || trackRouteKey !== key) {
+    trackRouteKey = key;
+    trackMap.fitBounds(L.latLngBounds(poly.map(p => L.latLng(p[0], p[1]))).pad(0.15));
+  }
+}
 document.getElementById('histDate').value = new Date().toISOString().slice(0, 10);
-loadStatus(); loadBoard('departure'); loadWatchlist(); euLoadStatus();
+loadStatus(); loadBoard('departure'); loadWatchlist();
 refreshTimer = setInterval(() => {
   if (document.getElementById('autoRefresh').checked
       && document.getElementById('pane-live').classList.contains('active')) loadBoard();
-  if (document.getElementById('euAutoRefresh').checked
-      && document.getElementById('pane-europe').classList.contains('active')) euLoadBoard();
+  for (const c of ['it', 'be', 'de']) {
+    if (document.getElementById(c + 'AutoRefresh').checked
+        && document.getElementById('pane-' + c).classList.contains('active')) countryLoadBoard(c);
+  }
+  if (trackCurrent && document.getElementById('trackAutoRefresh').checked
+      && document.getElementById('pane-track').classList.contains('active')) loadRoute(false);
 }, 30000);
 </script>
 </body></html>

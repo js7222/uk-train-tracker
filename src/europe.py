@@ -252,6 +252,15 @@ class ItalyProvider:
                         or stop.get("binarioEffettivoArrivoDescrizione")
                         or stop.get("binarioProgrammatoPartenzaDescrizione")
                         or stop.get("binarioProgrammatoArrivoDescrizione") or "")
+            # expected_ts: the "effettiva" time when given, else the
+            # scheduled time plus the reported delay (minutes).
+            effettiva = _dt_from_epoch(stop.get("effettiva"), self.tz)
+            if effettiva is not None:
+                expected_ts = int(effettiva.timestamp())
+            elif delay_minutes is not None:
+                expected_ts = int(scheduled.timestamp()) + delay_minutes * 60
+            else:
+                expected_ts = int(scheduled.timestamp())
             points.append({
                 "name": _title(stop.get("stazione") or ""),
                 "crs": stop.get("id") or "",
@@ -260,6 +269,11 @@ class ItalyProvider:
                 "actual": "",
                 "platform": str(platform or ""),
                 "cancelled": False,
+                "scheduled_ts": int(scheduled.timestamp()),
+                "expected_ts": expected_ts,
+                "delay_minutes": delay_minutes,
+                "arrived": stop.get("arrivoReale") is not None,
+                "departed": stop.get("partenzaReale") is not None,
             })
         if not points:
             raise RuntimeError("ViaggiaTreno returned no calling points for this train")
@@ -380,20 +394,44 @@ class BelgiumProvider:
             platform = stop.get("platform") or ""
             if platform == "?":
                 platform = ""
+            info = stop.get("stationinfo") or {}
+            lat = lon = None
+            try:
+                lat, lon = float(info.get("locationY")), float(info.get("locationX"))
+            except (TypeError, ValueError):
+                lat = lon = None
+            scheduled_ts = int(scheduled.timestamp())
+            expected_ts = (scheduled_ts + int(delay_sec)
+                           if delay_sec is not None and str(delay_sec).lstrip("-").isdigit()
+                           else scheduled_ts)
             points.append({
                 "name": stop.get("station") or "",
-                "crs": (stop.get("stationinfo") or {}).get("id") or "",
+                "crs": info.get("id") or "",
                 "scheduled": _hhmm(scheduled),
                 "expected": _expected(scheduled, delay_minutes, cancelled),
                 "actual": "",
                 "platform": str(platform),
                 "cancelled": cancelled,
+                "scheduled_ts": scheduled_ts,
+                "expected_ts": expected_ts,
+                "delay_minutes": delay_minutes,
+                "arrived": str(stop.get("arrived")) == "1",
+                "departed": str(stop.get("left")) == "1",
+                "lat": lat,
+                "lon": lon,
             })
         if not points:
             raise RuntimeError("iRail returned no stops for this train")
         first, last = points[0], points[-1]
         vinfo = data.get("vehicleinfo") or {}
-        return {
+        # iRail reports the train's live position in vehicleinfo.
+        live_position = None
+        try:
+            live_position = {"lat": float(vinfo.get("locationY")),
+                             "lon": float(vinfo.get("locationX"))}
+        except (TypeError, ValueError):
+            live_position = None
+        result = {
             "source": self.source, "country": self.country,
             "service_id": vehicle, "operator": "SNCB/NMBS",
             "scheduled": first["scheduled"], "expected": first["expected"],
@@ -402,6 +440,9 @@ class BelgiumProvider:
             "origin": first["name"], "destination": last["name"],
             "calling_points": points, "note": self.note,
         }
+        if live_position:
+            result["live_position"] = live_position
+        return result
 
 
 # ---------------------------------------------------------------- Germany
@@ -521,6 +562,14 @@ class GermanyProvider:
                     expected_dt = expected_dt.astimezone(self.tz)
                 delay_minutes = round((expected_dt - scheduled).total_seconds() / 60)
             cancelled = bool(so.get("cancelled"))
+            lat = lon = None
+            try:
+                lat, lon = float(stop.get("latitude")), float(stop.get("longitude"))
+            except (TypeError, ValueError):
+                lat = lon = None
+            now_ts = datetime.now(self.tz).timestamp()
+            expected_ts = int(expected_dt.timestamp()) if expected_dt is not None else int(scheduled.timestamp())
+            passed = expected_ts <= now_ts
             points.append({
                 "name": stop.get("name") or "",
                 "crs": str(stop.get("id") or ""),
@@ -529,6 +578,13 @@ class GermanyProvider:
                 "actual": "",
                 "platform": str(so.get("platform") or so.get("plannedPlatform") or ""),
                 "cancelled": cancelled,
+                "scheduled_ts": int(scheduled.timestamp()),
+                "expected_ts": expected_ts,
+                "delay_minutes": delay_minutes,
+                "arrived": passed,
+                "departed": passed,
+                "lat": lat,
+                "lon": lon,
             })
         if not points:
             raise RuntimeError("db.transport.rest returned no stopovers for this trip")
