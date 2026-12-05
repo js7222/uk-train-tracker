@@ -525,13 +525,16 @@ const initialHashString = location.hash || '';
 // may overwrite the incoming hash before it is parsed.
 let hashReady = false;
 
-async function api(path, timeoutMs) {
+async function api(path, timeoutMs, onCtrl) {
   // Upstreams can hang (cold Render instance, flaky ViaggiaTreno):
   // time out instead of leaving the panel on "Loading…" for ever.
   // Default 25s; the /api/nearby call gets 45s because it fans out
   // to several upstream boards and route lookups.
+  // onCtrl, when given, receives the AbortController so the caller
+  // can abort a superseded call instead of leaving it running.
   const limit = timeoutMs || 25000;
   const ctrl = new AbortController();
+  if (onCtrl) onCtrl(ctrl);
   const timer = setTimeout(() => ctrl.abort(), limit);
   try {
     const r = await fetch(path, {signal: ctrl.signal});
@@ -791,6 +794,19 @@ let trackData = null;      // last route load {tracked, others}
 // one may touch the list or the map, so a slow reply for a previous
 // train (or an earlier refresh) can never overwrite the current one.
 let nearbySeq = 0;
+// Key ("country:serviceId") of the nearby load currently in flight,
+// or null. A 30s refresh must NOT start a second nearby load while
+// one is already running for the same train: the refresh would bump
+// the sequence, every reply would arrive superseded and be thrown
+// away, and the section would sit on "Loading other trains…" for
+// ever (Italy nearby takes ~22-35s, i.e. about one refresh). The
+// in-flight load is left alone and renders when it lands; its 45s
+// AbortController is the backstop if the server never answers.
+let nearbyInFlightKey = null;
+// AbortController of the in-flight nearby load, so tracking a
+// different train (or stopping) can abort it instead of leaving it
+// hammering the upstream while its reply is discarded anyway.
+let nearbyCtrl = null;
 let showOthers = true;    // "Show other trains" toggle
 let showStations = true;  // "Show stations" toggle
 let trackSearchStation = null;  // {country, key, name} from station search / dot
@@ -854,6 +870,9 @@ function startTracking() {
   trackRouteKey = null;
   pendingRestore = null;
   nearbySeq++;  // abandon any in-flight nearby load for the old train
+  if (nearbyCtrl) nearbyCtrl.abort();  // stop it upstream too
+  nearbyCtrl = null;
+  nearbyInFlightKey = null;
   clearTrackSelection();
   // Show immediately that something is happening, and drop the old
   // train at once — a slow or failing fetch must not leave the
@@ -871,6 +890,9 @@ function stopTracking() {
   trackData = null;
   pendingRestore = null;
   nearbySeq++;  // abandon any in-flight nearby load
+  if (nearbyCtrl) nearbyCtrl.abort();
+  nearbyCtrl = null;
+  nearbyInFlightKey = null;
   document.getElementById('trackInfo').innerHTML = '<p>Tracking stopped.</p>';
   clearTrackSelection();
   clearTrackRender();
@@ -1098,7 +1120,11 @@ async function loadRoute(fit) {
     const prevOthers = (trackData && trackData.others) || [];
     trackData = {tracked: r, others: prevOthers};
     if (prevOthers.length) renderNearbyList(prevOthers);
-    else document.getElementById('nearbyList').innerHTML = '<p>Loading other trains…</p>';
+    // Only write "Loading…" when a nearby load is about to start:
+    // a refresh while one is already in flight must leave the
+    // section alone (it already says "Loading…", and rewriting it
+    // would hide that the pending load is still the live one).
+    else if (nearbyInFlightKey !== myKey) document.getElementById('nearbyList').innerHTML = '<p>Loading other trains…</p>';
     // Fit the map bounds only the first time a route loads (when the
     // tracked service changes). Refreshes of the same train, view
     // switches and dot clicks never re-fit — the user's pan/zoom is
@@ -1119,8 +1145,12 @@ async function loadRoute(fit) {
       }
     }
     // Other trains, in the background: this must never touch the
-    // route, its info line, or the route error above.
-    loadNearby(myKey);
+    // route, its info line, or the route error above. But only
+    // start one if none is already in flight for this train — a
+    // 30s refresh starting a second load would bump the sequence
+    // and discard the first load's reply when it lands, so with a
+    // ~22-35s Italy nearby call the section never resolves.
+    if (nearbyInFlightKey !== myKey) loadNearby(myKey);
   } catch (e) {
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     // A failed load must not leave the previous train on the map:
@@ -1142,17 +1172,35 @@ async function loadNearby(myKey) {
   // plain message, and the tracked train, route line, station dots
   // and station panel all keep working.
   const seq = ++nearbySeq;
+  nearbyInFlightKey = myKey;
   const box = document.getElementById('nearbyList');
+  let myCtrl = null;
   try {
     const data = await api('/api/nearby?country=' + trackCurrent.country
-      + '&serviceId=' + encodeURIComponent(trackCurrent.serviceId), 45000);
+      + '&serviceId=' + encodeURIComponent(trackCurrent.serviceId), 45000,
+      c => { myCtrl = c; nearbyCtrl = c; });
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     if (seq !== nearbySeq) return;  // superseded by a newer nearby load
-    const others = data.others || [];
+    // Drop anything unusable before rendering: a null or
+    // position-less summary would throw inside nearbyRow /
+    // renderLineView (.filter(o => o.position)) and leave the
+    // section on "Loading…" — and it must never reach trackData.
+    const others = (data.others || []).filter(o => o && o.service_id && o.position);
+    // Render FIRST, remember second: if rendering throws, the
+    // section shows "unavailable" instead of staying on "Loading…"
+    // with a half-remembered list that then breaks every later
+    // render (view switches, station-panel re-renders).
+    try {
+      renderNearbyList(others);
+    } catch (renderErr) {
+      box.innerHTML = '<p>Other trains unavailable right now.</p>';
+      return;
+    }
     if (trackData) {
       trackData.others = others;
-      renderNearbyList(others);
-      renderTrackView(trackData.tracked, false, others);
+      // The list is already on screen; a map/line render failure
+      // must not take it down with it.
+      try { renderTrackView(trackData.tracked, false, others); } catch (e) { /* list stays */ }
     }
   } catch (e) {
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
@@ -1162,6 +1210,11 @@ async function loadNearby(myKey) {
     if (!trackData || !(trackData.others || []).length) {
       box.innerHTML = '<p>Other trains unavailable right now.</p>';
     }
+  } finally {
+    // Only clear what is still ours: a newer load for another
+    // train may have taken over while this one was settling.
+    if (nearbyInFlightKey === myKey) nearbyInFlightKey = null;
+    if (myCtrl && nearbyCtrl === myCtrl) nearbyCtrl = null;
   }
 }
 function renderTrackView(r, fit, others) {
