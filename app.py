@@ -807,6 +807,18 @@ let nearbyInFlightKey = null;
 // different train (or stopping) can abort it instead of leaving it
 // hammering the upstream while its reply is discarded anyway.
 let nearbyCtrl = null;
+// Whether the last nearby load for the current train FAILED (abort,
+// timeout, error, or render failure). After a failure the 30s refresh
+// must NOT auto-restart the load: the Italy call takes ~22s+ live and
+// can exceed the 45s client abort, so refresh -> restart -> abort ->
+// "unavailable" -> refresh -> "Loading…" -> … oscillates for ever and
+// spot checks keep catching the "Loading…" phase. The section instead
+// settles on "Other trains unavailable right now." with a manual
+// "Try again" button. The refresh only re-loads nearby when a
+// previous load SUCCEEDED (there are others to refresh). Reset when a
+// different train is tracked (startTracking) or tracking stops, and
+// cleared by the manual retry.
+let nearbyFailed = false;
 let showOthers = true;    // "Show other trains" toggle
 let showStations = true;  // "Show stations" toggle
 let trackSearchStation = null;  // {country, key, name} from station search / dot
@@ -873,6 +885,7 @@ function startTracking() {
   if (nearbyCtrl) nearbyCtrl.abort();  // stop it upstream too
   nearbyCtrl = null;
   nearbyInFlightKey = null;
+  nearbyFailed = false;  // a new train gets a fresh nearby attempt
   clearTrackSelection();
   // Show immediately that something is happening, and drop the old
   // train at once — a slow or failing fetch must not leave the
@@ -893,6 +906,7 @@ function stopTracking() {
   if (nearbyCtrl) nearbyCtrl.abort();
   nearbyCtrl = null;
   nearbyInFlightKey = null;
+  nearbyFailed = false;
   document.getElementById('trackInfo').innerHTML = '<p>Tracking stopped.</p>';
   clearTrackSelection();
   clearTrackRender();
@@ -1087,6 +1101,24 @@ function renderNearbyList(others) {
   box.innerHTML = '<p>Click a train to track it instead:</p>'
     + others.map(o => nearbyRow(o)).join('');
 }
+// "Other trains nearby" failed to load: settle on this message with a
+// manual retry instead of letting the 30s refresh restart the load
+// (see nearbyFailed). The button is wired with addEventListener —
+// never an inline onclick: this dashboard is a Python string and
+// Python eats a layer of backslashes, which has already broken an
+// inline handler once.
+function renderNearbyUnavailable() {
+  const box = document.getElementById('nearbyList');
+  box.innerHTML = '<p>Other trains unavailable right now. <button id="nearbyRetryBtn" type="button">Try again</button></p>';
+  const btn = document.getElementById('nearbyRetryBtn');
+  if (btn) btn.addEventListener('click', () => {
+    if (!trackCurrent) return;
+    if (nearbyInFlightKey) return;  // a load is already running
+    nearbyFailed = false;  // manual retry clears the failure latch
+    box.innerHTML = '<p>Loading other trains…</p>';
+    loadNearby(trackCurrent.country + ':' + trackCurrent.serviceId);
+  });
+}
 async function loadRoute(fit) {
   if (!trackCurrent) return;
   // If the user tracks a different train (or stops) while this fetch
@@ -1123,8 +1155,12 @@ async function loadRoute(fit) {
     // Only write "Loading…" when a nearby load is about to start:
     // a refresh while one is already in flight must leave the
     // section alone (it already says "Loading…", and rewriting it
-    // would hide that the pending load is still the live one).
-    else if (nearbyInFlightKey !== myKey) document.getElementById('nearbyList').innerHTML = '<p>Loading other trains…</p>';
+    // would hide that the pending load is still the live one), and
+    // a refresh after a nearby FAILURE must leave the settled
+    // "unavailable" message (with its Try again button) alone —
+    // rewriting it to "Loading…" without starting a load is exactly
+    // the oscillation that made the section look stuck for ever.
+    else if (nearbyInFlightKey !== myKey && !nearbyFailed) document.getElementById('nearbyList').innerHTML = '<p>Loading other trains…</p>';
     // Fit the map bounds only the first time a route loads (when the
     // tracked service changes). Refreshes of the same train, view
     // switches and dot clicks never re-fit — the user's pan/zoom is
@@ -1149,8 +1185,12 @@ async function loadRoute(fit) {
     // start one if none is already in flight for this train — a
     // 30s refresh starting a second load would bump the sequence
     // and discard the first load's reply when it lands, so with a
-    // ~22-35s Italy nearby call the section never resolves.
-    if (nearbyInFlightKey !== myKey) loadNearby(myKey);
+    // ~22-35s Italy nearby call the section never resolves — and
+    // never auto-restart after a failure (nearbyFailed): the load
+    // would abort again at 45s and the section would flip between
+    // "Loading…" and "unavailable" for ever. Only a previous
+    // SUCCESS (others to refresh) or a manual retry re-starts it.
+    if (nearbyInFlightKey !== myKey && !nearbyFailed) loadNearby(myKey);
   } catch (e) {
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     // A failed load must not leave the previous train on the map:
@@ -1189,13 +1229,17 @@ async function loadNearby(myKey) {
     // Render FIRST, remember second: if rendering throws, the
     // section shows "unavailable" instead of staying on "Loading…"
     // with a half-remembered list that then breaks every later
-    // render (view switches, station-panel re-renders).
+    // render (view switches, station-panel re-renders). A render
+    // failure latches nearbyFailed just like a fetch failure, so
+    // the refresh does not restart the load and re-throw for ever.
     try {
       renderNearbyList(others);
     } catch (renderErr) {
-      box.innerHTML = '<p>Other trains unavailable right now.</p>';
+      nearbyFailed = true;
+      renderNearbyUnavailable();
       return;
     }
+    nearbyFailed = false;  // this load succeeded: refreshes may re-run it
     if (trackData) {
       trackData.others = others;
       // The list is already on screen; a map/line render failure
@@ -1206,9 +1250,17 @@ async function loadNearby(myKey) {
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     if (seq !== nearbySeq) return;
     // Only replace the list if it never loaded any others: a failed
-    // refresh must not wipe the trains already shown.
+    // refresh must not wipe the trains already shown. When the list
+    // IS replaced, latch nearbyFailed so the next refresh does not
+    // auto-restart the load (see the flag's comment): the section
+    // settles on "unavailable" with a manual Try again. A failed
+    // refresh when others are already shown leaves the latch alone
+    // — the old list stays up and the next refresh may retry, which
+    // cannot produce the "Loading…" oscillation (the list is never
+    // rewritten to "Loading…" while others are shown).
     if (!trackData || !(trackData.others || []).length) {
-      box.innerHTML = '<p>Other trains unavailable right now.</p>';
+      nearbyFailed = true;
+      renderNearbyUnavailable();
     }
   } finally {
     // Only clear what is still ours: a newer load for another
