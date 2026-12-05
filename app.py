@@ -14,6 +14,8 @@ app runs in demo mode with clearly labelled generated data.
   GET  /api/service?serviceId=...
   GET  /api/route?country=uk|it|be|de&serviceId=...
          -> route polyline + live/estimated train position for the map
+  GET  /api/nearby?country=uk|it|be|de&serviceId=...
+         -> the tracked route + up to 5 other trains on a similar route
   GET  /api/history?station=HRH&date=YYYY-MM-DD
   GET  /api/stats?station=HRH&days=7
   GET/POST/DELETE /api/watchlist  -> stations polled every 5 minutes
@@ -240,6 +242,27 @@ def route_endpoint(country: str = Query("uk"),
         return JSONResponse({"error": str(exc)}, status_code=502)
 
 
+@app.get("/api/nearby")
+def nearby_endpoint(country: str = Query("uk"),
+                    serviceId: str = Query(..., min_length=1)):
+    """Tracked route plus up to 5 other trains on a similar route
+    (same destination, or a destination on the tracked train's route)
+    — one call for the whole Track map. The tracked route failing
+    is a 502; other trains failing individually are just skipped,
+    so "others" may be empty."""
+    country = (country or "").strip().lower()
+    if country not in ("uk", "it", "be", "de"):
+        return JSONResponse(
+            {"error": f"Unknown country: {country!r} (use uk, it, be or de)"},
+            status_code=400)
+    try:
+        return route.build_nearby(country, serviceId)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except Exception as exc:  # noqa: BLE001 — provider failure / no mappable points
+        return JSONResponse({"error": str(exc)}, status_code=502)
+
+
 @app.get("/api/watchlist")
 def watchlist_get():
     return {"watchlist": _load_watchlist()}
@@ -282,6 +305,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <style>
 #trackMap{height:480px;width:100%;border:1px solid #888;border-radius:6px}
 .track-fallback{border:1px solid #888;border-radius:6px;padding:10px}
+.nearby-row{padding:6px 10px;border:1px solid #ccc;border-radius:4px;margin:4px 0;cursor:pointer}
+.nearby-row:hover{background:#eef}
 body{font-family:system-ui,sans-serif;max-width:900px;margin:2em auto;padding:0 1em}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 10px;text-align:left}
 th{background:#f0f0f0}
@@ -407,7 +432,7 @@ small{color:#555}
 
 <div id="pane-track" class="pane">
 <h2>Track a train</h2>
-<p>Pick a train — from any board (use the <strong>Track</strong> link next to a service) or paste a service ID — and watch it move along its route on the map. The map refreshes while this pane is open.</p>
+<p>Pick a train — from any board (use the <strong>Track</strong> link next to a service) or paste a service ID — and watch it move along its route on the map. Other trains on the same route are shown too, and they all move; click one on the map (or in the list below) to track it instead. The map refreshes while this pane is open.</p>
 <p><label>Country: <select id="trackCountry">
 <option value="uk">UK</option>
 <option value="it">Italy</option>
@@ -421,6 +446,7 @@ small{color:#555}
 <div id="trackInfo"><p>No train selected yet.</p></div>
 <div id="trackMap"></div>
 <div id="trackFallback" class="track-fallback" style="display:none"></div>
+<div id="trackNearby"><h3>Other trains on this route</h3><div id="nearbyList"><p>No train selected yet.</p></div></div>
 <p><small>Position accuracy: <strong>Belgium</strong> — live position reported by iRail. <strong>UK, Italy, Germany</strong> — estimated from the timetable between stops (Darwin / ViaggiaTreno do not report a live location); the map says so on each train. Germany's upstream is flaky and may return a 502 instead of a route.</small></p>
 </div>
 
@@ -679,6 +705,7 @@ function startTracking() {
 function stopTracking() {
   trackCurrent = null;
   document.getElementById('trackInfo').innerHTML = '<p>Tracking stopped.</p>';
+  renderNearbyList([]);
 }
 function polylinePointAt(polyline, progress) {
   if (!polyline.length) return null;
@@ -722,12 +749,33 @@ function travelledPolyline(polyline, progress) {
   }
   return pts;
 }
+function nearbyRow(o) {
+  const status = o.cancelled ? 'Cancelled'
+    : o.delay_minutes ? o.delay_minutes + ' min late' : 'On time';
+  const next = o.next_stop ? ' · Next: <strong>' + o.next_stop.name + '</strong> ' + o.next_stop.expected : '';
+  return '<div class="nearby-row" onclick="trackTrain(\\'' + trackCurrent.country + '\\',\\'' + o.service_id + '\\')">'
+    + '<strong>' + o.label + '</strong> ' + o.scheduled + ' → ' + o.destination
+    + ' · ' + status + next + '</div>';
+}
+function renderNearbyList(others) {
+  const box = document.getElementById('nearbyList');
+  if (!others || !others.length) {
+    box.innerHTML = '<p>No other trains on this route right now.</p>';
+    return;
+  }
+  box.innerHTML = '<p>Click a train to track it instead:</p>'
+    + others.map(o => nearbyRow(o)).join('');
+}
 async function loadRoute(fit) {
   if (!trackCurrent) return;
   const info = document.getElementById('trackInfo');
   try {
-    const r = await api('/api/route?country=' + trackCurrent.country
+    // One call returns the tracked route plus the other trains on
+    // this route, so the whole map refreshes together every 30s.
+    const data = await api('/api/nearby?country=' + trackCurrent.country
       + '&serviceId=' + encodeURIComponent(trackCurrent.serviceId));
+    const r = data.tracked;
+    const others = data.others || [];
     const pos = r.position;
     const between = pos.between ? ('between ' + pos.between[0] + ' and ' + pos.between[1]) : '';
     const at = pos.at_station ? ('at ' + pos.at_station) : between;
@@ -737,9 +785,11 @@ async function loadRoute(fit) {
       + (r.next_stop ? ' · Next stop: <strong>' + r.next_stop.name + '</strong> ' + r.next_stop.expected : ' · No further stops')
       + '</p><p><small>' + r.note + ' Last updated: ' + r.generated_at
       + (r.unmapped_stops ? ' · ' + r.unmapped_stops + ' stop(s) could not be placed on the map.' : '') + '</small></p>';
-    renderTrackMap(r, fit);
+    renderNearbyList(others);
+    renderTrackMap(r, fit, others);
   } catch (e) {
     info.innerHTML = '<p style="color:#c00">Error loading route: ' + e.message + '</p>';
+    renderNearbyList([]);
   }
 }
 function renderTrackFallback(r) {
@@ -749,7 +799,7 @@ function renderTrackFallback(r) {
     + r.stations.map(s => '<li>' + s.name + ' — scheduled ' + s.scheduled + ', expected ' + s.expected
       + (s.passed ? ' (passed)' : s.is_next ? ' (next)' : '') + '</li>').join('') + '</ol>';
 }
-function renderTrackMap(r, fit) {
+function renderTrackMap(r, fit, others) {
   const fb = document.getElementById('trackFallback');
   if (typeof L === 'undefined') { renderTrackFallback(r); return; }
   fb.style.display = 'none';
@@ -780,6 +830,23 @@ function renderTrackMap(r, fit) {
     + (r.delay_minutes === null ? '' : '<br>' + (r.delay_minutes > 0 ? r.delay_minutes + ' min late' : 'On time'));
   L.circleMarker([pos.lat, pos.lon], {radius: 11, color: '#fff', weight: 2, fillColor: '#2563eb', fillOpacity: 1})
     .bindPopup(popup).addTo(trackLayerGroup);
+  // Other trains on a similar route: smaller orange markers, each
+  // clickable to make it the tracked train. They move too, because
+  // loadRoute re-fetches /api/nearby on every refresh.
+  (others || []).forEach(o => {
+    if (!o.position) return;
+    const op = o.position;
+    const otherPopup = '<strong>' + o.label + ' → ' + o.destination + '</strong><br>'
+      + (op.at_station ? 'At ' + op.at_station : op.between ? 'Between ' + op.between[0] + ' and ' + op.between[1] : '')
+      + (o.next_stop ? '<br>Next stop: ' + o.next_stop.name + ' ' + o.next_stop.expected : '')
+      + (o.delay_minutes === null ? '' : '<br>' + (o.delay_minutes > 0 ? o.delay_minutes + ' min late' : 'On time'))
+      + '<br><a href="#" onclick="trackTrain(\\'' + trackCurrent.country + '\\',\\'' + o.service_id + '\\');return false">Track this train</a>';
+    L.circleMarker([op.lat, op.lon], {radius: 7, color: '#fff', weight: 2, fillColor: '#e67e22', fillOpacity: 1})
+      .bindTooltip(o.label + ' → ' + o.destination)
+      .bindPopup(otherPopup)
+      .on('click', () => trackTrain(trackCurrent.country, o.service_id))
+      .addTo(trackLayerGroup);
+  });
   const key = r.country + ':' + r.service_id;
   if (fit || trackRouteKey !== key) {
     trackRouteKey = key;

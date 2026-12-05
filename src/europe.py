@@ -122,7 +122,17 @@ def _get_json(url: str, label: str, headers: dict | None = None):
     req = urllib.request.Request(url, headers=headers or {"User-Agent": UA})
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            return json.loads(resp.read().decode())
+            body = resp.read().decode()
+            if not body.strip():
+                # ViaggiaTreno answers 204 No Content for a train/origin
+                # combination it has no data for — not a client error.
+                raise RuntimeError(
+                    f"{label} returned no data (HTTP {resp.status}) for this train")
+            try:
+                return json.loads(body)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"{label} returned non-JSON data: {body[:200]}") from exc
     except urllib.error.HTTPError as exc:
         body = exc.read().decode(errors="replace")[:300]
         raise RuntimeError(f"{label} HTTP {exc.code}: {body}") from exc

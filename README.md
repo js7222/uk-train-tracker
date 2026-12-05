@@ -99,6 +99,7 @@ DARWIN_API_KEY=<your key> .venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
 | `GET /api/arrivals?station=HRH&rows=10` | Arrival board |
 | `GET /api/service?serviceId=...` | Calling points for one service |
 | `GET /api/route?country=uk\|it\|be\|de&serviceId=...` | Route polyline + train position for the map (see below) |
+| `GET /api/nearby?country=uk\|it\|be\|de&serviceId=...` | Tracked route + up to 5 other trains on a similar route (see below) |
 | `GET /api/history?station=HRH&date=YYYY-MM-DD` | Stored snapshots |
 | `GET /api/stats?station=HRH&days=7` | Punctuality stats from history |
 | `GET/POST/DELETE /api/watchlist` | Stations polled automatically |
@@ -124,6 +125,26 @@ the full route in grey, the travelled part in blue, station markers
 (passed green, next orange, future grey) and the train as a blue
 circle. If the Leaflet CDN fails to load, the tab falls back to a
 plain list of calling points instead of a blank area.
+
+Other trains on the same route are shown too, as smaller orange
+markers, and listed under the map — click one (on the map or in the
+list) to track it instead. They come from one call,
+`GET /api/nearby?country=uk|it|be|de&serviceId=...`, which returns
+`{tracked: <full route object as /api/route>, others: [<route
+summaries>], generated_at}`; a summary is `{service_id, label,
+operator, origin, destination, scheduled, expected, delay_minutes,
+cancelled, status, position, next_stop, stations_count}` — no
+stations list and no polyline, to keep the payload small. "Similar
+route" means a service departing from the tracked train's origin
+station (falling back to its next stop's station if that board
+fails) whose destination is the tracked train's destination, or one
+of its later calling points; the tracked service and cancelled
+services are excluded, and at most 5 others are returned, in board
+order. Each other train is routed individually and skipped if it
+fails (e.g. iRail has no journey data for Eurostar services), and
+if both boards fail `others` is just empty — the tracked route is
+still returned. The map re-fetches `/api/nearby` every 30 seconds
+while the tab is open, so the other trains move in real time too.
 
 Position accuracy, stated honestly on the map and in the response's
 `note`:

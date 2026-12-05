@@ -21,7 +21,9 @@ If no point can be placed at all, ``RuntimeError`` is raised.
 from __future__ import annotations
 
 import math
+import re
 import time
+import unicodedata
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -36,6 +38,18 @@ TZ = {
     "de": ZoneInfo("Europe/Berlin"),
 }
 AT_STATION_WINDOW = 120  # seconds either side of a point's expected time
+MAX_OTHERS = 5  # cap on other trains shown on the map / in /api/nearby
+
+
+def _norm_name(name: str) -> str:
+    """Lowercase, strip accents/punctuation, collapse spaces — for
+    comparing station names across providers (e.g. "GALLARATE" vs
+    "Gallarate", "Brussels-South/Brussels-Midi" vs "Brussels-South")."""
+    text = unicodedata.normalize("NFKD", name or "")
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    text = text.lower()
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
 
 
 def _hhmm_to_ts(hhmm: str, tz: ZoneInfo, now: datetime) -> int | None:
@@ -302,4 +316,131 @@ def build_route(country: str, service_id: str) -> dict:
         "polyline": polyline,
         "unmapped_stops": unmapped,
         "note": note,
+    }
+
+
+def _origin_board(country: str, station: dict) -> dict:
+    """Departure board for one station on the tracked train's route.
+
+    ``station`` is one of the route's station dicts (name + code).
+    UK and Germany boards take the station code (CRS / numeric stop
+    id), Italy takes the S-code, Belgium takes the station name
+    (first half of a "Brussels-South/Brussels-Midi" style name)."""
+    if country == "uk":
+        return darwin.get_board(station.get("code") or "", rows=10,
+                                kind="departure")
+    provider = europe.get_provider(country)
+    key = station.get("name") or "" if country == "be" else station.get("code") or ""
+    if country == "be":
+        key = key.split("/")[0].strip()
+    return provider.get_board(key, kind="departure", rows=10)
+
+
+def _route_label(country: str, service_id: str) -> str:
+    """Short display label for a train, e.g. "IC542", "2978"."""
+    if country == "be" and service_id.startswith("BE.NMBS."):
+        return service_id[len("BE.NMBS."):]
+    if country == "it":
+        parts = service_id.split(":")
+        if len(parts) == 4:
+            return parts[2]
+    return service_id
+
+
+def _route_summary(route: dict) -> dict:
+    """Slimmed route for the other trains on the map: position and
+    next stop, but no stations list and no polyline, to keep the
+    /api/nearby payload small."""
+    return {
+        "service_id": route["service_id"],
+        "label": _route_label(route["country"], route["service_id"]),
+        "operator": route["operator"],
+        "origin": route["origin"],
+        "destination": route["destination"],
+        "scheduled": route["scheduled"],
+        "expected": route["expected"],
+        "delay_minutes": route["delay_minutes"],
+        "cancelled": route["cancelled"],
+        "status": route["status"],
+        "position": route["position"],
+        "next_stop": route["next_stop"],
+        "stations_count": len(route["stations"]),
+    }
+
+
+def build_nearby(country: str, service_id: str) -> dict:
+    """The tracked train's full route plus up to ``MAX_OTHERS`` other
+    trains on a similar route, for the Track map.
+
+    Similar means: a service departing from the tracked train's
+    origin station (falling back to its next stop's station if that
+    board fails) whose destination is the tracked train's
+    destination, or one of the tracked train's calling points after
+    that board station (stops already passed do not count — a train
+    to one of those is going the other way).
+    The tracked service itself and cancelled services are excluded.
+    Each other train is routed with ``build_route`` inside
+    try/except and skipped on failure — one bad upstream (e.g.
+    iRail has no journey data for Eurostar services) never breaks
+    the whole response, and if both boards fail the tracked route
+    is still returned with ``others`` empty."""
+    country = (country or "").strip().lower()
+    tracked = build_route(country, service_id)
+    dest_norm = _norm_name(tracked["destination"])
+    others: list[dict] = []
+
+    stations = tracked["stations"]
+    board_stations: list[dict] = []
+    if stations:
+        board_stations.append(stations[0])
+    nxt = tracked.get("next_stop") or {}
+    for s in stations[1:]:
+        if s["name"] == nxt.get("name"):
+            board_stations.append(s)
+            break
+
+    board = None
+    board_station = None
+    for station in board_stations:
+        try:
+            candidate = _origin_board(country, station)
+        except Exception:  # noqa: BLE001 — try the next station
+            continue
+        if candidate and candidate.get("services"):
+            board = candidate
+            board_station = station
+            break
+    if board:
+        # Only stops AHEAD of the board station count as "later calling
+        # points": a destination the tracked train already passed (e.g.
+        # Napoli Centrale on a northbound train boarded at Milano) is
+        # the opposite direction, not a similar route.
+        board_idx = next(
+            (i for i, s in enumerate(stations)
+             if s["name"] == board_station["name"]
+             and s.get("code") == board_station.get("code")),
+            0)
+        later_names = {_norm_name(s["name"]) for s in stations[board_idx + 1:]}
+        for svc in board.get("services") or []:
+            if len(others) >= MAX_OTHERS:
+                break
+            if svc.get("service_id") == tracked["service_id"]:
+                continue
+            if svc.get("cancelled"):
+                continue
+            svc_dest = _norm_name(svc.get("destination") or "")
+            if not svc_dest:
+                continue
+            if svc_dest != dest_norm and svc_dest not in later_names:
+                continue
+            try:
+                other_route = build_route(country, svc["service_id"])
+            except Exception:  # noqa: BLE001 — skip this train
+                continue
+            others.append(_route_summary(other_route))
+
+    return {
+        "tracked": tracked,
+        "others": others,
+        "generated_at": tracked["generated_at"],
     }
