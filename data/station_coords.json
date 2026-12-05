@@ -1,0 +1,370 @@
+{
+  "it:agropoli castellabate": [
+    40.3516086,
+    15.0020215
+  ],
+  "it:altavilla tavernelle": [
+    45.5118043,
+    11.4543387
+  ],
+  "it:arezzo": [
+    43.4609548,
+    11.8754953
+  ],
+  "it:ascea": [
+    40.1410172,
+    15.1725523
+  ],
+  "it:barletta": [
+    41.3152346,
+    16.2786431
+  ],
+  "it:basiliano": [
+    46.0127955,
+    13.1090902
+  ],
+  "it:bassano del grappa": [
+    45.7666297,
+    11.7412694
+  ],
+  "it:battipaglia": [
+    40.6058949,
+    14.9829349
+  ],
+  "it:belvedere marittimo": [
+    39.6176295,
+    15.8526774
+  ],
+  "it:bologna c le av": [
+    44.507242,
+    11.3429171
+  ],
+  "it:brindisi": [
+    40.6341644,
+    17.9390497
+  ],
+  "it:busto arsizio nord": [
+    45.6062079,
+    8.8514031
+  ],
+  "it:buttrio": [
+    46.0126485,
+    13.3292287
+  ],
+  "it:capaccio roccadaspide": [
+    40.4555062,
+    15.0134437
+  ],
+  "it:capo bonifati": [
+    39.5583567,
+    15.8739399
+  ],
+  "it:casarsa": [
+    45.9531654,
+    12.8404632
+  ],
+  "it:castelfranco veneto": [
+    45.6666558,
+    11.9340294
+  ],
+  "it:castello di godego": [
+    45.6881721,
+    11.8776503
+  ],
+  "it:castiglione cosentino": [
+    39.3556159,
+    16.2442816
+  ],
+  "it:celle bulgheria roccagloriosa": [
+    40.1029933,
+    15.3946104
+  ],
+  "it:cervignano aquileia grado": [
+    45.8237125,
+    13.3428196
+  ],
+  "it:cetraro": [
+    39.5125098,
+    15.9392041
+  ],
+  "it:chiusi chianciano terme": [
+    43.0024988,
+    11.957601
+  ],
+  "it:codroipo": [
+    45.9656561,
+    12.9767585
+  ],
+  "it:conegliano": [
+    45.8846972,
+    12.2989957
+  ],
+  "it:cormons": [
+    45.9575998,
+    13.4617951
+  ],
+  "it:cosenza": [
+    39.3189856,
+    16.260568
+  ],
+  "it:cusano": [
+    45.5454063,
+    9.1737597
+  ],
+  "it:desenzano del garda sirmione": [
+    45.4627489,
+    10.536538
+  ],
+  "it:diamante buonvicino": [
+    39.6769088,
+    15.8243787
+  ],
+  "it:dolo": [
+    45.4533067,
+    12.0717172
+  ],
+  "it:ferrara": [
+    44.8428777,
+    11.6039031
+  ],
+  "it:firenze rifredi": [
+    43.8000848,
+    11.2361813
+  ],
+  "it:fiumicino aeroporto": [
+    41.7928776,
+    12.252434
+  ],
+  "it:foggia": [
+    41.4659207,
+    15.5558252
+  ],
+  "it:gorizia centrale": [
+    45.9330366,
+    13.6068521
+  ],
+  "it:grisignano di zocco": [
+    45.4866089,
+    11.7109632
+  ],
+  "it:latisana lignano bibione": [
+    45.7777795,
+    13.0009028
+  ],
+  "it:lecce": [
+    40.3456805,
+    18.1657215
+  ],
+  "it:maerne di martellago": [
+    45.5147196,
+    12.1505396
+  ],
+  "it:manzano": [
+    45.9880074,
+    13.3749421
+  ],
+  "it:maratea": [
+    39.9950253,
+    15.7098006
+  ],
+  "it:milano bovisa politecnico": [
+    45.5021774,
+    9.1593019
+  ],
+  "it:milano porta garibaldi": [
+    45.4845605,
+    9.1873439
+  ],
+  "it:milano rogoredo": [
+    45.4335948,
+    9.2386007
+  ],
+  "it:mogliano veneto": [
+    45.5619855,
+    12.2330058
+  ],
+  "it:monfalcone": [
+    45.8075124,
+    13.5430428
+  ],
+  "it:montebello": [
+    42.0110675,
+    12.488968
+  ],
+  "it:napoli afragola": [
+    40.931823,
+    14.331566
+  ],
+  "it:noale scorze": [
+    45.5537427,
+    12.0747147
+  ],
+  "it:orte": [
+    42.43758,
+    12.4089076
+  ],
+  "it:orvieto": [
+    42.7239959,
+    12.1266901
+  ],
+  "it:paestum": [
+    40.4216783,
+    15.0148832
+  ],
+  "it:paola": [
+    39.3594576,
+    16.033009
+  ],
+  "it:pesaro": [
+    43.9059613,
+    12.9048395
+  ],
+  "it:pescara": [
+    42.4686227,
+    14.203958
+  ],
+  "it:piombino dese": [
+    45.6093724,
+    12.0005312
+  ],
+  "it:pisciotta palinuro": [
+    40.0914134,
+    15.2437382
+  ],
+  "it:policastro bussentino": [
+    40.0765124,
+    15.5285037
+  ],
+  "it:pontecagnano": [
+    40.6401877,
+    14.8728509
+  ],
+  "it:pordenone": [
+    45.9564911,
+    12.6542229
+  ],
+  "it:portogruaro caorle": [
+    45.7812159,
+    12.8322211
+  ],
+  "it:praja ajeta tortora": [
+    39.9008141,
+    15.7805141
+  ],
+  "it:prato centrale": [
+    43.8788322,
+    11.1092971
+  ],
+  "it:quarto d altino": [
+    45.5746836,
+    12.3648796
+  ],
+  "it:reggio emilia av mediopadana": [
+    44.7242692,
+    10.6550408
+  ],
+  "it:rho fiera": [
+    45.5211715,
+    9.0884719
+  ],
+  "it:rimini": [
+    44.0639662,
+    12.5738207
+  ],
+  "it:ronchi dei legionari nord": [
+    45.8301585,
+    13.5057501
+  ],
+  "it:rovigo": [
+    45.076997,
+    11.7812924
+  ],
+  "it:s bonifacio": [
+    45.4025479,
+    11.2741675
+  ],
+  "it:s dona di piave jesolo": [
+    45.6397492,
+    12.5599815
+  ],
+  "it:s giovanni al natisone": [
+    45.976185,
+    13.3975251
+  ],
+  "it:s stino di livenza": [
+    45.7210754,
+    12.6828295
+  ],
+  "it:sacile": [
+    45.9485796,
+    12.4983924
+  ],
+  "it:sagrado": [
+    45.8726285,
+    13.4838489
+  ],
+  "it:sapri": [
+    40.0779698,
+    15.6271738
+  ],
+  "it:saronno": [
+    45.6253453,
+    9.0307625
+  ],
+  "it:scalea s domenica talao": [
+    39.8084042,
+    15.8013064
+  ],
+  "it:sistiana visogliano": [
+    45.7747652,
+    13.6457399
+  ],
+  "it:spresiano": [
+    45.7776072,
+    12.2668232
+  ],
+  "it:terme euganee abano montegrotto": [
+    45.3273535,
+    11.7964255
+  ],
+  "it:termoli": [
+    42.0007345,
+    14.9926327
+  ],
+  "it:terontola cortona": [
+    43.210643,
+    12.0080846
+  ],
+  "it:torino porta susa": [
+    45.0715765,
+    7.6658551
+  ],
+  "it:treviso centrale": [
+    45.6600557,
+    12.2452188
+  ],
+  "it:trieste airport": [
+    45.81743,
+    13.485537
+  ],
+  "it:udine": [
+    46.0559274,
+    13.241926
+  ],
+  "it:vallo della lucania castelnuovo": [
+    40.2294706,
+    15.1581373
+  ],
+  "it:venezia s lucia": [
+    45.4410753,
+    12.3210322
+  ],
+  "it:verona porta vescovo": [
+    45.4357704,
+    11.0186493
+  ],
+  "it:vicenza": [
+    45.5414812,
+    11.5407637
+  ]
+}

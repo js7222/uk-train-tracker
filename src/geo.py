@@ -95,6 +95,21 @@ SEED_BY_NAME: dict[str, dict[str, tuple[float, float]]] = {
         "bologna centrale": (44.506, 11.342),
         "venezia santa lucia": (45.441, 12.320),
         "venezia mestre": (45.482, 12.232),
+        # Venezia–Udine line, coords from the committed cache
+        # (data/station_coords.json, Nominatim results 5 Dec 2026) so
+        # the route works even if the cache file is ever lost. The
+        # "venezia s lucia" spelling is what ViaggiaTreno returns.
+        "venezia s lucia": (45.4410753, 12.3210322),
+        "mogliano veneto": (45.5619855, 12.2330058),
+        "treviso centrale": (45.6600557, 12.2452188),
+        "conegliano": (45.8846972, 12.2989957),
+        "sacile": (45.9485796, 12.4983924),
+        "pordenone": (45.9564911, 12.6542229),
+        "casarsa": (45.9531654, 12.8404632),
+        "codroipo": (45.9656561, 12.9767585),
+        "udine": (46.0559274, 13.241926),
+        "gorizia centrale": (45.9330366, 13.6068521),
+        "bassano del grappa": (45.7666297, 11.7412694),
         "verona porta nuova": (45.429, 10.983),
         "genova piazza principe": (44.416, 8.921),
         "ancona": (43.606, 13.497),
@@ -257,7 +272,7 @@ def _nominatim(name: str, country_code: str) -> tuple[float, float] | None:
         _last_nominatim = time.monotonic()
     req = urllib.request.Request(url, headers={"User-Agent": UA})
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             results = json.loads(resp.read().decode())
     except (urllib.error.URLError, urllib.error.HTTPError, TimeoutError, json.JSONDecodeError):
         return None

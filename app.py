@@ -234,6 +234,16 @@ def europe_service(country: str = Query(...),
         return JSONResponse({"error": str(exc)}, status_code=502)
 
 
+@app.get("/api/europe/disturbances")
+def europe_disturbances():
+    # Belgian disruptions and planned works from iRail. Best-effort
+    # only: never 500 — an empty list hides the box in the dashboard.
+    try:
+        return {"disturbances": europe.belgium_disturbances()}
+    except Exception:  # noqa: BLE001
+        return {"disturbances": []}
+
+
 @app.get("/api/route")
 def route_endpoint(country: str = Query("uk"),
                    serviceId: str = Query(..., min_length=1)):
@@ -472,7 +482,8 @@ small{color:#555}
 <div id="trackTrainResults"></div>
 <p><small>Pick a station first, then search by train number — or paste a service ID below if you already know it. The country selector applies to both searches.</small></p>
 </div>
-<p><label>Country: <select id="trackCountry">
+<div id="beDisturbances" style="display:none"><h3>Disruptions in Belgium</h3><div id="beDisturbancesList"></div></div>
+<p><label>Country: <select id="trackCountry" onchange="maybeLoadBeDisturbances()">
 <option value="uk">UK</option>
 <option value="it">Italy</option>
 <option value="be">Belgium</option>
@@ -841,6 +852,7 @@ function startTracking() {
   renderNearbyList([]);
   document.getElementById('trackInfo').innerHTML = '<p>Loading train…</p>';
   updateHash();
+  maybeLoadBeDisturbances();
   loadRoute(true);
 }
 function stopTracking() {
@@ -937,6 +949,37 @@ function setTrackToggles() {
   // Re-draw from the data already loaded — no need to re-track.
   if (trackData) renderTrackView(trackData.tracked, false, trackData.others || []);
   updateHash();
+}
+// iRail reports how busy a Belgian train is ("low"/"medium"/"high").
+// Only Belgium reports it, and only when the value is present —
+// anything else shows nothing.
+function occupancyLabel(occ) {
+  if (occ === 'low') return ' · quiet';
+  if (occ === 'medium') return ' · busy';
+  if (occ === 'high') return ' · very busy';
+  return '';
+}
+// Belgian disruptions, shown only when the Track country is Belgium.
+// Best-effort and fetched once per page load, independently of route
+// and board loading — it must never block or delay them. An empty
+// list or a failed fetch leaves the box hidden, with no error shown.
+let beDisturbancesLoaded = false;
+async function loadBeDisturbances() {
+  if (beDisturbancesLoaded) return;
+  beDisturbancesLoaded = true;
+  const box = document.getElementById('beDisturbances');
+  try {
+    const r = await api('/api/europe/disturbances');
+    const items = (r.disturbances || []).filter(d => d.title);
+    if (!items.length) return;
+    document.getElementById('beDisturbancesList').innerHTML = items.map(d =>
+      '<p><strong>' + d.title + '</strong>'
+      + (d.description ? '<br><small>' + d.description + '</small>' : '') + '</p>').join('');
+    box.style.display = 'block';
+  } catch (e) { /* best-effort: the box stays hidden */ }
+}
+function maybeLoadBeDisturbances() {
+  if (document.getElementById('trackCountry').value === 'be') loadBeDisturbances();
 }
 function polylinePointAt(polyline, progress) {
   if (!polyline.length) return null;
@@ -1044,10 +1087,12 @@ async function loadRoute(fit) {
   } catch (e) {
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     // A failed load must not leave the previous train on the map:
-    // clear it, so the error is the only thing shown.
+    // clear it, so the error is the only thing shown. But do NOT
+    // clear the details panel: a station panel the user opened (or a
+    // train preview) must survive a route-load failure — wiping it
+    // made the panel vanish with no error when the route timed out.
     trackData = null;
     pendingRestore = null;
-    clearTrackSelection();
     clearTrackRender();
     info.innerHTML = '<p style="color:#c00">Error loading route: ' + e.message + '</p>';
     renderNearbyList([]);
@@ -1281,7 +1326,7 @@ async function showTrainDetails(country, serviceId, label) {
       + '<table><tr><th>Station</th><th>Scheduled</th><th>Expected</th><th>Platform</th><th>Status</th></tr>'
       + d.calling_points.map(cp => '<tr><td>' + cp.name + ' (' + cp.crs + ')</td><td>' + cp.scheduled
         + '</td><td>' + cp.expected + '</td><td>' + (cp.platform || '—') + '</td><td>'
-        + (cp.cancelled ? '<span class="cancelled">Cancelled</span>' : 'On time') + '</td></tr>').join('') + '</table>'
+        + (cp.cancelled ? '<span class="cancelled">Cancelled</span>' : 'On time') + occupancyLabel(cp.occupancy) + '</td></tr>').join('') + '</table>'
       + '<p><button onclick="clearTrackSelection();if(trackData)renderTrackView(trackData.tracked,false,trackData.others||[])">Close</button></p>';
   } catch (e) {
     box.innerHTML = '<p style="color:#c00">Could not load details for this train: ' + e.message + '</p>'
@@ -1292,10 +1337,12 @@ function boardRowHtml(country, s, kind) {
   const other = kind === 'arrival' ? s.origin : s.destination;
   const cls = s.cancelled ? 'cancelled' : (s.delay_minutes ? 'late' : 'ontime');
   const status = s.cancelled ? 'Cancelled' : (s.delay_minutes ? s.delay_minutes + ' min late' : 'On time');
+  // Belgium only: iRail occupancy, shown only when reported.
+  const occ = country === 'be' ? occupancyLabel(s.occupancy) : '';
   return '<tr class="detail-row" onclick="trackTrain(\\'' + country + '\\',\\'' + s.service_id + '\\')">'
     + '<td>' + s.scheduled + '</td><td class="' + cls + '">' + (s.cancelled ? 'Cancelled' : s.expected) + '</td>'
     + '<td>' + other + '</td><td>' + (s.operator || '') + '</td>'
-    + '<td>' + (s.platform || '—') + '</td><td class="' + cls + '">' + status + '</td></tr>';
+    + '<td>' + (s.platform || '—') + '</td><td class="' + cls + '">' + status + occ + '</td></tr>';
 }
 async function showStationDetails(country, station, nameArg) {
   // station may be a route station object {name, code} or a bare key
@@ -1332,11 +1379,27 @@ async function showStationDetails(country, station, nameArg) {
   // name the user clicked stays in that case).
   const titleName = (deps && deps.station_name && deps.station_name !== key ? deps.station_name : null)
     || (arrs && arrs.station_name && arrs.station_name !== key ? arrs.station_name : null) || name;
+  // If BOTH boards failed, say so plainly and offer a retry — the
+  // panel must never sit empty or vanish when the data source is
+  // down. (A single failed board already shows its own error above.)
+  // The retry button is wired with addEventListener, not an inline
+  // onclick, so station names with quotes need no escaping here.
+  const bothFailed = !deps && !arrs;
+  const retryHtml = bothFailed
+    ? '<p style="color:#c00">Could not load departures or arrivals for ' + titleName
+      + ' — the data source did not respond. Try again.</p>'
+      + '<p><button id="stationRetryBtn">Try again</button></p>'
+    : '';
   box.innerHTML = '<h3>' + titleName + ' (' + key + ')</h3>'
     + '<p><small>Click a train to track it on the map.</small></p>'
+    + retryHtml
     + '<h4>Departures</h4>' + table(deps, 'departure')
     + '<h4>Arrivals</h4>' + table(arrs, 'arrival')
     + '<p><button onclick="clearTrackSelection();if(trackData)renderTrackView(trackData.tracked,false,trackData.others||[])">Close</button></p>';
+  if (bothFailed) {
+    document.getElementById('stationRetryBtn').addEventListener('click',
+      () => showStationDetails(country, key, name));
+  }
 }
 // ------------------------------------------------------------ shareable URL
 // The current view is encoded in the URL hash, e.g.
@@ -1433,6 +1496,7 @@ document.getElementById('histDate').value = new Date().toISOString().slice(0, 10
 // Restore FIRST: it reads the hash captured at script start, before
 // loadBoard()/updateHash() can overwrite it with the default state.
 restoreFromHash();
+maybeLoadBeDisturbances();
 loadStatus(); loadBoard('departure'); loadWatchlist();
 refreshTimer = setInterval(() => {
   if (document.getElementById('autoRefresh').checked

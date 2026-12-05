@@ -12,6 +12,10 @@ A service is:
    "On time" | "Cancelled", platform, status, delay_minutes int|None,
    cancelled bool, cancel_reason, delay_reason,
    destination/origin, destination_crs/origin_crs}
+Belgium (iRail) services additionally carry "occupancy": "low"/"medium"/
+"high", or None when iRail reports nothing usable; Belgium vehicle
+details carry the same per calling point. See belgium_disturbances()
+for the iRail disruptions/planned-works feed (Belgium only).
 A board is:
   {source, country, station, station_id, station_name, generated_at,
    kind, filter_to, services: [...], note?}
@@ -28,6 +32,7 @@ a provider's own "expected" string.
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -312,6 +317,23 @@ BE_FALLBACK = [
 ]
 
 
+def _belgium_occupancy(raw) -> str | None:
+    """Normalise iRail's occupancy object to "low"/"medium"/"high".
+
+    iRail returns e.g. {"@id": "http://api.irail.be/terms/low", "name": "low"}.
+    A missing object, or "unknown", carries no information, so it is None.
+    """
+    if not isinstance(raw, dict):
+        return None
+    name = str(raw.get("name") or "").strip().lower()
+    if name in ("low", "medium", "high"):
+        return name
+    tail = str(raw.get("@id") or "").rstrip("/").rsplit("/", 1)[-1].lower()
+    if tail in ("low", "medium", "high"):
+        return tail
+    return None
+
+
 class BelgiumProvider:
     country = "be"
     label = "iRail"
@@ -367,7 +389,7 @@ class BelgiumProvider:
             info = item.get("stationinfo") or {}
             vehicle = item.get("vehicle") or ""
             vinfo = item.get("vehicleinfo") or {}
-            services.append(_service(
+            svc = _service(
                 service_id=vehicle, uid=str(vinfo.get("number") or vehicle),
                 operator="SNCB/NMBS", scheduled=scheduled,
                 delay_minutes=delay_minutes, cancelled=cancelled,
@@ -375,7 +397,9 @@ class BelgiumProvider:
                 other_name=item.get("station") or "",
                 other_crs=info.get("id") or "", kind=kind,
                 cancel_reason="Cancelled by operator" if cancelled else "",
-            ))
+            )
+            svc["occupancy"] = _belgium_occupancy(item.get("occupancy"))
+            services.append(svc)
             if len(services) >= rows:
                 break
         return _board(source=self.source, country=self.country,
@@ -427,6 +451,7 @@ class BelgiumProvider:
                 "delay_minutes": delay_minutes,
                 "arrived": str(stop.get("arrived")) == "1",
                 "departed": str(stop.get("left")) == "1",
+                "occupancy": _belgium_occupancy(stop.get("occupancy")),
                 "lat": lat,
                 "lon": lon,
             })
@@ -453,6 +478,60 @@ class BelgiumProvider:
         if live_position:
             result["live_position"] = live_position
         return result
+
+
+# ------------------------------------------------- Belgium disturbances
+
+_DISTURBANCES_URL = "https://api.irail.be/v1/disturbances/?format=json&lang=en"
+_DISTURBANCES_TIMEOUT = 10
+_DISTURBANCES_TTL_SECONDS = 300  # 5 minutes, in memory
+_disturbances_cache: dict = {"at": 0.0, "items": []}
+
+
+def belgium_disturbances() -> list[dict]:
+    """Current Belgian rail disruptions and planned works, from iRail.
+
+    Returns a list of {title, description, type, timestamp}, where type is
+    "disturbance" or "planned" when iRail says so, else "", and timestamp is
+    the epoch-seconds int iRail reports (None when unparseable). Results are
+    cached in memory for ~5 minutes so repeated calls don't hammer iRail.
+    Never raises: any fetch/parse failure returns [] — a failed
+    disturbances fetch must never break boards or routes. No HTTP endpoint
+    is added here; that wiring lives in app.py.
+    """
+    now = time.monotonic()
+    cached = _disturbances_cache
+    if cached["items"] and now - cached["at"] < _DISTURBANCES_TTL_SECONDS:
+        return list(cached["items"])
+    try:
+        req = urllib.request.Request(_DISTURBANCES_URL, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=_DISTURBANCES_TIMEOUT) as resp:
+            data = json.loads(resp.read().decode())
+        raw_items = data.get("disturbance") or []
+        if isinstance(raw_items, dict):
+            raw_items = [raw_items]
+        items = []
+        for raw in raw_items:
+            if not isinstance(raw, dict):
+                continue
+            dtype = str(raw.get("type") or "").strip().lower()
+            if dtype not in ("disturbance", "planned"):
+                dtype = ""
+            ts = raw.get("timestamp")
+            try:
+                ts = int(ts)
+            except (TypeError, ValueError):
+                ts = None
+            items.append({
+                "title": str(raw.get("title") or ""),
+                "description": str(raw.get("description") or ""),
+                "type": dtype,
+                "timestamp": ts,
+            })
+        _disturbances_cache.update({"at": now, "items": items})
+        return list(items)
+    except Exception:  # noqa: BLE001 — disturbances are best-effort only
+        return []
 
 
 # ---------------------------------------------------------------- Germany
