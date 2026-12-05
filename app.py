@@ -253,7 +253,10 @@ def route_endpoint(country: str = Query("uk"),
             {"error": f"Unknown country: {country!r} (use uk, it, be or de)"},
             status_code=400)
     try:
-        return route.build_route(country, serviceId)
+        # Short server-side cache (see src/route.py): a refresh or a
+        # retry within ~30s returns the last good route instantly
+        # instead of re-doing the upstream fetch.
+        return route.cached_route(country, serviceId)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     except Exception as exc:  # noqa: BLE001 — provider failure / no mappable points
@@ -274,7 +277,10 @@ def nearby_endpoint(country: str = Query("uk"),
             {"error": f"Unknown country: {country!r} (use uk, it, be or de)"},
             status_code=400)
     try:
-        return route.build_nearby(country, serviceId)
+        # Short server-side cache (see src/route.py): a refresh or a
+        # retry within ~90s returns the last good nearby list
+        # instantly instead of re-doing the whole upstream fan-out.
+        return route.cached_nearby(country, serviceId)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     except Exception as exc:  # noqa: BLE001 — provider failure / no mappable points
@@ -1193,11 +1199,32 @@ async function loadRoute(fit) {
     if (nearbyInFlightKey !== myKey && !nearbyFailed) loadNearby(myKey);
   } catch (e) {
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
-    // A failed load must not leave the previous train on the map:
-    // clear it, so the error is the only thing shown. But do NOT
-    // clear the details panel: a station panel the user opened (or a
-    // train preview) must survive a route-load failure — wiping it
-    // made the panel vanish with no error when the route timed out.
+    // A failed REFRESH must not wipe the train: if a route for this
+    // same service is already on screen, keep it — and the other
+    // trains and the details panel — and say so in the info line
+    // instead of clearing the whole view for one slow cycle (a
+    // single 25s timeout used to blank the map and the line diagram
+    // until the next refresh recovered). The notice is one <p>
+    // re-used across failures; the next successful load rebuilds
+    // the info line, which removes it. Only an INITIAL load failure
+    // (no previous train) wipes the render and shows the error on
+    // its own — and even then the details panel is not cleared: a
+    // station panel the user opened must survive a route-load
+    // failure, which used to make it vanish with no error.
+    const prev = (trackData && trackData.tracked
+      && trackData.tracked.country + ':' + trackData.tracked.service_id === myKey)
+      ? trackData : null;
+    if (prev) {
+      let notice = document.getElementById('trackRefreshError');
+      if (!notice) {
+        notice = document.createElement('p');
+        notice.id = 'trackRefreshError';
+        notice.style.color = '#c00';
+        info.appendChild(notice);
+      }
+      notice.textContent = 'Refresh failed — showing last update: ' + e.message;
+      return;
+    }
     trackData = null;
     pendingRestore = null;
     clearTrackRender();

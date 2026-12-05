@@ -55,6 +55,63 @@ NEARBY_MIN_REMAINING = 3.0
 # a single route build is itself an upstream fetch.
 NEARBY_ROUTE_MIN_REMAINING = 5.0
 
+# Short in-memory cache for the two expensive endpoints. The Track
+# pane refreshes /api/route every 30s and /api/nearby whenever it
+# succeeds, and every one of those calls re-does the full upstream
+# fan-out (ViaggiaTreno boards + a route build per train) from
+# Render's single IP — under the page's concurrent load that fan-out
+# slows down and starts failing, so the browser's retries each pay
+# the full ~22s+ again and the section never resolves. Caching
+# successes only (never errors) for about one refresh cycle means a
+# retry or a refresh returns instantly instead of re-hammering the
+# upstream. Positions are timetable-estimated (or iRail live, which
+# moves slowly), so a 30s-old route / 90s-old nearby list is still
+# fresh enough for the map. Single Render instance, plain dict —
+# get/set under the GIL is fine, and entries are pruned when the
+# cache grows so it stays small.
+ROUTE_CACHE_TTL_SECONDS = 30.0
+NEARBY_CACHE_TTL_SECONDS = 90.0
+_response_cache: dict[tuple[str, str, str], tuple[float, dict]] = {}
+
+
+def _cache_get(kind: str, country: str, service_id: str) -> dict | None:
+    entry = _response_cache.get((kind, country, service_id))
+    if entry and entry[0] > time.monotonic():
+        return entry[1]
+    return None
+
+
+def _cache_put(kind: str, country: str, service_id: str, payload: dict) -> None:
+    ttl = (ROUTE_CACHE_TTL_SECONDS if kind == "route"
+           else NEARBY_CACHE_TTL_SECONDS)
+    _response_cache[(kind, country, service_id)] = (time.monotonic() + ttl, payload)
+    if len(_response_cache) > 200:
+        now = time.monotonic()
+        for key in [k for k, v in _response_cache.items() if v[0] <= now]:
+            del _response_cache[key]
+
+
+def cached_route(country: str, service_id: str) -> dict:
+    """build_route with a ~30s success cache (one refresh cycle)."""
+    hit = _cache_get("route", country, service_id)
+    if hit is not None:
+        return hit
+    result = build_route(country, service_id)
+    _cache_put("route", country, service_id, result)
+    return result
+
+
+def cached_nearby(country: str, service_id: str) -> dict:
+    """build_nearby with a ~90s success cache. Failures are never
+    cached — a raised exception propagates and the caller returns
+    its 502 as before."""
+    hit = _cache_get("nearby", country, service_id)
+    if hit is not None:
+        return hit
+    result = build_nearby(country, service_id)
+    _cache_put("nearby", country, service_id, result)
+    return result
+
 
 def _norm_name(name: str) -> str:
     """Lowercase, strip accents/punctuation, collapse spaces — for
