@@ -327,13 +327,13 @@ def _origin_board(country: str, station: dict) -> dict:
     id), Italy takes the S-code, Belgium takes the station name
     (first half of a "Brussels-South/Brussels-Midi" style name)."""
     if country == "uk":
-        return darwin.get_board(station.get("code") or "", rows=10,
+        return darwin.get_board(station.get("code") or "", rows=20,
                                 kind="departure")
     provider = europe.get_provider(country)
     key = station.get("name") or "" if country == "be" else station.get("code") or ""
     if country == "be":
         key = key.split("/")[0].strip()
-    return provider.get_board(key, kind="departure", rows=10)
+    return provider.get_board(key, kind="departure", rows=20)
 
 
 def _route_label(country: str, service_id: str) -> str:

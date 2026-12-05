@@ -7,6 +7,11 @@ app runs in demo mode with clearly labelled generated data.
 
   GET  /health                    -> {"ok": true, "service": "uk-train-tracker"}
   GET  /                          -> dashboard (live board / service / history)
+         Track tab: Leaflet map or straight-line route view, clickable
+         train/station dots with detail panels, other trains on the
+         same route. Current view is encoded in the URL hash
+         (#pane=track&country=it&serviceId=...&view=line&station=...)
+         so a link restores the same view; see README.
   GET  /api/status                -> data source in use + history store state
   GET  /api/stations?q=horsham   -> station search (Huxley CRS + fallback)
   GET  /api/departures?station=HRH&to=VIC&rows=10
@@ -307,6 +312,24 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 .track-fallback{border:1px solid #888;border-radius:6px;padding:10px}
 .nearby-row{padding:6px 10px;border:1px solid #ccc;border-radius:4px;margin:4px 0;cursor:pointer}
 .nearby-row:hover{background:#eef}
+button.viewbtn{padding:6px 14px;margin-right:4px;border:1px solid #888;border-radius:6px;background:#eee}
+button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-weight:bold}
+#trackLine{position:relative;border:1px solid #888;border-radius:6px;overflow-x:auto;background:#fbfdff}
+#trackLineInner{position:relative;height:170px}
+.track-line{position:absolute;left:20px;right:20px;top:60px;height:4px;background:#2563eb;border-radius:2px}
+.line-dot{position:absolute;width:14px;height:14px;border-radius:50%;cursor:pointer;transform:translate(-50%,-50%);border:2px solid #fff;box-shadow:0 0 0 1px #888}
+.line-station-passed{background:#1e40af}.line-station-next{background:#3b82f6}.line-station-future{background:#93c5fd}
+.line-station-selected{background:#0b2a6b;width:18px;height:18px;box-shadow:0 0 0 3px #fff,0 0 0 5px #0b2a6b}
+.line-train{background:#e67e22;width:14px;height:14px}
+.line-train-tracked{background:#b45309;width:18px;height:18px;box-shadow:0 0 0 2px #fff,0 0 0 4px #b45309}
+.line-train-selected{background:#f59e0b;width:18px;height:18px;box-shadow:0 0 0 2px #fff,0 0 0 4px #f59e0b}
+.line-label{position:absolute;transform:translateX(-50%);font-size:11px;text-align:center;width:72px;overflow-wrap:break-word;color:#333}
+.line-train-label{position:absolute;transform:translateX(-50%);font-size:11px;font-weight:bold;text-align:center;width:72px;color:#b45309}
+#trackDetails{border:1px solid #888;border-radius:6px;padding:10px;margin:10px 0;background:#fff}
+#trackDetails table{margin-top:6px}
+.detail-row{cursor:pointer}.detail-row:hover{background:#eef}
+.legend{font-size:12px;color:#333;margin:6px 0}
+.legend .sw{display:inline-block;width:12px;height:12px;border-radius:50%;vertical-align:middle;margin:0 2px 0 10px;border:1px solid #888}
 body{font-family:system-ui,sans-serif;max-width:900px;margin:2em auto;padding:0 1em}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 10px;text-align:left}
 th{background:#f0f0f0}
@@ -316,6 +339,7 @@ th{background:#f0f0f0}
 .pane{display:none}.pane.active{display:block}
 button.tab{padding:8px 16px;margin-right:4px;cursor:pointer;border:1px solid #888;border-radius:6px 6px 0 0;background:#eee}
 button.tab.active{background:#fff;font-weight:bold;border-bottom-color:#fff}
+button.tab:disabled{opacity:.45;cursor:not-allowed}
 .cancelled{color:#c00;font-weight:bold}.late{color:#b60}.ontime{color:#080}
 input,select{padding:6px;margin:2px}button{padding:6px 12px;cursor:pointer}
 #searchResults div{padding:4px;cursor:pointer}#searchResults div:hover{background:#eef}
@@ -324,16 +348,17 @@ small{color:#555}
 <h1>UK Train Tracker</h1>
 <div id="banner" class="banner demo">Checking data source…</div>
 <div>
-<button class="tab active" id="tab-live" onclick="showPane('live',this)">Live board</button>
-<button class="tab" id="tab-service" onclick="showPane('service',this)">Service details</button>
-<button class="tab" id="tab-history" onclick="showPane('history',this)">History &amp; stats</button>
-<button class="tab" id="tab-it" onclick="showPane('it',this)">Italy</button>
-<button class="tab" id="tab-be" onclick="showPane('be',this)">Belgium</button>
-<button class="tab" id="tab-de" onclick="showPane('de',this)">Germany</button>
-<button class="tab" id="tab-track" onclick="showPane('track',this)">Track a train</button>
+<button class="tab" id="tab-live" onclick="showPane('live',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">Live board</button>
+<button class="tab" id="tab-service" onclick="showPane('service',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">Service details</button>
+<button class="tab" id="tab-history" onclick="showPane('history',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">History &amp; stats</button>
+<button class="tab" id="tab-it" onclick="showPane('it',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">Italy</button>
+<button class="tab" id="tab-be" onclick="showPane('be',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">Belgium</button>
+<button class="tab" id="tab-de" onclick="showPane('de',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">Germany</button>
+<button class="tab active" id="tab-track" onclick="showPane('track',this)">Track a train</button>
 </div>
+<p><small>Focusing on Track a train for now — the other tabs are paused and will come back.</small></p>
 
-<div id="pane-live" class="pane active">
+<div id="pane-live" class="pane">
 <h2>Live board</h2>
 <p><label>Station: <input id="stationSearch" placeholder="e.g. Horsham" size="20" oninput="searchStations()"></label>
 <span id="searchResults"></span></p>
@@ -430,9 +455,9 @@ small{color:#555}
 <div id="deService"></div>
 </div>
 
-<div id="pane-track" class="pane">
+<div id="pane-track" class="pane active">
 <h2>Track a train</h2>
-<p>Pick a train — from any board (use the <strong>Track</strong> link next to a service) or paste a service ID — and watch it move along its route on the map. Other trains on the same route are shown too, and they all move; click one on the map (or in the list below) to track it instead. The map refreshes while this pane is open.</p>
+<p>Pick a train — from any board (use the <strong>Track</strong> link next to a service) or paste a service ID — and watch it move along its route. Other trains on the same route are shown too, and they all move. Click a train dot to see its details (then <strong>Track this train</strong> to switch to it), or click a station dot to see that station's departures and arrivals — each entry there can be tracked too. Switch between the map and a straight-line view of the route below.</p>
 <p><label>Country: <select id="trackCountry">
 <option value="uk">UK</option>
 <option value="it">Italy</option>
@@ -443,9 +468,20 @@ small{color:#555}
 <button onclick="startTracking()">Track</button>
 <button onclick="stopTracking()">Stop</button>
 <label><input type="checkbox" id="trackAutoRefresh" checked> Auto-refresh every 30s</label></p>
+<p>View: <button id="mapViewBtn" class="viewbtn active" onclick="setTrackView('map')">Map</button>
+<button id="lineViewBtn" class="viewbtn" onclick="setTrackView('line')">Line</button></p>
 <div id="trackInfo"><p>No train selected yet.</p></div>
 <div id="trackMap"></div>
+<div id="trackLine" style="display:none"><div id="trackLineInner"></div></div>
+<p id="trackSpreadNote" style="display:none"><small>Trains at the same station are spread slightly so you can see them all.</small></p>
+<p class="legend">Legend:
+<span class="sw" style="background:#b45309"></span>train you're tracking
+<span class="sw" style="background:#e67e22"></span>other train
+<span class="sw" style="background:#f59e0b"></span>train whose details you're viewing
+<span class="sw" style="background:#3b82f6"></span>station
+<span class="sw" style="background:#0b2a6b"></span>station whose details you're viewing</p>
 <div id="trackFallback" class="track-fallback" style="display:none"></div>
+<div id="trackDetails" style="display:none"></div>
 <div id="trackNearby"><h3>Other trains on this route</h3><div id="nearbyList"><p>No train selected yet.</p></div></div>
 <p><small>Position accuracy: <strong>Belgium</strong> — live position reported by iRail. <strong>UK, Italy, Germany</strong> — estimated from the timetable between stops (Darwin / ViaggiaTreno do not report a live location); the map says so on each train. Germany's upstream is flaky and may return a 502 instead of a route.</small></p>
 </div>
@@ -462,6 +498,13 @@ async function api(path) {
   return j;
 }
 function showPane(name, btn) {
+  // Disabled tabs (Live board, Service details, History & stats,
+  // Italy, Belgium, Germany) are paused for now — their panes and JS
+  // stay intact so they can come back, but they are not reachable
+  // from the UI. A disabled button cannot be clicked or tabbed to,
+  // and this guard also stops any programmatic switch to one.
+  const tabBtn = document.getElementById('tab-' + name);
+  if (tabBtn && tabBtn.disabled) return;
   document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('button.tab').forEach(b => b.classList.remove('active'));
   document.getElementById('pane-' + name).classList.add('active');
@@ -470,6 +513,7 @@ function showPane(name, btn) {
     // Leaflet needs a size recalculation after being hidden.
     setTimeout(() => trackMap.invalidateSize(), 50);
   }
+  updateHash();
 }
 function trackTrain(country, serviceId) {
   document.getElementById('trackCountry').value = country;
@@ -519,6 +563,7 @@ function serviceRow(s, kind) {
 }
 async function loadBoard(kind) {
   currentKind = kind || currentKind;
+  updateHash();
   const crs = document.getElementById('crs').value.trim().toUpperCase();
   const to = document.getElementById('toCrs').value.trim().toUpperCase();
   const rows = document.getElementById('rows').value || 10;
@@ -647,6 +692,7 @@ function countryServiceRow(country, s, kind) {
 }
 async function countryLoadBoard(country, kind) {
   countryKind[country] = kind || countryKind[country];
+  updateHash();
   const station = document.getElementById(country + 'Station').value.trim();
   const rows = document.getElementById(country + 'Rows').value || 10;
   const box = document.getElementById(country + 'Board');
@@ -693,6 +739,40 @@ let trackMap = null;
 let trackLayerGroup = null;
 let trackCurrent = null;   // {country, serviceId}
 let trackRouteKey = null;  // route key the map is currently fitted to
+let trackView = 'map';     // 'map' or 'line'
+let trackData = null;      // last /api/nearby response {tracked, others}
+// What the details panel is showing: {kind: 'train', serviceId, label}
+// or {kind: 'station', key, name}. The selected dot is drawn in a
+// darker shade (see the legend) in both Map and Line views.
+let trackSelected = null;
+
+function stationKeyFor(country, station) {
+  // Board lookup key for a route station. Belgium boards take the
+  // station NAME (iRail), the others take the station code.
+  if (country === 'be') return (station.name || '').split('/')[0].trim();
+  return station.code || station.name || '';
+}
+function clearTrackSelection() {
+  trackSelected = null;
+  const d = document.getElementById('trackDetails');
+  d.style.display = 'none';
+  d.innerHTML = '';
+}
+function setTrackView(view) {
+  trackView = view;
+  document.getElementById('mapViewBtn').classList.toggle('active', view === 'map');
+  document.getElementById('lineViewBtn').classList.toggle('active', view === 'line');
+  document.getElementById('trackMap').style.display = view === 'map' ? 'block' : 'none';
+  document.getElementById('trackLine').style.display = view === 'line' ? 'block' : 'none';
+  document.getElementById('trackFallback').style.display = 'none';
+  if (!trackData) return;
+  if (view === 'map') {
+    renderTrackMap(trackData.tracked, false, trackData.others || []);
+    if (trackMap) setTimeout(() => trackMap.invalidateSize(), 50);
+  } else {
+    renderLineView(trackData.tracked, trackData.others || []);
+  }
+}
 
 function startTracking() {
   const country = document.getElementById('trackCountry').value;
@@ -700,11 +780,14 @@ function startTracking() {
   if (!serviceId) { document.getElementById('trackInfo').innerHTML = '<p>Enter a service ID.</p>'; return; }
   trackCurrent = {country: country, serviceId: serviceId};
   trackRouteKey = null;
+  clearTrackSelection();
   loadRoute(true);
 }
 function stopTracking() {
   trackCurrent = null;
+  trackData = null;
   document.getElementById('trackInfo').innerHTML = '<p>Tracking stopped.</p>';
+  clearTrackSelection();
   renderNearbyList([]);
 }
 function polylinePointAt(polyline, progress) {
@@ -786,11 +869,52 @@ async function loadRoute(fit) {
       + '</p><p><small>' + r.note + ' Last updated: ' + r.generated_at
       + (r.unmapped_stops ? ' · ' + r.unmapped_stops + ' stop(s) could not be placed on the map.' : '') + '</small></p>';
     renderNearbyList(others);
-    renderTrackMap(r, fit, others);
+    trackData = data;
+    renderTrackView(r, fit, others);
+    updateHash();
+    if (pendingRestore) {
+      const pr = pendingRestore;
+      pendingRestore = null;
+      if (pr.station) {
+        const st = (r.stations || []).find(s => s.code === pr.station || s.name === pr.station);
+        if (st) showStationDetails(trackCurrent.country, st);
+      } else if (pr.preview) {
+        showTrainDetails(trackCurrent.country, pr.preview, trackLabel(trackCurrent.country, pr.preview));
+      }
+    }
   } catch (e) {
     info.innerHTML = '<p style="color:#c00">Error loading route: ' + e.message + '</p>';
     renderNearbyList([]);
   }
+}
+function renderTrackView(r, fit, others) {
+  if (trackView === 'line') { renderLineView(r, others); return; }
+  renderTrackMap(r, fit, others);
+}
+// Trains sitting at the same place (e.g. two not-yet-departed trains
+// at the same station) would hide under one marker. Spread each group
+// of trains within ~100m of each other around a small ring so every
+// train is visible and clickable. Returns {positions, spread} where
+// positions are the display lat/lon per train, in the same order.
+function spreadTrainPositions(trains) {
+  const groups = {};
+  trains.forEach((t, i) => {
+    const key = t.position.lat.toFixed(3) + ',' + t.position.lon.toFixed(3);
+    (groups[key] = groups[key] || []).push(i);
+  });
+  const positions = trains.map(t => [t.position.lat, t.position.lon]);
+  let spread = false;
+  Object.values(groups).forEach(idx => {
+    if (idx.length < 2) return;
+    spread = true;
+    idx.forEach((trainIdx, k) => {
+      const angle = (2 * Math.PI * k) / idx.length;
+      positions[trainIdx] = [
+        trains[trainIdx].position.lat + 0.0015 * Math.sin(angle),
+        trains[trainIdx].position.lon + 0.0015 * Math.cos(angle)];
+    });
+  });
+  return {positions: positions, spread: spread};
 }
 function renderTrackFallback(r) {
   const fb = document.getElementById('trackFallback');
@@ -798,6 +922,14 @@ function renderTrackFallback(r) {
   fb.innerHTML = '<p><strong>Map unavailable</strong> — the Leaflet map library did not load. Calling points:</p><ol>'
     + r.stations.map(s => '<li>' + s.name + ' — scheduled ' + s.scheduled + ', expected ' + s.expected
       + (s.passed ? ' (passed)' : s.is_next ? ' (next)' : '') + '</li>').join('') + '</ol>';
+}
+function trackLabel(country, serviceId) {
+  if (country === 'be' && serviceId.indexOf('BE.NMBS.') === 0) return serviceId.slice(8);
+  if (country === 'it') {
+    const parts = serviceId.split(':');
+    if (parts.length === 4) return parts[2];
+  }
+  return serviceId;
 }
 function renderTrackMap(r, fit, others) {
   const fb = document.getElementById('trackFallback');
@@ -816,35 +948,41 @@ function renderTrackMap(r, fit, others) {
   L.polyline(poly, {color: '#999', weight: 4}).addTo(trackLayerGroup);
   const travelled = travelledPolyline(poly, r.position.progress);
   if (travelled.length > 1) L.polyline(travelled, {color: '#2563eb', weight: 5}).addTo(trackLayerGroup);
+  const selStation = trackSelected && trackSelected.kind === 'station' ? trackSelected : null;
+  // Stations are blue dots; clicking one opens its departures and
+  // arrivals in the details panel below the map.
   r.stations.forEach(s => {
-    const color = s.cancelled ? '#c00' : s.passed ? '#28a745' : s.is_next ? '#e67e22' : '#999';
-    L.circleMarker([s.lat, s.lon], {radius: 6, color: color, fillColor: color, fillOpacity: 0.9})
+    const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
+    const color = isSel ? '#0b2a6b' : s.cancelled ? '#c00' : s.passed ? '#1e40af' : s.is_next ? '#3b82f6' : '#93c5fd';
+    L.circleMarker([s.lat, s.lon], {radius: isSel ? 8 : 6, color: '#fff', weight: isSel ? 3 : 1, fillColor: color, fillOpacity: 0.95})
       .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled
-        + ' · Expected ' + s.expected + (s.platform ? '<br>Platform ' + s.platform : ''))
+        + ' · Expected ' + s.expected + (s.platform ? '<br>Platform ' + s.platform : '')
+        + '<br>Click the dot for departures &amp; arrivals')
+      .on('click', () => showStationDetails(trackCurrent.country, s))
       .addTo(trackLayerGroup);
   });
-  const pos = r.position;
-  const popup = '<strong>' + r.origin + ' → ' + r.destination + '</strong><br>'
-    + (pos.at_station ? 'At ' + pos.at_station : pos.between ? 'Between ' + pos.between[0] + ' and ' + pos.between[1] : '')
-    + (r.next_stop ? '<br>Next stop: ' + r.next_stop.name + ' ' + r.next_stop.expected : '')
-    + (r.delay_minutes === null ? '' : '<br>' + (r.delay_minutes > 0 ? r.delay_minutes + ' min late' : 'On time'));
-  L.circleMarker([pos.lat, pos.lon], {radius: 11, color: '#fff', weight: 2, fillColor: '#2563eb', fillOpacity: 1})
-    .bindPopup(popup).addTo(trackLayerGroup);
-  // Other trains on a similar route: smaller orange markers, each
-  // clickable to make it the tracked train. They move too, because
-  // loadRoute re-fetches /api/nearby on every refresh.
-  (others || []).forEach(o => {
-    if (!o.position) return;
-    const op = o.position;
-    const otherPopup = '<strong>' + o.label + ' → ' + o.destination + '</strong><br>'
-      + (op.at_station ? 'At ' + op.at_station : op.between ? 'Between ' + op.between[0] + ' and ' + op.between[1] : '')
-      + (o.next_stop ? '<br>Next stop: ' + o.next_stop.name + ' ' + o.next_stop.expected : '')
-      + (o.delay_minutes === null ? '' : '<br>' + (o.delay_minutes > 0 ? o.delay_minutes + ' min late' : 'On time'))
-      + '<br><a href="#" onclick="trackTrain(\\'' + trackCurrent.country + '\\',\\'' + o.service_id + '\\');return false">Track this train</a>';
-    L.circleMarker([op.lat, op.lon], {radius: 7, color: '#fff', weight: 2, fillColor: '#e67e22', fillOpacity: 1})
-      .bindTooltip(o.label + ' → ' + o.destination)
-      .bindPopup(otherPopup)
-      .on('click', () => trackTrain(trackCurrent.country, o.service_id))
+  // Spread trains that sit on top of each other (e.g. two trains
+  // not yet departed from the same station) so each is clickable.
+  const trains = [{kind: 'tracked', route: r, label: trackLabel(r.country, r.service_id)}]
+    .concat((others || []).filter(o => o.position).map(o => ({kind: 'other', route: o, label: o.label})));
+  const spread = spreadTrainPositions(trains.map(t => ({position: t.route.position})));
+  document.getElementById('trackSpreadNote').style.display = spread.spread ? 'block' : 'none';
+  const selTrain = trackSelected && trackSelected.kind === 'train' ? trackSelected.serviceId : null;
+  trains.forEach((t, i) => {
+    const pos = t.route.position;
+    const display = spread.positions[i];
+    const isTracked = t.kind === 'tracked';
+    const isPreview = !isTracked && selTrain === t.route.service_id;
+    const fill = isTracked ? '#b45309' : isPreview ? '#f59e0b' : '#e67e22';
+    const popup = '<strong>' + t.label + ' → ' + t.route.destination + '</strong><br>'
+      + (pos.at_station ? 'At ' + pos.at_station : pos.between ? 'Between ' + pos.between[0] + ' and ' + pos.between[1] : '')
+      + (t.route.next_stop ? '<br>Next stop: ' + t.route.next_stop.name + ' ' + t.route.next_stop.expected : '')
+      + (t.route.delay_minutes === null ? '' : '<br>' + (t.route.delay_minutes > 0 ? t.route.delay_minutes + ' min late' : 'On time'))
+      + '<br><a href="#" onclick="trackTrain(\\'' + trackCurrent.country + '\\',\\'' + t.route.service_id + '\\');return false">Track this train</a>';
+    L.circleMarker(display, {radius: isTracked ? 11 : isPreview ? 9 : 7, color: '#fff', weight: isPreview ? 3 : 2, fillColor: fill, fillOpacity: 1})
+      .bindTooltip(t.label + ' → ' + t.route.destination)
+      .bindPopup(popup)
+      .on('click', () => showTrainDetails(trackCurrent.country, t.route.service_id, t.label))
       .addTo(trackLayerGroup);
   });
   const key = r.country + ':' + r.service_id;
@@ -853,8 +991,222 @@ function renderTrackMap(r, fit, others) {
     trackMap.fitBounds(L.latLngBounds(poly.map(p => L.latLng(p[0], p[1]))).pad(0.15));
   }
 }
+// ------------------------------------------------------------- line view
+// Straight-line schematic of the tracked route: stations are blue
+// dots spaced evenly along the line in calling order, trains are
+// orange dots positioned by their progress along the route. Same
+// click behaviour as the map: a station dot opens its departures
+// and arrivals, a train dot opens that train's details.
+function renderLineView(r, others) {
+  const inner = document.getElementById('trackLineInner');
+  inner.innerHTML = '';
+  const stations = r.stations || [];
+  const width = Math.max(600, stations.length * 80);
+  inner.style.width = width + 'px';
+  const line = document.createElement('div');
+  line.className = 'track-line';
+  line.style.left = '20px';
+  line.style.right = '20px';
+  line.style.width = (width - 40) + 'px';
+  inner.appendChild(line);
+  const xAt = f => 20 + f * (width - 40);
+  const selStation = trackSelected && trackSelected.kind === 'station' ? trackSelected : null;
+  stations.forEach((s, i) => {
+    const x = stations.length > 1 ? xAt(i / (stations.length - 1)) : width / 2;
+    const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
+    const dot = document.createElement('div');
+    dot.className = 'line-dot ' + (isSel ? 'line-station-selected'
+      : s.cancelled ? 'line-station-passed' : s.passed ? 'line-station-passed'
+      : s.is_next ? 'line-station-next' : 'line-station-future');
+    dot.style.left = x + 'px';
+    dot.style.top = '60px';
+    dot.title = s.name + ' — scheduled ' + s.scheduled + ', expected ' + s.expected;
+    dot.addEventListener('click', () => showStationDetails(trackCurrent.country, s));
+    inner.appendChild(dot);
+    const label = document.createElement('div');
+    label.className = 'line-label';
+    label.style.left = x + 'px';
+    label.style.top = '76px';
+    label.textContent = s.name + ' ' + s.scheduled;
+    inner.appendChild(label);
+  });
+  const trains = [{kind: 'tracked', route: r, label: trackLabel(r.country, r.service_id)}]
+    .concat((others || []).filter(o => o.position).map(o => ({kind: 'other', route: o, label: o.label})));
+  // Trains at (nearly) the same progress would sit on top of each
+  // other — offset them vertically so each stays clickable.
+  const groups = {};
+  trains.forEach((t, i) => {
+    const key = Math.round((t.route.position.progress || 0) * 50);
+    (groups[key] = groups[key] || []).push(i);
+  });
+  let spread = false;
+  const dy = trains.map(() => 0);
+  Object.values(groups).forEach(idx => {
+    if (idx.length < 2) return;
+    spread = true;
+    idx.forEach((trainIdx, k) => { dy[trainIdx] = (k - (idx.length - 1) / 2) * 18; });
+  });
+  document.getElementById('trackSpreadNote').style.display = spread ? 'block' : 'none';
+  const selTrain = trackSelected && trackSelected.kind === 'train' ? trackSelected.serviceId : null;
+  trains.forEach((t, i) => {
+    const progress = t.route.position.progress || 0;
+    const isTracked = t.kind === 'tracked';
+    const isPreview = !isTracked && selTrain === t.route.service_id;
+    const dot = document.createElement('div');
+    dot.className = 'line-dot ' + (isTracked ? 'line-train-tracked' : isPreview ? 'line-train-selected' : 'line-train');
+    dot.style.left = xAt(progress) + 'px';
+    dot.style.top = (60 + dy[i]) + 'px';
+    dot.title = t.label + ' → ' + t.route.destination;
+    dot.addEventListener('click', () => showTrainDetails(trackCurrent.country, t.route.service_id, t.label));
+    inner.appendChild(dot);
+    const label = document.createElement('div');
+    label.className = 'line-train-label';
+    label.style.left = xAt(progress) + 'px';
+    label.style.top = (60 + dy[i] - 26) + 'px';
+    label.textContent = t.label;
+    inner.appendChild(label);
+  });
+}
+// ---------------------------------------------------------- detail panels
+function trackDetailsBox() {
+  const d = document.getElementById('trackDetails');
+  d.style.display = 'block';
+  return d;
+}
+function serviceDetailsPath(country, serviceId) {
+  return country === 'uk'
+    ? '/api/service?serviceId=' + encodeURIComponent(serviceId)
+    : '/api/europe/service?country=' + country + '&serviceId=' + encodeURIComponent(serviceId);
+}
+async function showTrainDetails(country, serviceId, label) {
+  trackSelected = {kind: 'train', serviceId: serviceId, label: label || serviceId};
+  updateHash();
+  if (trackData) renderTrackView(trackData.tracked, false, trackData.others || []);
+  const box = trackDetailsBox();
+  box.innerHTML = '<p>Loading train details… <button onclick="clearTrackSelection();if(trackData)renderTrackView(trackData.tracked,false,trackData.others||[])">Close</button></p>';
+  try {
+    const d = await api(serviceDetailsPath(country, serviceId));
+    const isTracked = trackCurrent && trackCurrent.serviceId === serviceId;
+    const next = (trackData && trackData.tracked.service_id === serviceId) ? trackData.tracked.next_stop
+      : (trackData && (trackData.others || []).find(o => o.service_id === serviceId) || {}).next_stop;
+    box.innerHTML = '<h3>' + (label || serviceId) + ' — ' + d.origin + ' → ' + d.destination + ' (' + d.operator + ')</h3>'
+      + '<p>Scheduled ' + d.scheduled + ' · Expected ' + d.expected + ' · Platform ' + (d.platform || '—')
+      + (d.cancelled ? ' · <span class="cancelled">Cancelled</span>' : '')
+      + (next ? ' · Next stop: <strong>' + next.name + '</strong> ' + next.expected : '') + '</p>'
+      + (d.note ? '<p class="banner demo">' + d.note + '</p>' : '')
+      + (isTracked ? '<p><strong>This is the train you are tracking.</strong></p>'
+        : '<p><button onclick="trackTrain(\\'' + country + '\\',\\'' + serviceId + '\\')">Track this train</button></p>')
+      + '<table><tr><th>Station</th><th>Scheduled</th><th>Expected</th><th>Platform</th><th>Status</th></tr>'
+      + d.calling_points.map(cp => '<tr><td>' + cp.name + ' (' + cp.crs + ')</td><td>' + cp.scheduled
+        + '</td><td>' + cp.expected + '</td><td>' + (cp.platform || '—') + '</td><td>'
+        + (cp.cancelled ? '<span class="cancelled">Cancelled</span>' : 'On time') + '</td></tr>').join('') + '</table>'
+      + '<p><button onclick="clearTrackSelection();if(trackData)renderTrackView(trackData.tracked,false,trackData.others||[])">Close</button></p>';
+  } catch (e) {
+    box.innerHTML = '<p style="color:#c00">Could not load details for this train: ' + e.message + '</p>'
+      + '<p><button onclick="clearTrackSelection()">Close</button></p>';
+  }
+}
+function boardRowHtml(country, s, kind) {
+  const other = kind === 'arrival' ? s.origin : s.destination;
+  const cls = s.cancelled ? 'cancelled' : (s.delay_minutes ? 'late' : 'ontime');
+  const status = s.cancelled ? 'Cancelled' : (s.delay_minutes ? s.delay_minutes + ' min late' : 'On time');
+  return '<tr class="detail-row" onclick="trackTrain(\\'' + country + '\\',\\'' + s.service_id + '\\')">'
+    + '<td>' + s.scheduled + '</td><td class="' + cls + '">' + (s.cancelled ? 'Cancelled' : s.expected) + '</td>'
+    + '<td>' + other + '</td><td>' + (s.operator || '') + '</td>'
+    + '<td>' + (s.platform || '—') + '</td><td class="' + cls + '">' + status + '</td></tr>';
+}
+async function showStationDetails(country, station, nameArg) {
+  // station may be a route station object {name, code} or a bare key
+  // string (from a map popup link); nameArg then carries the name.
+  const name = typeof station === 'string' ? (nameArg || station) : (station.name || '');
+  const key = typeof station === 'string' ? station : stationKeyFor(country, station);
+  trackSelected = {kind: 'station', key: key, name: name};
+  updateHash();
+  if (trackData) renderTrackView(trackData.tracked, false, trackData.others || []);
+  const box = trackDetailsBox();
+  box.innerHTML = '<p>Loading departures and arrivals for ' + name + '…</p>';
+  const path = kind => country === 'uk'
+    ? '/api/' + (kind === 'arrival' ? 'arrivals' : 'departures') + '?station=' + encodeURIComponent(key) + '&rows=10'
+    : '/api/europe/' + (kind === 'arrival' ? 'arrivals' : 'departures') + '?country=' + country + '&station=' + encodeURIComponent(key) + '&rows=10';
+  let deps = null, arrs = null, depErr = '', arrErr = '';
+  try { deps = await api(path('departure')); } catch (e) { depErr = e.message; }
+  try { arrs = await api(path('arrival')); } catch (e) { arrErr = e.message; }
+  const table = (board, kind) => {
+    if (!board) return '<p style="color:#c00">Could not load ' + kind + ': ' + (kind === 'departure' ? depErr : arrErr) + '</p>';
+    if (!board.services || !board.services.length) return '<p>No ' + kind + ' right now.</p>';
+    return '<table><tr><th>Scheduled</th><th>Expected</th><th>' + (kind === 'arrival' ? 'From' : 'To')
+      + '</th><th>Operator</th><th>Platform</th><th>Status</th></tr>'
+      + board.services.map(s => boardRowHtml(country, s, kind)).join('') + '</table>';
+  };
+  box.innerHTML = '<h3>' + name + ' (' + key + ')</h3>'
+    + '<p><small>Click a train to track it on the map.</small></p>'
+    + '<h4>Departures</h4>' + table(deps, 'departure')
+    + '<h4>Arrivals</h4>' + table(arrs, 'arrival')
+    + '<p><button onclick="clearTrackSelection();if(trackData)renderTrackView(trackData.tracked,false,trackData.others||[])">Close</button></p>';
+}
+// ------------------------------------------------------------ shareable URL
+// The current view is encoded in the URL hash, e.g.
+//   #pane=track&country=it&serviceId=IT:S02593:16016:1796425200000&view=line&station=S02593
+//   #pane=live&station=HRH
+// Changing it never reloads the page (hash only) and the server
+// needs no routing changes. history.replaceState is used, not
+// pushState, so auto-refresh and repeated clicks do not spam the
+// browser history — copying the URL at any moment gives the view
+// on screen. On load, restoreFromHash() below rebuilds that view.
+const HASH_PANES = ['live', 'service', 'history', 'it', 'be', 'de', 'track'];
+const HASH_COUNTRIES = ['uk', 'it', 'be', 'de'];
+let pendingRestore = null;  // {station, preview} applied after a route loads
+function updateHash() {
+  try {
+    const p = new URLSearchParams();
+    const active = document.querySelector('.pane.active');
+    const pane = active ? active.id.replace('pane-', '') : 'live';
+    p.set('pane', pane);
+    if (pane === 'live') {
+      const st = document.getElementById('crs').value.trim().toUpperCase();
+      if (st) p.set('station', st);
+    } else if (pane === 'it' || pane === 'be' || pane === 'de') {
+      const st = document.getElementById(pane + 'Station').value.trim();
+      if (st) p.set('station', st);
+    } else if (pane === 'track') {
+      if (trackCurrent) {
+        p.set('country', trackCurrent.country);
+        p.set('serviceId', trackCurrent.serviceId);
+      }
+      p.set('view', trackView);
+      if (trackSelected) {
+        if (trackSelected.kind === 'station') p.set('station', trackSelected.key);
+        if (trackSelected.kind === 'train') p.set('preview', trackSelected.serviceId);
+      }
+    }
+    history.replaceState(null, '', '#' + p.toString());
+  } catch (e) { /* hash is best-effort; never break the page */ }
+}
+function restoreFromHash() {
+  let params;
+  try { params = new URLSearchParams((location.hash || '').replace(/^#/, '')); }
+  catch (e) { return; }
+  // Track a train is the only enabled tab for now. A hash asking for
+  // a disabled pane (live/service/history/it/be/de) falls back to
+  // Track — but any Track parameters in the hash (country,
+  // serviceId, view, station, preview) are still honoured. No pane
+  // in the hash also means Track, the default view.
+  showPane('track', document.getElementById('tab-track'));
+  const country = params.get('country');
+  const serviceId = params.get('serviceId');
+  if (!country || HASH_COUNTRIES.indexOf(country) < 0 || !serviceId) return;
+  const view = params.get('view');
+  if (view === 'line' || view === 'map') setTrackView(view);
+  pendingRestore = {station: params.get('station') || null, preview: params.get('preview') || null};
+  document.getElementById('trackCountry').value = country;
+  document.getElementById('trackServiceId').value = serviceId;
+  trackCurrent = {country: country, serviceId: serviceId};
+  trackRouteKey = null;
+  loadRoute(true);
+}
 document.getElementById('histDate').value = new Date().toISOString().slice(0, 10);
 loadStatus(); loadBoard('departure'); loadWatchlist();
+restoreFromHash();
 refreshTimer = setInterval(() => {
   if (document.getElementById('autoRefresh').checked
       && document.getElementById('pane-live').classList.contains('active')) loadBoard();

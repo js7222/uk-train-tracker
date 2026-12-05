@@ -87,7 +87,7 @@ DARWIN_API_KEY=<your key> .venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
 | Endpoint | Description |
 |---|---|
 | `GET /health` | `{"ok": true, "service": "uk-train-tracker"}` |
-| `GET /` | Dashboard (Live board / Service details / History & stats / Italy / Belgium / Germany / Track a train panes) |
+| `GET /` | Dashboard — Track a train is the only enabled tab for now; Live board / Service details / History & stats / Italy / Belgium / Germany are visible but disabled (panes and JS kept, see below) |
 | `GET /api/europe/status` | Per-country European source + verified-live flag |
 | `GET /api/europe/stations?country=it&q=roma` | European station search |
 | `GET /api/europe/departures?country=it&station=S01700` | European departure board |
@@ -122,13 +122,52 @@ at_station, progress}, next_stop, stations: [{name, code, lat, lon,
 scheduled, expected, platform, cancelled, passed, is_next}],
 polyline: [[lat, lon], ...], unmapped_stops, note}`. The map draws
 the full route in grey, the travelled part in blue, station markers
-(passed green, next orange, future grey) and the train as a blue
-circle. If the Leaflet CDN fails to load, the tab falls back to a
-plain list of calling points instead of a blank area.
+in blue shades (passed dark blue, next mid blue, future pale blue,
+cancelled red) and the tracked train as a dark-orange circle. If
+the Leaflet CDN fails to load, the tab falls back to a plain list
+of calling points instead of a blank area.
+
+**Map / Line views.** A toggle at the top of the tab switches
+between the map and a straight-line schematic of the same route:
+stations are blue dots spaced evenly along a horizontal line in
+calling order, trains are orange dots positioned by their progress
+along the route, with the train's destination and next stop shown
+as text. Switching views never loses the tracked train or the
+other trains. The line view needs no Leaflet, so it works even
+when the map library fails to load.
+
+**Clickable dots and detail panels.** Every dot is clickable, in
+both views:
+- A **station dot** opens a station details panel: the station's
+  departures and arrivals, fetched live from the board endpoints
+  (UK `/api/departures`/`/api/arrivals` by CRS; Italy/Belgium/
+  Germany `/api/europe/departures`/`/api/europe/arrivals` — Belgium
+  boards take the station *name*, the others take the station
+  code). Each row shows time, destination/origin, operator,
+  platform and delay/status, and clicking a row tracks that train.
+- A **train dot** opens a train details panel: label, operator,
+  origin → destination, scheduled/expected, delay, status, next
+  stop and its calling points (from `/api/service` or
+  `/api/europe/service`), with a **Track this train** button.
+  Clicking a train dot does *not* switch trains by itself — the
+  button does. The rows in the "Other trains on this route" list
+  under the map still switch immediately when clicked.
+- The dot whose details are open is drawn in a darker shade so it
+  is clear what is selected: a previewed train is amber with a
+  ring (vs orange for other trains, dark orange for the train
+  being tracked), a selected station is dark navy with a ring (vs
+  the lighter blues). A legend under the map/line explains the
+  colours, in both views.
+
+**Overlapping trains.** Two trains at the same place (e.g. two
+not-yet-departed trains at the same station) would hide under one
+marker, so their markers are spread slightly around the true
+position on the map (a small ring), and offset vertically in the
+line view when they share nearly the same progress. A note under
+the view says so when spreading is applied.
 
 Other trains on the same route are shown too, as smaller orange
-markers, and listed under the map — click one (on the map or in the
-list) to track it instead. They come from one call,
+markers, and listed under the map. They come from one call,
 `GET /api/nearby?country=uk|it|be|de&serviceId=...`, which returns
 `{tracked: <full route object as /api/route>, others: [<route
 summaries>], generated_at}`; a summary is `{service_id, label,
@@ -138,13 +177,46 @@ stations list and no polyline, to keep the payload small. "Similar
 route" means a service departing from the tracked train's origin
 station (falling back to its next stop's station if that board
 fails) whose destination is the tracked train's destination, or one
-of its later calling points; the tracked service and cancelled
-services are excluded, and at most 5 others are returned, in board
-order. Each other train is routed individually and skipped if it
-fails (e.g. iRail has no journey data for Eurostar services), and
-if both boards fail `others` is just empty — the tracked route is
-still returned. The map re-fetches `/api/nearby` every 30 seconds
-while the tab is open, so the other trains move in real time too.
+of its calling points *after* that board station — stops already
+passed do not count, so an opposite-direction train is not
+matched. The origin board is fetched with 20 rows (not 10) so
+more same-destination trains are found. The tracked service and
+cancelled services are excluded, and at most 5 others are
+returned, in board order. Each other train is routed individually
+and skipped if it fails (e.g. iRail has no journey data for
+Eurostar services), and if both boards fail `others` is just
+empty — the tracked route is still returned. The map re-fetches
+`/api/nearby` every 30 seconds while the tab is open, so the
+other trains move in real time too.
+
+**Shareable URL.** The current view is encoded in the URL hash,
+so a link can be sent to someone and opens the same view — e.g.
+`https://uk-train-tracker.onrender.com/#pane=track&country=it&serviceId=IT:S02593:16016:1796425200000&view=line&station=S02593`
+opens the Track tab on that Italian train, in Line view, with
+Venezia S. Lucia's details open. The hash encodes:
+`pane` (live/service/history/it/be/de/track), the Track tab's
+`country`, `serviceId`, `view` (map/line), `station` (selected
+station key) and `preview` (service ID of a train whose details
+panel is open), and the board tabs' `station` (e.g.
+`#pane=live&station=HRH`, `#pane=it&station=S01700`). The hash is
+updated with `history.replaceState` on every selection — pane
+switch, tracking a train, view switch, station/train selection —
+so it never reloads the page and never spams the browser history.
+On load the hash is parsed and the view restored; invalid or
+missing values fall back to the defaults (Track tab, no tracked
+train) and never break the page.
+
+**Tab scope (for now).** The dashboard is focused on **Track a
+train**: it is the only enabled tab and the default view. Live
+board, Service details, History & stats, Italy, Belgium and
+Germany are still visible in the tab bar but disabled (greyed
+out, `aria-disabled="true"`, tooltip "Disabled for now — coming
+back to this later") — their panes and JavaScript are kept intact
+so they can be re-enabled later, they are just not reachable from
+the UI. A shared URL whose hash asks for a disabled pane (e.g.
+`#pane=live` or `#pane=it`) falls back to the Track tab instead,
+but any Track parameters in that hash (`country`, `serviceId`,
+`view`, `station`, `preview`) are still honoured.
 
 Position accuracy, stated honestly on the map and in the response's
 `note`:
