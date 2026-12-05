@@ -1,0 +1,440 @@
+"""Live UK train data from National Rail Darwin (Rail Data Marketplace).
+
+Official source: Rail Data Marketplace (RDM), free.
+  https://api1.raildata.org.uk/1010-live-departure-board-dep1_2/LDBWS/api/20220120/
+  GetDepartureBoard/{CRS}      — departures, optional filterCrs / filterType=to
+  GetArrivalBoard/{CRS}        — arrivals
+  GetDepBoardWithDetails/{CRS} — departures with calling points
+  GetServiceDetails/{serviceId}
+
+Auth: header ``x-apikey: <consumer key>`` (DARWIN_API_KEY env var).
+Without a key the endpoint answers 401 — verified 5 Dec 2026.
+
+When no key is configured the app runs in demo mode: plausible,
+deterministic departures generated locally (see demo.py-style
+``demo_board`` below). Every demo response is labelled
+``"source": "demo"`` so it can never be mistaken for live data.
+
+Station search uses the Huxley2 public proxy's CRS endpoint, which
+works without a token:
+  GET https://huxley2.azurewebsites.net/crs/{name}
+  -> [{"stationName": "Horsham", "crsCode": "HRH"}]
+Its live-board endpoints return 500 without a token, so they are
+NOT used for boards. A small built-in list backs up the search.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta
+
+DARWIN_BASE = (
+    "https://api1.raildata.org.uk/1010-live-departure-board-dep1_2"
+    "/LDBWS/api/20220120"
+)
+HUXLEY_CRS_URL = "https://huxley2.azurewebsites.net/crs/{name}"
+TIMEOUT = 15
+
+# Fallback station list (name, CRS) — used when the Huxley CRS
+# endpoint is unreachable. Covers the stations James uses most.
+FALLBACK_STATIONS = [
+    ("Horsham", "HRH"),
+    ("London Victoria", "VIC"),
+    ("London Bridge", "LBG"),
+    ("London Waterloo", "WAT"),
+    ("London Blackfriars", "BFR"),
+    ("London Cannon Street", "CST"),
+    ("London Charing Cross", "CHX"),
+    ("London Kings Cross", "KGX"),
+    ("London Euston", "EUS"),
+    ("London Paddington", "PAD"),
+    ("London St Pancras International", "STP"),
+    ("London Liverpool Street", "LST"),
+    ("Gatwick Airport", "GTW"),
+    ("Brighton", "BTN"),
+    ("Crawley", "CRW"),
+    ("Three Bridges", "TBD"),
+    ("Haywards Heath", "HHE"),
+    ("East Croydon", "ECR"),
+    ("Clapham Junction", "CLJ"),
+    ("Redhill", "RDH"),
+    ("Dorking", "DRK"),
+    ("Guildford", "GLD"),
+    ("Worthing", "WRH"),
+    ("Portsmouth Harbour", "PMH"),
+    ("Southampton Central", "SOU"),
+    ("Bognor Regis", "BOG"),
+    ("Littlehampton", "LIT"),
+    ("Chichester", "CCH"),
+    ("Pulborough", "PUL"),
+    ("Billingshurst", "BIL"),
+    ("Christ's Hospital", "CHH"),
+    ("Faygate", "FGT"),
+    ("Ifield", "IFI"),
+    ("Hove", "HOV"),
+    ("Lewes", "LWS"),
+    ("Eastbourne", "EBN"),
+    ("Stansted Airport", "SSD"),
+    ("Luton Airport Parkway", "LTN"),
+    ("Birmingham New Street", "BHM"),
+    ("Manchester Piccadilly", "MAN"),
+    ("Edinburgh Waverley", "EDB"),
+    ("Glasgow Central", "GLC"),
+]
+
+# Realistic demo destinations/operators per station (CRS -> list of
+# (destination name, destination CRS, operator)). Anything else gets
+# the generic set.
+DEMO_ROUTES = {
+    "HRH": [
+        ("London Victoria", "VIC", "Southern"),
+        ("London Bridge", "LBG", "Southern"),
+        ("Bognor Regis", "BOG", "Southern"),
+        ("Portsmouth Harbour", "PMH", "Southern"),
+        ("Littlehampton", "LIT", "Southern"),
+        ("London Waterloo", "WAT", "South Western Railway"),
+    ],
+    "VIC": [
+        ("Horsham", "HRH", "Southern"),
+        ("Brighton", "BTN", "Southern"),
+        ("Gatwick Airport", "GTW", "Southern"),
+        ("East Croydon", "ECR", "Southern"),
+        ("Bognor Regis", "BOG", "Southern"),
+    ],
+    "LBG": [
+        ("Horsham", "HRH", "Southern"),
+        ("Brighton", "BTN", "Southern"),
+        ("Gatwick Airport", "GTW", "Southern"),
+        ("Sevenoaks", "SEV", "Southeastern"),
+    ],
+    "GTW": [
+        ("London Victoria", "VIC", "Southern"),
+        ("London Bridge", "LBG", "Southern"),
+        ("Brighton", "BTN", "Southern"),
+        ("Horsham", "HRH", "Southern"),
+    ],
+    "BTN": [
+        ("London Victoria", "VIC", "Southern"),
+        ("London Bridge", "LBG", "Southern"),
+        ("Gatwick Airport", "GTW", "Southern"),
+        ("Portsmouth Harbour", "PMH", "Southern"),
+    ],
+    "CRW": [
+        ("London Victoria", "VIC", "Southern"),
+        ("Brighton", "BTN", "Southern"),
+        ("Horsham", "HRH", "Southern"),
+    ],
+    "TBD": [
+        ("London Victoria", "VIC", "Southern"),
+        ("Brighton", "BTN", "Southern"),
+        ("Bedford", "BDM", "Thameslink"),
+    ],
+    "WAT": [
+        ("Guildford", "GLD", "South Western Railway"),
+        ("Portsmouth Harbour", "PMH", "South Western Railway"),
+        ("Woking", "WOK", "South Western Railway"),
+    ],
+}
+GENERIC_ROUTES = [
+    ("London Victoria", "VIC", "Southern"),
+    ("London Bridge", "LBG", "Southern"),
+    ("Brighton", "BTN", "Southern"),
+    ("Gatwick Airport", "GTW", "Southern"),
+]
+
+
+def darwin_configured() -> bool:
+    return bool(os.environ.get("DARWIN_API_KEY", "").strip())
+
+
+def _darwin_get(path: str, params: dict | None = None) -> dict:
+    """GET one Darwin LDBWS endpoint. Raises RuntimeError on failure."""
+    key = os.environ.get("DARWIN_API_KEY", "").strip()
+    if not key:
+        raise RuntimeError("DARWIN_API_KEY not set — Darwin live data unavailable")
+    url = DARWIN_BASE + path
+    if params:
+        url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
+    req = urllib.request.Request(url, headers={"x-apikey": key, "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode(errors="replace")[:300]
+        raise RuntimeError(f"Darwin HTTP {exc.code}: {body}") from exc
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Darwin request failed: {exc}") from exc
+
+
+def _loc_name(locations) -> str:
+    if not locations:
+        return ""
+    first = locations[0]
+    return first.get("locationName", "") if isinstance(first, dict) else str(first)
+
+
+def _loc_crs(locations) -> str:
+    if not locations:
+        return ""
+    first = locations[0]
+    return first.get("crs", "") if isinstance(first, dict) else ""
+
+
+def _delay_minutes(scheduled: str, expected: str) -> int | None:
+    """Minutes late from Darwin std/etd strings ("HH:MM", "On time",
+    "Delayed", "Cancelled"). None when not computable."""
+    if not scheduled or not expected:
+        return None
+    if expected.lower() in ("on time", "delayed", "cancelled", "no report"):
+        return 0 if expected.lower() == "on time" else None
+    try:
+        sh, sm = (int(p) for p in scheduled.split(":"))
+        eh, em = (int(p) for p in expected.split(":"))
+    except ValueError:
+        return None
+    delta = (eh * 60 + em) - (sh * 60 + sm)
+    if delta < -720:  # crossed midnight
+        delta += 1440
+    return delta
+
+
+def _service_from_darwin(svc: dict, kind: str = "departure") -> dict:
+    """Normalise one Darwin trainServices entry to the app's shape."""
+    if kind == "arrival":
+        scheduled = svc.get("sta") or ""
+        expected = svc.get("eta") or ""
+        other = svc.get("origin") or []
+        other_name, other_crs = _loc_name(other), _loc_crs(other)
+    else:
+        scheduled = svc.get("std") or ""
+        expected = svc.get("etd") or ""
+        other = svc.get("destination") or []
+        other_name, other_crs = _loc_name(other), _loc_crs(other)
+    cancelled = bool(svc.get("isCancelled"))
+    delay = None if cancelled else _delay_minutes(scheduled, expected)
+    return {
+        "service_id": svc.get("serviceId") or svc.get("serviceID") or "",
+        "uid": svc.get("serviceId") or "",
+        "operator": svc.get("operator") or "",
+        "scheduled": scheduled,
+        "expected": expected,
+        "platform": svc.get("platform") or "",
+        "status": "Cancelled" if cancelled else ("On time" if expected.lower() == "on time" else expected),
+        "delay_minutes": delay,
+        "cancelled": cancelled,
+        "cancel_reason": svc.get("cancelReason") or "",
+        "delay_reason": svc.get("delayReason") or "",
+        **({"destination": other_name, "destination_crs": other_crs}
+           if kind == "departure" else
+           {"origin": other_name, "origin_crs": other_crs}),
+    }
+
+
+def live_board(station: str, to: str | None = None, rows: int = 10,
+               kind: str = "departure") -> dict:
+    """Live Darwin board. kind: 'departure' or 'arrival'."""
+    station = station.upper()
+    endpoint = "GetArrivalBoard" if kind == "arrival" else "GetDepartureBoard"
+    params: dict = {"numRows": rows}
+    if to:
+        params["filterCrs"] = to.upper()
+        params["filterType"] = "to" if kind == "departure" else "from"
+    raw = _darwin_get(f"/{endpoint}/{station}", params)
+    services = [_service_from_darwin(s, kind) for s in raw.get("trainServices") or []]
+    return {
+        "source": "darwin",
+        "station": raw.get("crs", station),
+        "station_name": raw.get("locationName", ""),
+        "generated_at": raw.get("generatedAt", ""),
+        "kind": kind,
+        "filter_to": to.upper() if to else None,
+        "services": services,
+    }
+
+
+def live_service_details(service_id: str) -> dict:
+    """Live Darwin GetServiceDetails for one service."""
+    raw = _darwin_get(f"/GetServiceDetails/{urllib.parse.quote(service_id, safe='')}")
+    calling = []
+    for cp in raw.get("callingPoints") or []:
+        calling.append({
+            "name": cp.get("locationName", ""),
+            "crs": cp.get("crs", ""),
+            "scheduled": cp.get("st") or "",
+            "expected": cp.get("et") or "",
+            "actual": cp.get("at") or "",
+            "platform": cp.get("platform") or "",
+            "cancelled": bool(cp.get("isCancelled")),
+        })
+    return {
+        "source": "darwin",
+        "service_id": raw.get("serviceId", service_id),
+        "operator": raw.get("operator", ""),
+        "scheduled": raw.get("std") or raw.get("sta") or "",
+        "expected": raw.get("etd") or raw.get("eta") or "",
+        "platform": raw.get("platform") or "",
+        "cancelled": bool(raw.get("isCancelled")),
+        "origin": _loc_name(raw.get("origin")),
+        "destination": _loc_name(raw.get("destination")),
+        "calling_points": calling,
+    }
+
+
+# ---------------------------------------------------------------- demo
+
+DEMO_NOTE = (
+    "Demo data — generated locally, NOT live train information. "
+    "Set DARWIN_API_KEY (free Rail Data Marketplace consumer key) "
+    "to see live National Rail departures."
+)
+
+
+def _demo_seed(station: str, when: datetime) -> int:
+    h = hashlib.sha256(f"{station}|{when.strftime('%Y-%m-%d %H')}".encode()).hexdigest()
+    return int(h[:8], 16)
+
+
+def demo_board(station: str, to: str | None = None, rows: int = 10,
+               kind: str = "departure", now: datetime | None = None) -> dict:
+    """Deterministic plausible demo board for any CRS.
+
+    Services every ~30 minutes from the next half hour, a mix of
+    on-time, a few minutes late, and one cancelled per board.
+    Deterministic per station + hour, so repeated loads agree.
+    """
+    station = station.upper()
+    now = now or datetime.now()
+    routes = DEMO_ROUTES.get(station, GENERIC_ROUTES)
+    if to:
+        routes = [r for r in routes if r[1] == to.upper()] or routes
+    seed = _demo_seed(station, now)
+    # Next half-hour slot.
+    start = (now.replace(second=0, microsecond=0)
+             + timedelta(minutes=30 - (now.minute % 30)))
+    services = []
+    for i in range(rows):
+        dep = start + timedelta(minutes=30 * i)
+        name, crs, operator = routes[(seed + i) % len(routes)]
+        sched = dep.strftime("%H:%M")
+        # Deterministic delay pattern: mostly on time, some late,
+        # one cancelled per board.
+        roll = (seed + i * 7) % 10
+        if i == 6:
+            expected, status, delay, cancelled = "Cancelled", "Cancelled", None, True
+        elif roll in (3, 8):
+            delay = 4 + (roll % 5)
+            exp = dep + timedelta(minutes=delay)
+            expected, status, cancelled = exp.strftime("%H:%M"), f"{delay} min late", False
+        elif roll == 5:
+            delay = 12
+            exp = dep + timedelta(minutes=delay)
+            expected, status, cancelled = exp.strftime("%H:%M"), "12 min late", False
+        else:
+            expected, status, delay, cancelled = "On time", "On time", 0, False
+        svc = {
+            "service_id": f"DEMO-{station}-{dep.strftime('%H%M')}-{i}",
+            "uid": f"DEMO{station}{i}",
+            "operator": operator,
+            "scheduled": sched,
+            "expected": expected,
+            "platform": str(1 + ((seed + i) % 4)),
+            "status": status,
+            "delay_minutes": delay,
+            "cancelled": cancelled,
+            "cancel_reason": "Demo cancellation" if cancelled else "",
+            "delay_reason": "Demo delay — signalling" if delay and delay >= 10 else "",
+        }
+        if kind == "departure":
+            svc["destination"] = name
+            svc["destination_crs"] = crs
+        else:
+            svc["origin"] = name
+            svc["origin_crs"] = crs
+        services.append(svc)
+    return {
+        "source": "demo",
+        "note": DEMO_NOTE,
+        "station": station,
+        "station_name": dict((c, n) for n, c in FALLBACK_STATIONS).get(station, station),
+        "generated_at": now.isoformat(timespec="seconds"),
+        "kind": kind,
+        "filter_to": to.upper() if to else None,
+        "services": services,
+    }
+
+
+def demo_service_details(service_id: str) -> dict:
+    """Demo calling points for a demo service id (or any id)."""
+    parts = service_id.split("-")
+    station = parts[1] if len(parts) > 2 and parts[0] == "DEMO" else "HRH"
+    routes = DEMO_ROUTES.get(station, GENERIC_ROUTES)
+    dest_name, dest_crs, operator = routes[0]
+    now = datetime.now().replace(minute=0, second=0, microsecond=0)
+    points = []
+    stops = [("Horsham", "HRH"), ("Crawley", "CRW"), ("Three Bridges", "TBD"),
+             ("Gatwick Airport", "GTW"), ("East Croydon", "ECR"),
+             (dest_name, dest_crs)]
+    for j, (name, crs) in enumerate(stops):
+        t = now + timedelta(minutes=12 * j)
+        points.append({
+            "name": name, "crs": crs,
+            "scheduled": t.strftime("%H:%M"),
+            "expected": t.strftime("%H:%M"),
+            "actual": "", "platform": str(1 + j % 3), "cancelled": False,
+        })
+    return {
+        "source": "demo",
+        "note": DEMO_NOTE,
+        "service_id": service_id,
+        "operator": operator,
+        "scheduled": now.strftime("%H:%M"),
+        "expected": now.strftime("%H:%M"),
+        "platform": "2",
+        "cancelled": False,
+        "origin": stops[0][0],
+        "destination": dest_name,
+        "calling_points": points,
+    }
+
+
+# ------------------------------------------------------- station search
+
+def search_stations(query: str) -> list[dict]:
+    """Station search via Huxley2 CRS endpoint, with built-in fallback.
+
+    Returns [{"stationName": ..., "crsCode": ...}].
+    """
+    q = query.strip()
+    if not q:
+        return []
+    try:
+        url = HUXLEY_CRS_URL.format(name=urllib.parse.quote(q))
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            data = json.loads(resp.read().decode())
+        if isinstance(data, list):
+            return [{"stationName": d.get("stationName", ""), "crsCode": d.get("crsCode", "")}
+                    for d in data if isinstance(d, dict) and d.get("crsCode")]
+    except Exception:  # noqa: BLE001 — fall through to the built-in list
+        pass
+    needle = q.lower()
+    return [{"stationName": n, "crsCode": c} for n, c in FALLBACK_STATIONS
+            if needle in n.lower() or needle == c.lower()]
+
+
+def get_board(station: str, to: str | None = None, rows: int = 10,
+              kind: str = "departure") -> dict:
+    """Board from Darwin when configured, demo otherwise."""
+    if darwin_configured():
+        return live_board(station, to=to, rows=rows, kind=kind)
+    return demo_board(station, to=to, rows=rows, kind=kind)
+
+
+def get_service_details(service_id: str) -> dict:
+    if darwin_configured() and not service_id.startswith("DEMO-"):
+        return live_service_details(service_id)
+    return demo_service_details(service_id)

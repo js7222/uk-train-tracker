@@ -1,0 +1,5 @@
+data/history.jsonl
+data/watchlist.json
+__pycache__/
+.venv/
+*.pyc
