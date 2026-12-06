@@ -1858,6 +1858,7 @@ let trackMap = null;
 let trackLayerGroup = null;
 let trackCurrent = null;   // selected train {country, serviceId}
 let trackRouteKey = null;  // route key the map was last fitted to
+let trackFitSpan = null;   // {key, lat, lon} span last fitted
 let trackMode = 'train';   // explicit Train / Station view
 let trackView = 'map';     // diagram style: 'map' or 'line'
 let trackData = null;      // last route load {tracked, others}
@@ -1994,7 +1995,7 @@ const LOD_TIERS = [
   {others: 2,  branches: 1, stationTrains: 4,  repRoutes: 3, graphNodes: 18, scale: 0.72},
   {others: 4,  branches: 3, stationTrains: 6,  repRoutes: 4, graphNodes: 24, scale: 0.86},
   {others: 8,  branches: 5, stationTrains: 8,  repRoutes: 6, graphNodes: 24, scale: 1},
-  {others: 12, branches: 6, stationTrains: 14, repRoutes: 6, graphNodes: 34, scale: 1.35},
+  {others: 12, branches: 6, stationTrains: 14, repRoutes: 8, graphNodes: 34, scale: 1.35},
   {others: 12, branches: 8, stationTrains: 18, repRoutes: 8, graphNodes: 42, scale: 1.8},
 ];
 const LOD_DEFAULT_TIER = 2;
@@ -5622,11 +5623,129 @@ function selectStationBoardTrains(depsBoard, arrsBoard) {
     label: c.service.uid || c.service.service_id,
     operator: c.service.operator, traffic: c.traffic,
     soonMins: c.soonMins, serviceId: c.service.service_id});
-  const soonest = candidates.slice().sort((a, b) => a.score - b.score)
-    .slice(0, 6);
-  const rest = rankByRelevance(
-    candidates.filter(c => !soonest.includes(c)), describe);
-  return soonest.concat(rest).slice(0, STATION_BOARD_TRAINS);
+  // Distributed sampling, not just the six soonest (all
+  // clustered at the hub): soonest 3, then the best train
+  // per corridor (destination/origin) across time bands
+  // (already-running arrivals from far along the route as
+  // well as upcoming departures), then relevance fill.
+  const byScore = candidates.slice()
+    .sort((a, b) => a.score - b.score);
+  const picked = byScore.slice(0, 3);
+  const corridorOf = c => dotNameKeys(
+    c.kind === 'departure' ? c.service.destination
+      : c.service.origin)[0] || '';
+  const corridorsSeen = new Set(picked.map(corridorOf));
+  rankByRelevance(candidates, describe).forEach(c => {
+    if (picked.length >= STATION_BOARD_TRAINS
+        || picked.includes(c)) return;
+    const corridor = corridorOf(c);
+    if (corridorsSeen.has(corridor)) return;
+    corridorsSeen.add(corridor);
+    picked.push(c);
+  });
+  rankByRelevance(candidates, describe).forEach(c => {
+    if (picked.length >= STATION_BOARD_TRAINS
+        || picked.includes(c)) return;
+    picked.push(c);
+  });
+  return picked.slice(0, STATION_BOARD_TRAINS);
+}
+// Corridor selection (James 17:44, 6 Dec 2026): station map
+// lines are the most-traffic routes, but a handful of trains
+// spread all along the various routes — not every slot taken
+// by the busiest local corridor and every triangle clustered
+// at the hub. Representative corridors rank by trains/hour
+// over the board window, with one reserved slot per compass
+// sector from the hub first (so Roma's east Ancona corridor,
+// 4196 via Tivoli/Avezzano/Sulmona/Pescara, is kept even
+// though locals to Ladispoli/Latina run far more often),
+// then remaining slots fill by traffic.
+function corridorSector(hubPt, pt) {
+  if (!hubPt || !pt) return 'x';
+  const dy = pt[0] - hubPt[0];
+  const dx = (pt[1] - hubPt[1])
+    * Math.cos(hubPt[0] * Math.PI / 180);
+  if (Math.hypot(dx, dy) < 0.05) return 'hub';
+  const deg = (Math.atan2(dx, dy) * 180 / Math.PI + 360) % 360;
+  return String(Math.floor(deg / 45));
+}
+function selectCorridorGroups(groups, hubPt, limit) {
+  const byTraffic = (groups || []).slice().sort((a, b) =>
+    (b.tph || b.count || 0) - (a.tph || a.count || 0)
+    || (b.count || 0) - (a.count || 0));
+  const selected = [];
+  const sectors = new Set();
+  // Reserve: best corridor per sector, traffic order.
+  byTraffic.forEach(g => {
+    if (selected.length >= limit) return;
+    const sector = corridorSector(hubPt, g.destPt);
+    if (sectors.has(sector)) return;
+    sectors.add(sector);
+    selected.push(g);
+  });
+  // Fill remaining slots by traffic.
+  byTraffic.forEach(g => {
+    if (selected.length >= limit || selected.includes(g)) return;
+    selected.push(g);
+  });
+  return selected;
+}
+// Distributed train sampling for a tier cap: reserve the
+// furthest-along train of each corridor first (trains all
+// along the routes, >20km from the hub where they exist),
+// then fill by relevance with a per-corridor cap so one
+// busy local line cannot take every triangle.
+function selectStationTrainsDistributed(trains, cap, hubPt) {
+  const ranked = rankStationTrains(trains);
+  if (ranked.length <= cap) return ranked;
+  const corridorOf = t => {
+    const dest = (t.route && (t.route.destination
+      || t.route.origin)) || '';
+    return dotNameKeys(dest)[0] || dest.toLowerCase();
+  };
+  const distOf = t => {
+    if (!hubPt) return 0;
+    const pos = displayPosition(t.route);
+    return pos && validLatLon([pos.lat, pos.lon])
+      ? segKm(hubPt, [pos.lat, pos.lon]) : 0;
+  };
+  const selected = [];
+  const perCorridor = {};
+  const take = t => {
+    selected.push(t);
+    perCorridor[corridorOf(t)] =
+      (perCorridor[corridorOf(t)] || 0) + 1;
+  };
+  // Reserve pass: corridors in relevance order, furthest
+  // train along each corridor first.
+  const corridors = [];
+  ranked.forEach(t => {
+    const c = corridorOf(t);
+    if (!corridors.includes(c)) corridors.push(c);
+  });
+  corridors.forEach(c => {
+    if (selected.length >= cap) return;
+    const inCorridor = ranked.filter(t =>
+      corridorOf(t) === c && !selected.includes(t));
+    if (!inCorridor.length) return;
+    const far = inCorridor.slice()
+      .sort((a, b) => distOf(b) - distOf(a))[0];
+    take(far);
+  });
+  // Fill pass: relevance order, max 3 per corridor until
+  // every corridor has had a fair share, then any.
+  const corridorCap = Math.max(2, Math.ceil(cap / 3));
+  ranked.forEach(t => {
+    if (selected.length >= cap || selected.includes(t)) return;
+    if ((perCorridor[corridorOf(t)] || 0) >= corridorCap) return;
+    take(t);
+  });
+  ranked.forEach(t => {
+    if (selected.length >= cap || selected.includes(t)) return;
+    take(t);
+  });
+  // Display in relevance order.
+  return ranked.filter(t => selected.includes(t));
 }
 // Station board trains in display (relevance) order for a zoom
 // tier: most relevant first, capped per tier. Trains carry
@@ -5650,8 +5769,10 @@ function stationGraphForTierOn(obj, tier) {
   obj.graphCache = obj.graphCache || {};
   if (!obj.graphCache[tier]) {
     const lines = (obj.lines || []).slice(0, cfg.repRoutes);
-    const trains = rankStationTrains(obj.trains)
-      .slice(0, cfg.stationTrains);
+    const hubPt = obj.hub && validLatLon([obj.hub.lat, obj.hub.lon])
+      ? [obj.hub.lat, obj.hub.lon] : null;
+    const trains = selectStationTrainsDistributed(
+      obj.trains, cfg.stationTrains, hubPt);
     obj.graphCache[tier] = {
       graph: buildStationGraph(obj.hub, lines, trains, cfg.graphNodes, tier),
       trains: trains};
@@ -6176,10 +6297,33 @@ async function computeStationLinesInner(country, key, name, depsBoard,
     if (!gk) return;
     (groups[gk] = groups[gk] || []).push(s);
   });
-  const ranked = Object.entries(groups).map(([g, list]) => (
-    {dest: depServices.length ? list[0].destination : list[0].origin,
-     count: list.length, rep: list[0]}))
-    .sort((a, b) => b.count - a.count).slice(0, STATION_REP_ROUTES);
+  const clockMins = s => {
+    const t = isClockTime(s.expected) ? s.expected : s.scheduled;
+    return isClockTime(t)
+      ? parseInt(t.slice(0, 2), 10) * 60
+        + parseInt(t.slice(3, 5), 10) : null;
+  };
+  const allGroups = Object.entries(groups).map(([g, list]) => {
+    const dest = depServices.length
+      ? list[0].destination : list[0].origin;
+    const times = list.map(clockMins).filter(v => v != null);
+    const spanH = times.length > 1
+      ? Math.max(0.5, (Math.max(...times)
+          - Math.min(...times)) / 60) : 1;
+    const dot = stationDotsData
+      ? findDotForPlace(stationDotsData, country, dest, '')
+      : null;
+    return {dest: dest, count: list.length,
+      tph: list.length / spanH, rep: list[0],
+      destPt: dot ? [dot.lat, dot.lon] : null};
+  });
+  const hubDotForCorridors = stationDotsData
+    ? findDotForPlace(stationDotsData, country, name, key)
+    : null;
+  const ranked = selectCorridorGroups(allGroups,
+    hubDotForCorridors
+      ? [hubDotForCorridors.lat, hubDotForCorridors.lon] : null,
+    STATION_REP_ROUTES);
   const boardTrains = selectStationBoardTrains(depsBoard, arrsBoard);
   // Display rank of each board train (default tier draws top 12).
   const trainRank = new Map();
@@ -6289,15 +6433,23 @@ async function computeStationLinesInner(country, key, name, depsBoard,
     // Spine endpoints not yet covered by a real route stay as
     // spokes (Reggio from Roma board while its route is in
     // wave 2 / failed) — board geography is never lost.
-    const covered = new Set(realLines.flatMap(l =>
-      [l.route.origin, l.route.destination]));
+    // Covered endpoints compared on normalised name variants:
+    // board 'LATINA' vs routed 'Latina' (and 'ROMA Termini'
+    // vs hub 'Roma Termini') never matched exactly, so the
+    // board spine stayed alongside the real route and Roma
+    // drew doubled parallel lines (James 17:37, 6 Dec 2026).
+    // The old filter also had an operator-precedence bug
+    // (&& binding tighter than ||) keeping hub spines whose
+    // destination was already covered.
+    const covered = new Set();
+    realLines.forEach(l => {
+      [l.route.origin, l.route.destination].forEach(n =>
+        dotNameKeys(n).forEach(k => covered.add(k)));
+    });
+    const isCovered = n => dotNameKeys(n).some(k => covered.has(k));
     const extraSpines = useSpines ? []
-      : spineLines.filter(l => !covered.has(l.route.destination)
-          && !covered.has(l.route.origin)
-          || (l.route.origin === hub.name
-            && !covered.has(l.route.destination))
-          || (l.route.destination === hub.name
-            && !covered.has(l.route.origin)));
+      : spineLines.filter(l => !isCovered(l.route.destination)
+          && !isCovered(l.route.origin));
     const makeObj = linesArr => {
       // Any spine-placed train means routed geometry is still
       // missing: not complete, retry after the 60s guard so
@@ -6596,8 +6748,15 @@ function stationMatchKeys(s) {
   // suffixes; take the first half).
   const keys = [];
   if (s.code) keys.push('c:' + s.code);
-  keys.push('n:' + (s.name || '').split('/')[0].trim().toLowerCase());
-  return keys;
+  const base = (s.name || '').split('/')[0].trim();
+  keys.push('n:' + base.toLowerCase());
+  // Abbreviation variants (S./Sta, Cle/Centrale, bare form)
+  // so the same station from different routes merges into
+  // ONE graph node instead of parallel doubles.
+  if (typeof dotNameKeys === 'function') {
+    dotNameKeys(base).forEach(k => keys.push('n:' + k));
+  }
+  return [...new Set(keys)];
 }
 function classifyOther(main, other) {
   const mainIdx = new Map();
@@ -7624,7 +7783,22 @@ function renderOtherStationDots() {
       window._dotsRetryAt = nowMs;
       loadStationDots().then(() => {
         if (stationDotsData && stationDotsData.length) {
-          renderOtherStationDots();
+          // The route may have drawn before dots landed, with
+          // no corridor hubs and unmapped stops interpolated
+          // straight (RJ 84 Verona-Vicenza chord, Brenner
+          // hubs missing). Re-render the train once now the
+          // dots exist; fit is preserved (fitting=false
+          // unless a fit is still pending for this route).
+          if (trackMode === 'train' && trackView === 'map'
+              && trackData && trackData.tracked
+              && !window._dotsRerenderedFor) {
+            window._dotsRerenderedFor =
+              trackData.tracked.service_id;
+            renderTrackView(trackData.tracked, false,
+              trackData.others || []);
+          } else {
+            renderOtherStationDots();
+          }
         }
       });
     }
@@ -7786,9 +7960,18 @@ function dotCoordsForStation(station, country) {
   if (!station || !stationDotsData || !stationDotsData.length) {
     return null;
   }
+  // The STOP's country wins over the route's: RJ 84 is an
+  // Austrian service whose Italian stops (Padova, Trento,
+  // Bolzano) never matched Italian dots when the route
+  // country 'at' filtered them out, so the line chorded
+  // Verona-Vicenza and skipped the Brenner hubs (James
+  // screenshot 17:31, 6 Dec 2026). Fall back to any country
+  // for border stops seeded under the neighbour.
   const dot = findDotForPlace(stationDotsData,
-    country || station.country || null,
-    station.name, station.code || '');
+      station.country || country || null,
+      station.name, station.code || '')
+    || findDotForPlace(stationDotsData, null,
+      station.name, station.code || '');
   return dot ? [dot.lat, dot.lon] : null;
 }
 // Station sequence -> drawable points: own coords, else dots,
@@ -8069,7 +8252,7 @@ function renderTrackMap(r, fit, others) {
   // A fit (new train) resets LOD to the default tier; that fit
   // zoom becomes the base the user's zoom steps are measured from.
   const routeKey = r.country + ':' + r.service_id;
-  const fitting = (fit || fresh || trackRouteKey !== routeKey
+  let fitting = (fit || fresh || trackRouteKey !== routeKey
     || mapFitPendingKey === routeKey) && poly.length;
   if (fitting) mapLodTier = LOD_DEFAULT_TIER;
   const tier = currentLodTier();
@@ -8248,9 +8431,34 @@ function renderTrackMap(r, fit, others) {
     ? [trackedPos.lat, trackedPos.lon]
     : (firstMapped ? [firstMapped.lat, firstMapped.lon] : null);
   if (trainFocus && validLatLon(trainFocus)) mapZoomFocus = trainFocus;
+  // Fit points: the corridor-expanded route AND the tracked
+  // train itself — the train must always be in frame at the
+  // default fit (RJ 84 near Muenchen Ost was off-map while
+  // the view sat on Verona-Vicenza, 6 Dec 2026).
+  const fitPtsAll = mainLine.pts.filter(validLatLon)
+    .concat(trainFocus && validLatLon(trainFocus)
+      ? [trainFocus] : []);
+  if (!fitting && trackFitSpan && trackFitSpan.key === routeKey
+      && fitPtsAll.length) {
+    // A partial first payload (one leg of a cross-border
+    // stitch) fitted a small span; the enriched full route
+    // must re-fit rather than stay zoomed on the first leg.
+    const la = fitPtsAll.map(p => p[0]);
+    const lo = fitPtsAll.map(p => p[1]);
+    const spanLatNow = Math.max(...la) - Math.min(...la);
+    const spanLonNow = Math.max(...lo) - Math.min(...lo);
+    if (spanLatNow > trackFitSpan.lat * 1.3 + 0.2
+        || spanLonNow > trackFitSpan.lon * 1.3 + 0.2) {
+      fitting = true;
+    }
+  }
   if (fitting) {
-    const fitPts = poly.filter(validLatLon);
+    const fitPts = fitPtsAll;
     if (fitPts.length) {
+      // Container may have been hidden/resized since the map
+      // was created (line->map switch, phone rotation):
+      // fitBounds against a stale size zooms wrong.
+      try { trackMap.invalidateSize(); } catch (e) { /* viewless */ }
       // Whole-route fit normally (Paris->Perpignan reads well);
       // only a very long route caps the span around the train,
       // so it stays visible at a usable zoom.
@@ -8264,6 +8472,7 @@ function renderTrackMap(r, fit, others) {
         fitMapBounds(fitPts);
       }
       trackRouteKey = routeKey;
+      trackFitSpan = {key: routeKey, lat: spanLat, lon: spanLon};
       if (mapFitPendingKey === routeKey) mapFitPendingKey = null;
     }
   }
@@ -8339,7 +8548,14 @@ function renderStationLinesMap(fit) {
     return [[p[0] + t0 * dLat, p[1] + t0 * dLon],
             [p[0] + t1 * dLat, p[1] + t1 * dLon]];
   };
-  graph.edges.forEach(e => {
+  // Shared segments draw ONCE: spine + routed (or two graph
+  // edges through the same stops) used to draw parallel
+  // doubles Roma-Ladispoli/Latina. Traffic width on the
+  // surviving edge already encodes how many trains use it.
+  const drawnSegKeys = new Set();
+  graph.edges.slice()
+    .sort((x, y) => (y.count || 1) - (x.count || 1))
+    .forEach(e => {
     const a = graph.nodeById.get(e.a);
     const b = graph.nodeById.get(e.b);
     // Through every intermediate stop of the trains using this
@@ -8382,7 +8598,25 @@ function renderStationLinesMap(fit) {
     // Universal guard on station edges too: a long segment
     // crossing sea that corridor expansion could not fix is
     // suppressed, not dashed across the water.
-    guardRuns(clippedAll).forEach(clipped => {
+    guardRuns(clippedAll).forEach(clippedRaw => {
+    // Drop subsegments already drawn by a busier edge.
+    const clippedRuns = [];
+    let dedupRun = [clippedRaw[0]];
+    for (let i = 1; i < clippedRaw.length; i++) {
+      const aKey = clippedRaw[i - 1].map(v => v.toFixed(3)).join(',');
+      const bKey = clippedRaw[i].map(v => v.toFixed(3)).join(',');
+      const segKey = aKey < bKey ? aKey + '|' + bKey
+        : bKey + '|' + aKey;
+      if (drawnSegKeys.has(segKey)) {
+        if (dedupRun.length >= 2) clippedRuns.push(dedupRun);
+        dedupRun = [clippedRaw[i]];
+      } else {
+        drawnSegKeys.add(segKey);
+        dedupRun.push(clippedRaw[i]);
+      }
+    }
+    if (dedupRun.length >= 2) clippedRuns.push(dedupRun);
+    clippedRuns.forEach(clipped => {
     // Only the strait subsegment is dashed + labelled; the
     // rest of a Reggio->Palermo edge stays solid coastal.
     let run = [clipped[0]], runFerry = null;
@@ -8413,6 +8647,7 @@ function renderStationLinesMap(fit) {
       run.push(clipped[i]);
     }
     flushEdge();
+    });
     });
   });
   // Ferry label is a geographic feature of the strait: show it

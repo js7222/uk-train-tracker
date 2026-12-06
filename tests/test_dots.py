@@ -118,6 +118,38 @@ class TestStationDots(unittest.TestCase):
                                     network=False),
                 (lat, lon))
 
+    def test_brenner_corridor_seeds_resolve_locally(self):
+        # RJ 84 Venezia->Muenchen (James screenshot 17:31
+        # 6 Dec 2026): Brenner stops must resolve from seeds
+        # (bilingual spellings), no Nominatim needed.
+        for name, country in [
+                ("Vicenza", "it"), ("Rovereto", "it"),
+                ("Trento", "it"), ("Bolzano", "it"),
+                ("Bressanone", "it"), ("Brennero", "it"),
+                ("Innsbruck Hbf", "at"), ("Kufstein", "at"),
+                ("Rosenheim", "de"), ("Muenchen Ost", "de")]:
+            self.assertIsNotNone(
+                geo.geocode_station(name, country,
+                                    network=False), name)
+
+    def test_roma_east_and_ancona_corridor_dots(self):
+        # James 17:37 6 Dec 2026: no stations east of Roma,
+        # Ancona/Pescara disconnected. East corridor dots
+        # must exist at usable importance, and Brenner/
+        # Latina corridor stops resolve locally.
+        by_name = {d["name"].lower(): d for d in self.dots
+                   if d["country"] == "it"}
+        for name in ["tivoli", "guidonia montecelio",
+                     "tor sapienza", "avezzano", "sulmona",
+                     "chieti", "pescara centrale", "latina",
+                     "aprilia"]:
+            self.assertIn(name, by_name, name)
+            self.assertLessEqual(by_name[name]["imp"], 4, name)
+        east = [d for d in self.dots if d["country"] == "it"
+                and 41.7 < d["lat"] < 42.2
+                and 12.55 < d["lon"] < 13.0]
+        self.assertGreaterEqual(len(east), 6)
+
     def test_geocode_local_only_never_networks(self):
         # Route builds geocode local-first with a network
         # budget (IC 1962 timeout): network=False must return
