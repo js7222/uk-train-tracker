@@ -426,6 +426,27 @@ Italy's blank/00:00 row, which is never shown when a richer
 duplicate exists; Italy's midnight service-date timestamp is
 no longer presented as a 00:00 departure).
 
+**Line-diagram zoom + status + speed** (6 Dec 2026, Roma
+12:46 screenshot: too sparse/stretched, status text made the
+image jump, slow render). The line diagram (station graph and
+train view) now has overlay − / Fit / + controls on the
+diagram itself, plus drag-pan when zoomed, pinch and
+ctrl-wheel; zoom is a geometric scale/pan transform centred
+on the hub / tracked train inside a fixed-height viewport,
+and the LOD tier follows the scale ratio vs fit (more
+trains/labels/nodes zoomed in, no refetch). Default fit is
+balanced: signed-square-root distance compression (Reggio no
+longer dominates Roma), uniform phone/desktop scale, bounded
+height. "Drawing routes… X of Y", "Showing X of Y" and
+"Updating…" live in a reserved slot below the diagram, so
+the image never jumps. Hub label is mandatory, offset with
+halo/top z-order; station labels collision-check against
+train triangles. Render speed: graph computes on departures
+without waiting for arrivals, first route chunk is 2 ids with
+3 workers, graph build is lazy (not per chunk), station
+redraws build in a fragment, partials on a changed board
+signature are held until wave 1 lands.
+
 **Zoom level-of-detail.** Zooming in shows more trains, zooming
 out fewer — always the most relevant first. Five detail tiers
 (0 furthest out … 4 closest in); tier 2 is the default and
