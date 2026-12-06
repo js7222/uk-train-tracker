@@ -252,16 +252,24 @@ so the other trains move in real time too. Two trains sitting at
 the same place are spread slightly (see "Overlapping trains"
 above) so they are all visible.
 
-**Show other trains / Show stations.** Two checkboxes above the
-map/line view, both on by default. "Show other trains" off hides
+**Other trains / Other stations.** Two checkboxes above the
+map/line view, both on by default. "Other trains" off hides
 all other-train markers (map + line) and the "Other trains
-nearby" list; the tracked train and its route stay. "Show
-stations" off hides all station markers/dots (map + line); the
-route line and the train markers stay. Toggling either re-draws
-from the data already loaded — no need to re-track — and both
-are encoded in the URL hash (`others=on|off`,
-`stations=on|off`) and restored on load. The toggles win over
-zoom at every level.
+nearby" list; the tracked train and its route stay. "Other
+stations" off hides other trains' branch stations, station
+labels and (in Station view) non-hub graph nodes; the tracked
+train's own stops ALWAYS stay — they are the route — at every
+zoom tier too (small circles zoomed out, labels LOD-filtered;
+3876 Venezia→Trieste showed only the line at fit zoom,
+6 Dec 2026). The tracked triangle likewise always draws,
+above line/stops/others, falling back to a timetable/next-stop
+position if the payload position is missing or null. Toggling
+either re-draws from the data already loaded — no need to
+re-track — and both are encoded in the URL hash
+(`others=on|off`, `stations=on|off`) and restored on load.
+The toggles win over zoom at every level — for other
+trains/stations and labels, never for the tracked train or
+its own stops.
 
 **Loading feedback.** Every wait says so in plain words inside
 the box itself, from the instant of search/selection until data
@@ -309,11 +317,12 @@ Lyria/Frecciarossa) > IC/IR > RE/REX/TER/Intercity > local
 (R/S/Cercanías), bare numbers between regional and local; route
 traffic (board trains toward the same destination, log-scaled);
 shared stations; proximity/soonness as tiebreak. Zoomed out,
-only major stations (endpoints, forks, hub, branching,
-selected, next stop) and hub/major labels show; zooming in
-reveals minor stops, minor branches and — on the map —
-permanent train-number labels (tier 3+) and station names
-(tier 4). Map LOD follows Leaflet zoom relative to the zoom
+only major station LABELS (endpoints, forks, hub, branching,
+selected, next stop) and other-station markers show — the
+tracked train's own stop circles and triangle are never
+LOD-filtered; zooming in reveals minor branch stops and — on
+the map — permanent train-number labels (tier 3+) and station
+names (tier 4). Map LOD follows Leaflet zoom relative to the zoom
 the current route/station fitted at (fit = tier 2, each step
 in/out moves one tier). Line/graph zoom uses the −/+ buttons
 (thumb-sized, beside the toggles; in Map view they drive

@@ -478,6 +478,7 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
    a subtle fade once the tracked train has passed, plus a halo
    ring on the selected/hub station. */
 .station-marker,.station-hollow{box-sizing:border-box;width:12px;height:12px;border-radius:50%;background:#fff;border:2px solid #2563eb}
+.station-marker.line-station-small{width:9px;height:9px}
 .line-station-passed{opacity:.42;border-color:#94a3b8;background:#f8fafc}
 .line-station-selected,.line-station-hub{box-shadow:0 0 0 3px #fff,0 0 0 5px #0b2a6b}
 .train-marker{background:transparent;border:none;box-shadow:none;line-height:0}
@@ -715,7 +716,7 @@ small{color:#555}
 <span>View: <button id="mapViewBtn" class="viewbtn active" onclick="setTrackView('map')">Map</button>
 <button id="lineViewBtn" class="viewbtn" onclick="setTrackView('line')">Line</button></span>
 <label><input type="checkbox" id="showOthersToggle" checked onchange="setTrackToggles()"> Other trains</label>
-<label><input type="checkbox" id="showStationsToggle" checked onchange="setTrackToggles()"> Stations</label>
+<label><input type="checkbox" id="showStationsToggle" checked onchange="setTrackToggles()"> Other stations</label>
 <span class="zoom-controls" role="group" aria-label="Zoom: more detail in, less out"><button type="button" id="zoomOutBtn" aria-label="Zoom out — fewer, most relevant trains" onclick="diagramZoomStep(-1)">−</button><button type="button" id="zoomInBtn" aria-label="Zoom in — more trains and detail" onclick="diagramZoomStep(1)">+</button></span>
 <span class="spacer"></span>
 <span class="jump-to"><label>Jump to <input type="date" id="replayDate" onchange="replaySeek()" aria-label="Replay date"></label>
@@ -1411,7 +1412,8 @@ let nearbyCtrl = null;
 // cleared by the manual retry.
 let nearbyFailed = false;
 let showOthers = true;    // "Show other trains" toggle
-let showStations = true;  // "Show stations" toggle
+let showStations = true;  // "Other stations" toggle (never the
+                          // tracked train's own stops — see below)
 // ------------------------------------------------- zoom level-of-detail
 // James: "When I zoom in I expect to see more trains and when I
 // zoom out less. Pick the ones that are most relevant i.e most
@@ -1450,7 +1452,12 @@ let mapFitPendingKey = null;
 let mapZoomFocus = null;
 let mapFocusVisibleAtZoomStart = false;
 function validLatLon(p) {
-  return p && isFinite(p[0]) && isFinite(p[1])
+  // typeof matters: isFinite(null) is true, so a null lat/lon
+  // (unmapped stretch) used to pass as "valid", then throw on
+  // null.toFixed in spreadTrainPositions and abort the marker
+  // render, or place a marker at Leaflet's coerced (0,0).
+  return p && typeof p[0] === 'number' && typeof p[1] === 'number'
+    && isFinite(p[0]) && isFinite(p[1])
     && Math.abs(p[0]) <= 90 && Math.abs(p[1]) <= 180
     && !(p[0] === 0 && p[1] === 0);
 }
@@ -1651,9 +1658,15 @@ function onMapZoomEnd() {
     updateZoomButtons();
   }, 80);
 }
-// Station-marker LOD for Train view: zoomed out, only the
+// Station-LABEL LOD for Train view: zoomed out, only the
 // endpoints, branch forks, the selected station and the next
-// stop; one step out from default keeps every other stop.
+// stop get labels; one step out from default labels every
+// other stop. The tracked train's own stop CIRCLES are not
+// LOD-filtered at all (3876 Venezia->Trieste, 6 Dec 2026: at
+// fit/low zoom the map showed only the route line — no stops,
+// and with the stations toggle off none at any zoom). Own
+// stops are the route; LOD and the Other-stations toggle
+// filter other trains/stations and labels only.
 function stationLodVisible(index, count, tier, isFork, isSelected, isNext) {
   if (tier >= LOD_DEFAULT_TIER) return true;
   if (index === 0 || index === count - 1 || isFork || isSelected || isNext) {
@@ -2962,7 +2975,14 @@ function displayPosition(route) {
     const p = positionAt(route, replay.atMs);
     return p || route.position;
   }
-  return route.position;
+  const pos = route.position;
+  if (pos && validLatLon([pos.lat, pos.lon])) return pos;
+  // No usable server position (missing, or lat/lon null for an
+  // unmapped stretch): derive from the timetable at the live
+  // clock, exactly as the header does for anchored payloads.
+  // The tracked triangle must never silently vanish while the
+  // header says "between X and Y" (3876, 6 Dec 2026).
+  return positionAt(route, Date.now()) || pos;
 }
 function replayReadoutText(nowMs, timeZone) {
   if (!replay) {
@@ -3109,7 +3129,8 @@ function refreshPositions() {
       s.passedShown = passed;
       if (isLine) {
         s.el.className = 'line-dot ' + stationMarkerClass(
-          {passed: passed}, s.isSel, s.isHub);
+          {passed: passed}, s.isSel, s.isHub)
+          + (s.small ? ' line-station-small' : '');
       } else if (s.marker && s.marker.setIcon) {
         s.marker.setIcon(mapStationIcon({passed: passed},
           s.isSel, s.isHub, s.small));
@@ -4910,6 +4931,9 @@ function renderStationLines(fit) {
 function spreadTrainPositions(trains) {
   const groups = {};
   trains.forEach((t, i) => {
+    // A train with no usable coordinates must not throw here
+    // (null.toFixed) and abort the whole marker render.
+    if (!t.position || !validLatLon([t.position.lat, t.position.lon])) return;
     const key = t.position.lat.toFixed(3) + ',' + t.position.lon.toFixed(3);
     (groups[key] = groups[key] || []).push(i);
   });
@@ -5084,7 +5108,8 @@ function renderTrackMap(r, fit, others) {
         .forEach(s => {
         const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
         const marker = L.marker([s.lat, s.lon],
-          {icon: mapStationIcon(s, !!isSel, false, true)})
+          {icon: mapStationIcon(s, !!isSel, false, true),
+           zIndexOffset: 100})
           .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled + ' · Expected ' + expectedTime(s))
           .on('click', guardedMarkerClick(() => showStationDetails(c.route.country, s)))
           .addTo(trackLayerGroup);
@@ -5095,22 +5120,22 @@ function renderTrackMap(r, fit, others) {
       });
     });
   });
-  // Stations are hollow circles; clicking one opens its
-  // departures and arrivals in the details panel below the map.
-  // Hidden entirely when the "Stations" toggle is off; zoomed
-  // out, only major stations (endpoints, forks, selected, next).
-  let shownStations = 0;
-  const mappedStations = (r.stations || [])
-    .filter(s => s.lat != null && s.lon != null).length;
-  (showStations ? r.stations : []).forEach((s, i) => {
+  // The tracked train's own stops are hollow circles, ALWAYS
+  // shown at every zoom tier and whatever the Other-stations
+  // toggle says — they are the route (3876 Venezia->Trieste
+  // showed only the line at fit zoom, 6 Dec 2026). Small at
+  // low tiers so a long route stays readable; labels remain
+  // LOD-filtered. Clicking one opens its departures and
+  // arrivals in the details panel below the map. Drawn above
+  // the polyline (zIndexOffset), below the train triangles.
+  const ownStopSmall = tier < LOD_DEFAULT_TIER;
+  (r.stations || []).forEach((s, i) => {
     // Unmapped stops are in the stops list, never on the map.
     if (s.lat == null || s.lon == null) return;
     const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
-    if (!stationLodVisible(i, r.stations.length, tier,
-        forkMainIdxs.has(i), !!isSel, !!s.is_next)) return;
-    shownStations++;
     const marker = L.marker([s.lat, s.lon],
-      {icon: mapStationIcon(s, !!isSel, false, false)})
+      {icon: mapStationIcon(s, !!isSel, false, ownStopSmall),
+       zIndexOffset: 500})
       .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled
         + ' · Expected ' + expectedTime(s) + (s.platform ? '<br>Platform ' + s.platform : '')
         + '<br>Click the station for departures &amp; arrivals')
@@ -5123,29 +5148,45 @@ function renderTrackMap(r, fit, others) {
     }
     trackMapStationMarkers.push({marker: marker,
       expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
-      isSel: !!isSel, isHub: false, small: false,
+      isSel: !!isSel, isHub: false, small: ownStopSmall,
       passedShown: !!s.passed});
   });
   // Trains are orange triangles pointing along their route; the
-  // tracked one is bigger with a dark outline. Only trains that
-  // belong on the diagram (same route, or a drawn branch) —
-  // no-share trains and trains beyond the branch cap stay in the
-  // nearby list. Clicking a triangle tracks that train at once,
-  // the same as clicking its row in a table.
+  // tracked one is bigger with a dark outline and ALWAYS drawn
+  // (every tier, both toggles, above line/stops/others via
+  // zIndexOffset) — if its position is unusable it falls back
+  // to its next/first mapped stop rather than vanishing. Other
+  // trains: only those that belong on the diagram (same route,
+  // or a drawn branch) — no-share trains and trains beyond the
+  // branch cap stay in the nearby list. Clicking a triangle
+  // tracks that train at once, same as clicking its table row.
   const trains = [{kind: 'tracked', route: r, label: trackLabel(r.country, r.service_id), isTracked: true}]
     .concat(fetched.filter(c => c.drawDot)
       .map(c => ({kind: 'other', route: c.route, label: c.label, isTracked: false})));
   // Spread trains that sit on top of each other (e.g. two trains
   // not yet departed from the same station) so each is clickable.
-  const displayPos = trains.map(t => displayPosition(t.route));
+  const displayPos = trains.map(t => {
+    let p = displayPosition(t.route);
+    if ((!p || !validLatLon([p.lat, p.lon])) && t.isTracked) {
+      const sts = t.route.stations || [];
+      const anchor = sts.find(s => s.is_next && s.lat != null && s.lon != null)
+        || sts.find(s => s.lat != null && s.lon != null);
+      if (anchor) {
+        p = {lat: anchor.lat, lon: anchor.lon,
+          progress: (p && p.progress) || 0};
+      }
+    }
+    return p;
+  });
   const spread = spreadTrainPositions(displayPos.map(p => ({position: p || {lat: 0, lon: 0}})));
   document.getElementById('trackSpreadNote').style.display = spread.spread ? 'block' : 'none';
   trains.forEach((t, i) => {
     const pos = displayPos[i];
-    if (!pos) return;
+    if (!pos || !validLatLon([pos.lat, pos.lon])) return;
     const display = spread.positions[i];
     const marker = L.marker(display,
-      {icon: mapTrainIcon(t.route, pos.progress, t.isTracked)})
+      {icon: mapTrainIcon(t.route, pos.progress, t.isTracked),
+       zIndexOffset: t.isTracked ? 2000 : 1000})
       .bindTooltip(tier >= 3 ? t.label
           : t.label + ' → ' + t.route.destination,
         tier >= 3 ? {permanent: true, direction: 'top',
@@ -5156,10 +5197,9 @@ function renderTrackMap(r, fit, others) {
       isTracked: t.isTracked,
       spread: [display[0] - pos.lat, display[1] - pos.lon]});
   });
+  // Own stops are never hidden, so the hint is trains-only.
   if (showOthers && fetched.shownOthers < fetched.totalOthers) {
     setLodHint(fetched.shownOthers, fetched.totalOthers, 'trains');
-  } else if (showStations && shownStations < mappedStations) {
-    setLodHint(shownStations, mappedStations, 'stations');
   } else {
     clearLodHint();
   }
@@ -5248,7 +5288,8 @@ function renderStationLinesMap(fit) {
     if (!showStations && !n.isHub) return;
     if (showStations && !graphNodeLodVisible(n, tier)) return;
     const marker = L.marker([n.lat, n.lon],
-      {icon: mapStationIcon(n, false, n.isHub, !n.isHub)})
+      {icon: mapStationIcon(n, false, n.isHub, !n.isHub),
+       zIndexOffset: n.isHub ? 500 : 100})
       .bindPopup('<strong>' + n.name + '</strong>'
         + (n.isHub ? '<br>Routes in and out' : ''))
       .on('click', guardedMarkerClick(() => showStationDetails(hub.country, n)))
@@ -5272,10 +5313,11 @@ function renderStationLinesMap(fit) {
       spread.spread ? 'block' : 'none';
     trains.forEach((t, i) => {
       const pos = displayPos[i];
-      if (!pos) return;
+      if (!pos || !validLatLon([pos.lat, pos.lon])) return;
       const display = spread.positions[i];
       const marker = L.marker(display,
-        {icon: mapTrainIcon(t.route, pos.progress, false)})
+        {icon: mapTrainIcon(t.route, pos.progress, false),
+         zIndexOffset: 1000})
         .bindTooltip(tier >= 3 ? t.label
             : t.label + ' → ' + t.route.destination,
           tier >= 3 ? {permanent: true, direction: 'top',
@@ -5694,27 +5736,30 @@ function renderLineView(r, others) {
     top: (mainY - 2) + 'px', height: '5px', background: '#0b2a6b', right: 'auto'});
   lineEl.dataset.y = String(mainY);
 
-  // Main station circles and their planned labels.
-  let shownStations = 0;
+  // Main station circles: ALWAYS all of them, every tier and
+  // whatever the Other-stations toggle says — they are the
+  // tracked route (same rule as the map; small at low tiers).
+  // Their LABELS (mainPlan) stay LOD/toggle-filtered.
+  const ownStopSmall = tier < LOD_DEFAULT_TIER;
+  main.forEach((s, i) => {
+    const x = mainX(i);
+    const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
+    const isJoin = forkMainIdxs.has(i);
+    const dot = addEl('line-dot ' + stationMarkerClass(s, !!isSel, false)
+      + (ownStopSmall ? ' line-station-small' : ''),
+      {left: x + 'px', top: mainY + 'px', zIndex: '2'});
+    dot.title = s.name + ' — scheduled ' + s.scheduled
+      + ', expected ' + expectedTime(s)
+      + (isJoin ? ' (branch joins here)' : '');
+    dot.dataset.marker = 'station';
+    dot.dataset.name = s.name;
+    addDotClick(dot, () => showStationDetails(r.country, s));
+    trackLineStationDots.push({el: dot,
+      expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
+      isSel: !!isSel, isHub: false, small: ownStopSmall,
+      passedShown: !!s.passed});
+  });
   if (showStations) {
-    main.forEach((s, i) => {
-      if (!mainStationVisible(s, i)) return;
-      shownStations++;
-      const x = mainX(i);
-      const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
-      const isJoin = forkMainIdxs.has(i);
-      const dot = addEl('line-dot ' + stationMarkerClass(s, !!isSel, false),
-        {left: x + 'px', top: mainY + 'px'});
-      dot.title = s.name + ' — scheduled ' + s.scheduled
-        + ', expected ' + expectedTime(s)
-        + (isJoin ? ' (branch joins here)' : '');
-      dot.dataset.marker = 'station';
-      dot.dataset.name = s.name;
-      addDotClick(dot, () => showStationDetails(r.country, s));
-      trackLineStationDots.push({el: dot,
-        expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
-        isSel: !!isSel, isHub: false, passedShown: !!s.passed});
-    });
     mainPlan.labels.forEach(plan => {
       drawPlannedLabel(inner, plan, mainY, 'line-label',
         {name: plan.station.name, labelKind: 'main-station'});
@@ -5859,10 +5904,9 @@ function renderLineView(r, others) {
       place: t.place, isTracked: t.isTracked, dirSign: t.dirSign,
       width: width, labelWidth: t.labelWidth});
   });
+  // Own stops are never hidden, so the hint is trains-only.
   if (showOthers && fetched.shownOthers < fetched.totalOthers) {
     setLodHint(fetched.shownOthers, fetched.totalOthers, 'trains');
-  } else if (showStations && shownStations < n) {
-    setLodHint(shownStations, n, 'stations');
   } else {
     clearLodHint();
   }
