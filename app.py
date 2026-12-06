@@ -394,8 +394,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 .nearby-row{padding:6px 10px;border:1px solid #ccc;border-radius:4px;margin:4px 0;cursor:pointer}
 .nearby-row:hover{background:#eef}
 #trackStops{margin:10px 0}
-.stops-table{font-size:14px}
-.stops-table td,.stops-table th{padding:4px 6px}
+.board-table,.stops-table{table-layout:fixed;width:100%;max-width:100%;font-size:13px}
+.board-table td,.board-table th,.stops-table td,.stops-table th{box-sizing:border-box;padding:4px 5px;overflow-wrap:anywhere;vertical-align:top}
+.board-sub{display:block;font-size:12px;color:#555}
+.board-status{font-weight:bold}
+.board-col-train{width:17%}.board-col-time{width:23%}.board-col-place{width:47%}.board-col-platform{width:13%}
+.stops-col-stop{width:37%}.stops-col-time{width:17%}.stops-col-platform{width:12%}.stops-col-status{width:17%}
 .stop-row{cursor:pointer}
 .stop-row:hover{background:#eef}
 .stop-passed{opacity:.45}
@@ -421,7 +425,7 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .line-station-selected,.line-station-hub{box-shadow:0 0 0 3px #fff,0 0 0 5px #0b2a6b}
 .train-marker{background:transparent;border:none;box-shadow:none;line-height:0}
 .train-marker svg{display:block;width:100%;height:100%;overflow:visible;pointer-events:none}
-.train-direction-left svg{transform:rotate(180deg)}
+.nearby-train-icon.train-direction-left svg{transform:rotate(180deg)}
 .line-train{width:18px;height:18px;z-index:3}
 .line-train-tracked{width:24px;height:24px;z-index:4}
 .nearby-train-icon{display:inline-block;width:14px;height:14px;vertical-align:-2px;margin-right:5px;line-height:0}
@@ -467,7 +471,7 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 body{font-family:system-ui,sans-serif;max-width:900px;margin:2em auto;padding:0 1em}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 10px;text-align:left}
 th{background:#f0f0f0}
-.banner{padding:10px;border-radius:6px;margin:1em 0;font-weight:bold}
+.banner{padding:6px 10px;border-radius:6px;margin:.7em 0;font-weight:bold;font-size:14px}
 .banner.demo{background:#fff3cd;border:1px solid #e6c200}
 .banner.live{background:#d4edda;border:1px solid #28a745}
 .pane{display:none}.pane.active{display:block}
@@ -480,7 +484,7 @@ input,select{padding:6px;margin:2px}button{padding:6px 12px;cursor:pointer}
 small{color:#555}
 </style></head><body>
 <h1>UK Train Tracker</h1>
-<div id="banner" class="banner demo">Checking data source…</div>
+<div id="banner" class="banner demo" style="display:none"></div>
 <div>
 <button class="tab" id="tab-live" onclick="showPane('live',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">Live board</button>
 <button class="tab" id="tab-service" onclick="showPane('service',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">Service details</button>
@@ -639,6 +643,16 @@ const initialHashString = location.hash || '';
 // updateHash() is a no-op until restoreFromHash() has run — nothing
 // may overwrite the incoming hash before it is parsed.
 let hashReady = false;
+// Last hash this app itself wrote (or is currently applying). The
+// hashchange handler ignores it, so normalising an incoming link
+// can never feed back into another apply. replaceState does not
+// fire hashchange, but the guard also covers browsers/jsdom paths
+// where a same-document hash assignment is observed.
+let lastHashWritten = initialHashString;
+let applyingHash = false;
+// UK data source from /api/status: 'demo', 'darwin', or null until
+// known. The banner is shown only for UK demo data on screen.
+let ukDataSource = null;
 
 async function api(path, timeoutMs, onCtrl) {
   // Upstreams can hang (cold Render instance, flaky ViaggiaTreno):
@@ -877,15 +891,12 @@ function trackTrain(a, b) {
 async function loadStatus() {
   try {
     const s = await api('/api/status');
-    const b = document.getElementById('banner');
-    if (s.source === 'darwin') {
-      b.className = 'banner live';
-      b.textContent = 'Live data — National Rail Darwin (Rail Data Marketplace). History store: ' + s.history_store + '.';
-    } else {
-      b.className = 'banner demo';
-      b.textContent = 'DEMO MODE — ' + (s.note || 'generated demo data, not live trains.');
-    }
-  } catch (e) { document.getElementById('banner').textContent = 'Could not check data source: ' + e.message; }
+    ukDataSource = s.source === 'darwin' ? 'darwin' : 'demo';
+  } catch (e) {
+    // No banner for an unknown source: updateBanner can still use
+    // a demo payload already on screen as evidence.
+    ukDataSource = null;
+  }
   updateBanner();
 }
 async function searchStations() {
@@ -1102,6 +1113,8 @@ let trackData = null;      // last route load {tracked, others}
 // they belong to.
 let trackBranches = [];
 let trackBranchKey = null;
+let trackBranchSourceKey = null;  // branchKey + other-train ids drawn
+let trackBranchPendingKey = null; // source seen while others were off
 // Station-hub lines for Station view: routes through the selected
 // station, ranked by traffic (count of departures on that line).
 // Retained while Train view is shown so toggling back is instant.
@@ -1189,8 +1202,10 @@ function applyTrackModeVisibility() {
     stationBtn.classList.toggle('active', trackMode === 'station');
     stationBtn.setAttribute('aria-pressed', trackMode === 'station' ? 'true' : 'false');
   }
+  // The Other trains toggle controls the diagram only. The nearby
+  // list is data, so it stays visible in Train view either way.
   document.getElementById('trackNearby').style.display =
-    trackMode === 'train' && showOthers && trackCurrent ? 'block' : 'none';
+    trackMode === 'train' && trackCurrent ? 'block' : 'none';
   // The stops list belongs to Train view; it is populated (hidden)
   // by a background route load in Station view so toggling back
   // shows it at once, with no fetch and no Loading blank.
@@ -1331,6 +1346,8 @@ function startTracking(countryArg, serviceIdArg) {
     nearbyFailed = false;  // a new train gets a fresh nearby attempt
     trackBranches = [];
     trackBranchKey = null;
+    trackBranchSourceKey = null;
+    trackBranchPendingKey = null;
     trackData = null;
   }
   // The station selection, boards and hub lines are deliberately
@@ -1369,6 +1386,8 @@ function stopTracking() {
   nearbyFailed = false;
   trackBranches = [];
   trackBranchKey = null;
+  trackBranchSourceKey = null;
+  trackBranchPendingKey = null;
   clearStopsList();
   document.getElementById('nearbyList').innerHTML =
     '<p>No train selected yet.</p>';
@@ -1614,10 +1633,10 @@ function setTrackToggles() {
   // Re-draw from the data already loaded — no need to re-track.
   // If the others toggle was switched back on, reload the branches.
   renderTrackView(trackData ? trackData.tracked : null, false, trackData ? trackData.others || [] : []);
-  if (trackMode === 'train' && showOthers && trackData && trackCurrent
-      && !(trackBranchKey || '').startsWith(
-        trackCurrent.country + ':' + trackCurrent.serviceId + '@')) {
-    loadBranches(trackData.tracked, trackData.others || []);
+  if (trackMode === 'train' && showOthers && trackData && trackCurrent) {
+    // No-op when the preserved branches are already this exact
+    // set; otherwise assembles from the route cache first.
+    loadBranches(trackData.tracked, trackData.others || [], false);
   }
   updateHash();
 }
@@ -1667,19 +1686,35 @@ function maybeLoadBeDisturbances(country) {
   }
   loadBeDisturbances();
 }
-// The DEMO MODE banner describes the UK data source (Darwin vs
-// demo). It must never sit above a live Italian/Belgian/German
-// selection: hide it whenever the active Train/Station view is
-// showing a non-UK selection.
+// One short banner, only when UK demo data is actually the data
+// on screen. A retained UK selection behind an Italian/Belgian
+// view does not count, and neither does having no selection: the
+// disabled tabs already read as disabled without a banner saying
+// so above live European data.
 function updateBanner() {
   const b = document.getElementById('banner');
+  if (!b) return;
   const active = document.querySelector('.pane.active');
-  const pane = active ? active.id.replace('pane-', '') : 'live';
-  const country = trackMode === 'station'
-    ? (trackSelected && trackSelected.country)
-    : (trackCurrent && trackCurrent.country);
-  b.style.display = (pane === 'track' && country && country !== 'uk')
-    ? 'none' : '';
+  const pane = active ? active.id.replace('pane-', '') : '';
+  let demoOnScreen = false;
+  if (pane === 'track' && trackMode === 'train' && trackCurrent
+      && trackCurrent.country === 'uk') {
+    demoOnScreen = ukDataSource === 'demo'
+      || trackCurrent.serviceId.indexOf('DEMO-') === 0
+      || !!(trackData && trackData.tracked
+        && trackData.tracked.source === 'demo');
+  } else if (pane === 'track' && trackMode === 'station'
+      && trackSelected && trackSelected.country === 'uk') {
+    const deps = stationBoardState && stationBoardState.deps;
+    const arrs = stationBoardState && stationBoardState.arrs;
+    demoOnScreen = ukDataSource === 'demo'
+      || (deps && deps.source === 'demo')
+      || (arrs && arrs.source === 'demo');
+  }
+  b.className = 'banner demo';
+  b.textContent = demoOnScreen
+    ? 'DEMO MODE — UK trains are demo data, not live.' : '';
+  b.style.display = demoOnScreen ? '' : 'none';
 }
 function polylinePointAt(polyline, progress) {
   if (!polyline.length) return null;
@@ -1883,6 +1918,10 @@ function refreshPositions() {
     if (!p) return;
     d.el.style.left = p.x + 'px';
     d.el.style.top = p.y + 'px';
+    // Rotate with the segment now being travelled (main line ->
+    // diagonal connector -> branch, and the reverse). The number
+    // label below is a separate element and stays upright.
+    setTrainMarkerAngle(d.el, p.angleDeg, d.dirSign || 1);
     // Explicit label box (see planStationLabels): left is the
     // box edge, clamped inside the diagram at the ends.
     d.labelEl.style.left = clampLabelLeft(p.x + (p.labelDx || 0),
@@ -2180,8 +2219,16 @@ function renderStopsList(r, clockMs, rebuild) {
   const states = stopStates(r, clockMs);
   const table = document.createElement('table');
   table.className = 'stops-table';
+  const cols = document.createElement('colgroup');
+  ['stops-col-stop', 'stops-col-time', 'stops-col-time',
+   'stops-col-platform', 'stops-col-status'].forEach(cls => {
+    const col = document.createElement('col');
+    col.className = cls;
+    cols.appendChild(col);
+  });
+  table.appendChild(cols);
   const head = document.createElement('tr');
-  ['Stop', 'Scheduled', 'Expected', 'Platform', 'Status'].forEach(h => {
+  ['Stop', 'Sched.', 'Exp.', 'Plat.', 'Status'].forEach(h => {
     const th = document.createElement('th');
     th.textContent = h;
     head.appendChild(th);
@@ -2512,10 +2559,30 @@ async function loadBranches(tracked, others, force) {
   const anchor = nearbyAnchorMs();
   const branchKey = myKey + '@' + (replay ? 'replay'
     : anchor ? String(Math.round(anchor / 1000)) : 'live');
-  if (!force && trackBranchKey === branchKey && trackBranches.length) return;
-  const list = sanitizeOthers(showOthers ? (others || []) : [],
-    tracked.service_id).slice(0, 8);
-  if (!list.length) { trackBranches = []; trackBranchKey = branchKey; return; }
+  const list = sanitizeOthers(others || [], tracked.service_id).slice(0, 8);
+  const sourceKey = branchKey + '|' + list.map(o =>
+    serviceKey(o.service_id)).join(',');
+  if (!showOthers) {
+    // Diagram-only toggle: remember what would be drawn, but do
+    // not discard branches already loaded. Turning it back on
+    // then restores them in the same tick with no refetch. If a
+    // refresh changes the set while off, pending != source tells
+    // the toggle-on path to assemble the new set from cache.
+    trackBranchPendingKey = sourceKey;
+    return;
+  }
+  if (!force && trackBranchKey === branchKey
+      && trackBranchSourceKey === sourceKey && trackBranches.length) {
+    trackBranchPendingKey = null;
+    return;
+  }
+  if (!list.length) {
+    trackBranches = [];
+    trackBranchKey = branchKey;
+    trackBranchSourceKey = sourceKey;
+    trackBranchPendingKey = null;
+    return;
+  }
   const stillCurrent = () => trackCurrent
     && serviceKey(trackCurrent.serviceId) === serviceKey(tracked.service_id);
   // Synchronous phase: every route already cached (fresh or stale)
@@ -2530,12 +2597,19 @@ async function loadBranches(tracked, others, force) {
   if (assembled.some(Boolean)) {
     trackBranches = assembled.filter(Boolean);
     trackBranchKey = branchKey;
+    trackBranchSourceKey = sourceKey;
+    trackBranchPendingKey = null;
     if (trackData && stillCurrent()) {
       renderTrackView(trackData.tracked, false, trackData.others || []);
     }
   }
   const needFetch = list.filter((o, i) => !assembled[i] || !assembled[i].fresh);
-  if (!needFetch.length) return;
+  if (!needFetch.length) {
+    trackBranchKey = branchKey;
+    trackBranchSourceKey = sourceKey;
+    trackBranchPendingKey = null;
+    return;
+  }
   const results = await Promise.allSettled(needFetch.map(o =>
     fetchRoute(tracked.country, o.service_id, nearbyAtParam())));
   if (!stillCurrent()) return;
@@ -2551,6 +2625,8 @@ async function loadBranches(tracked, others, force) {
     return route ? {route: route, match: o.match, label: o.label} : null;
   }).filter(Boolean);
   trackBranchKey = branchKey;
+  trackBranchSourceKey = sourceKey;
+  trackBranchPendingKey = null;
   if (trackData) renderTrackView(trackData.tracked, false, trackData.others || []);
 }
 // Station-hub lines (item 4): group the station's departures by
@@ -2704,13 +2780,29 @@ function stationMarkerClass(station, isSel, isHub) {
     + (station && station.passed ? ' line-station-passed' : '')
     + (isHub ? ' line-station-hub' : isSel ? ' line-station-selected' : '');
 }
-function decorateTrainMarker(el, isTracked, dirSign) {
-  el.classList.add('train-marker', 'train-triangle',
-    dirSign < 0 ? 'train-direction-left' : 'train-direction-right');
+function setTrainMarkerAngle(el, angleDeg, dirSign) {
+  const angle = angleDeg == null || isNaN(angleDeg)
+    ? (dirSign < 0 ? 180 : 0) : angleDeg;
+  // The triangle artwork points east unrotated. Rotate the whole
+  // marker (not its number label, which is a separate element)
+  // to the segment being travelled: 0 on the main line left ->
+  // right, 180 right -> left, and the connector's diagonal angle
+  // in between. Dataset angle is the testable/rendered value.
+  el.style.transform = 'translate(-50%,-50%) rotate(' + angle + 'deg)';
+  el.dataset.angle = angle.toFixed(1);
+  const left = Math.cos(angle * Math.PI / 180) < -0.001
+    || (Math.abs(Math.cos(angle * Math.PI / 180)) <= 0.001 && dirSign < 0);
+  el.dataset.direction = left ? 'left' : 'right';
+  el.classList.toggle('train-direction-left', left);
+  el.classList.toggle('train-direction-right', !left);
+  return angle;
+}
+function decorateTrainMarker(el, isTracked, dirSign, angleDeg) {
+  el.classList.add('train-marker', 'train-triangle');
   if (isTracked) el.classList.add('train-marker-tracked');
   el.dataset.marker = 'train';
-  el.dataset.direction = dirSign < 0 ? 'left' : 'right';
   el.innerHTML = trainTriangleSvg(isTracked);
+  setTrainMarkerAngle(el, angleDeg, dirSign);
   return el;
 }
 // Bearing of travel on the map, in CSS degrees from east
@@ -2774,17 +2866,33 @@ function posIndexAt(route, clockMs) {
 // the diagonal connector.
 function interpAnchors(anchors, x) {
   if (!anchors.length) return null;
-  if (x <= anchors[0].at) return {x: anchors[0].x, y: anchors[0].y};
+  // Anchors are in the train's travel order, so each segment's
+  // vector is its direction of travel on the diagram — including
+  // reverse workings (x decreasing) and diagonal connectors.
+  const angleFor = (a, b) => Math.atan2(b.y - a.y, b.x - a.x)
+    * 180 / Math.PI;
+  if (x <= anchors[0].at) {
+    return {x: anchors[0].x, y: anchors[0].y,
+      angleDeg: anchors.length > 1 ? angleFor(anchors[0], anchors[1]) : 0};
+  }
   const last = anchors[anchors.length - 1];
-  if (x >= last.at) return {x: last.x, y: last.y};
+  if (x >= last.at) {
+    return {x: last.x, y: last.y,
+      angleDeg: anchors.length > 1
+        ? angleFor(anchors[anchors.length - 2], last) : 0};
+  }
   for (let i = 1; i < anchors.length; i++) {
-    if (x <= anchors[i].at) {
+    // Strict <: exactly at an intermediate station, the train
+    // takes the OUTGOING segment's angle (connector at the fork,
+    // horizontal branch at the first branch station).
+    if (x < anchors[i].at) {
       const a = anchors[i - 1], b = anchors[i];
       const f = b.at > a.at ? (x - a.at) / (b.at - a.at) : 0;
-      return {x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f};
+      return {x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f,
+        angleDeg: angleFor(a, b)};
     }
   }
-  return {x: last.x, y: last.y};
+  return {x: last.x, y: last.y, angleDeg: 0};
 }
 // Classify every fetched other train against the main route and
 // decide what is drawn: at most 5 branch lines; same-route trains
@@ -3156,6 +3264,38 @@ function renderStationLinesMap(fit) {
   trackMapStationMarkers = [];
   const hub = stationLines.hub;
   const allPts = [];
+  if (!showOthers) {
+    // Station view has no other-train triangles; its hub route
+    // lines are the "other routes" the toggle controls. Off
+    // leaves the hub station itself (boards below are unaffected),
+    // on redraws the retained lines with no fetch.
+    let hubStation = null;
+    stationLines.lines.forEach(line => {
+      if (!hubStation) hubStation = (line.route.stations || []).find(s =>
+        s.code === hub.key || s.name === hub.name) || null;
+    });
+    if (hubStation && hubStation.lat != null && hubStation.lon != null) {
+      const marker = L.marker([hubStation.lat, hubStation.lon],
+        {icon: mapStationIcon(hubStation, false, true, false)})
+        .bindPopup('<strong>' + hubStation.name + '</strong>')
+        .on('click', () => showStationDetails(hub.country, hubStation))
+        .addTo(trackLayerGroup);
+      trackMapStationMarkers.push({marker: marker,
+        expectedTs: hubStation.expected_ts != null
+          ? hubStation.expected_ts : hubStation.scheduled_ts,
+        isSel: false, isHub: true, small: false,
+        passedShown: !!hubStation.passed});
+      allPts.push([hubStation.lat, hubStation.lon]);
+    }
+    const routeKey = 'station:' + hub.country + ':' + hub.key;
+    if ((fit || fresh || trackRouteKey !== routeKey) && allPts.length) {
+      trackMap.fitBounds(L.latLngBounds(
+        allPts.map(p => L.latLng(p[0], p[1]))).pad(0.15));
+      trackRouteKey = routeKey;
+    }
+    if (fresh) trackMap.invalidateSize();
+    return;
+  }
   stationLines.lines.forEach(line => {
     const poly = line.route.polyline || [];
     if (poly.length >= 2) {
@@ -3669,7 +3809,8 @@ function renderLineView(r, others) {
       if (t.labelDyOverride != null) labelDy = t.labelDyOverride;
       const x = Math.max(13, Math.min(p.x + (t.spreadDx || 0), width - 13));
       return {x: x, y: p.y, labelDy: labelDy,
-              labelDx: t.labelDxOverride || 0};
+              labelDx: t.labelDxOverride || 0,
+              angleDeg: p.angleDeg};
     };
   });
   // Trains at the same place (e.g. two not yet departed from the
@@ -3748,7 +3889,7 @@ function renderLineView(r, others) {
     const p = t.place(t.isTracked ? replayClockMs() : renderClock);
     const dot = addEl('line-dot ' + (t.isTracked ? 'line-train-tracked' : 'line-train'),
       {left: p.x + 'px', top: p.y + 'px'});
-    decorateTrainMarker(dot, t.isTracked, t.dirSign);
+    decorateTrainMarker(dot, t.isTracked, t.dirSign, p.angleDeg);
     dot.title = t.label + ' → ' + t.route.destination;
     dot.dataset.serviceId = t.route.service_id;
     dot.dataset.kind = t.kind;
@@ -3762,8 +3903,8 @@ function renderLineView(r, others) {
     lab.dataset.serviceId = t.route.service_id;
     lab.dataset.labelKind = 'train';
     trackLineTrainDots.push({el: dot, labelEl: lab, route: t.route,
-      place: t.place, isTracked: t.isTracked, width: width,
-      labelWidth: t.labelWidth});
+      place: t.place, isTracked: t.isTracked, dirSign: t.dirSign,
+      width: width, labelWidth: t.labelWidth});
   });
 }
 // Station-hub lines as schematic rows: one row per line through the
@@ -3775,6 +3916,34 @@ function renderStationLinesLine() {
   trackLineTrainDots = [];
   trackLineStationDots = [];
   const hub = stationLines.hub;
+  if (!showOthers) {
+    // As on the map: hide hub route lines/labels, leave the hub
+    // station and the boards. Lines are retained for toggle-on.
+    const container = document.getElementById('trackLine');
+    const width = (container && container.clientWidth) || 390;
+    inner.style.width = width + 'px';
+    inner.style.height = '120px';
+    const dot = document.createElement('div');
+    dot.className = 'line-dot station-marker station-hollow line-station-hub';
+    dot.dataset.marker = 'station';
+    dot.dataset.name = hub.name;
+    dot.style.left = (width / 2) + 'px';
+    dot.style.top = '52px';
+    dot.title = hub.name;
+    dot.addEventListener('click', () => showStationDetails(
+      hub.country, {name: hub.name, code: hub.key}));
+    inner.appendChild(dot);
+    trackLineStationDots.push({el: dot, expectedTs: null,
+      isSel: false, isHub: true, passedShown: false});
+    const lab = document.createElement('div');
+    lab.className = 'line-label';
+    lab.style.left = (width / 2) + 'px';
+    lab.style.top = '66px';
+    lab.textContent = hub.name;
+    inner.appendChild(lab);
+    document.getElementById('trackSpreadNote').style.display = 'none';
+    return;
+  }
   const rows = stationLines.lines.map(line => ({
     label: '→ ' + line.route.destination + ' · ' + line.count + ' trains',
     color: line.color, weight: 4, route: line.route,
@@ -3802,13 +3971,21 @@ function boardRowHtml(country, s, kind) {
   const cls = delayClass(s);
   const status = s.cancelled ? 'Cancelled' : delayLabel(s.delay_minutes);
   const occ = country === 'be' ? occupancyLabel(s.occupancy) : '';
+  // Four fixed-layout columns fit a phone card: scheduled,
+  // expected and status stack in Time; the operator sits under
+  // the destination/origin instead of taking a column of its own.
+  // Nothing is dropped, and the whole row remains the click target.
   return '<tr class="detail-row" onclick="trackTrain(\\'' + s.service_id + '\\')">'
     + '<td><strong>' + (s.uid || '—') + '</strong></td>'
-    + '<td>' + s.scheduled + '</td><td class="' + cls + '">'
-    + (s.cancelled ? 'Cancelled' : expectedTime(s)) + '</td>'
-    + '<td>' + other + '</td><td>' + (s.operator || '') + '</td>'
-    + '<td>' + (s.platform || '—') + '</td><td class="' + cls + '">'
-    + status + occ + '</td></tr>';
+    + '<td>' + s.scheduled
+    + '<span class="board-sub ' + cls + '">exp. '
+    + expectedTime(s) + '</span>'
+    + '<span class="board-sub board-status ' + cls + '">'
+    + status + occ + '</span></td>'
+    + '<td>' + other
+    + (s.operator ? '<span class="board-sub">' + s.operator
+      + '</span>' : '') + '</td>'
+    + '<td>' + (s.platform || '—') + '</td></tr>';
 }
 function stationBoardTable(board, kind, error) {
   const state = stationBoardState;
@@ -3830,9 +4007,12 @@ function stationBoardTable(board, kind, error) {
     return '<p>No ' + kind + 's'
       + (filter ? ' matching “' + filter + '”' : ' right now') + '.</p>';
   }
-  return '<table><tr><th>Train</th><th>Scheduled</th><th>Expected</th><th>'
+  return '<table class="board-table"><colgroup>'
+    + '<col class="board-col-train"><col class="board-col-time">'
+    + '<col class="board-col-place"><col class="board-col-platform">'
+    + '</colgroup><tr><th>Train</th><th>Time</th><th>'
     + (kind === 'arrival' ? 'From' : 'To')
-    + '</th><th>Operator</th><th>Platform</th><th>Status</th></tr>'
+    + '</th><th>Plat.</th></tr>'
     + services.map(s => boardRowHtml(state.country, s, kind)).join('')
     + '</table>';
 }
@@ -3870,6 +4050,7 @@ function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
     trackSearchStation = {country: country, key: key, name: titleName};
   }
   renderStationHeading();
+  updateBanner();
   const bothFailed = !deps && !arrs && !noPastBoards;
   const activeId = document.activeElement && document.activeElement.id;
   const activeSelection = document.activeElement
@@ -4055,87 +4236,212 @@ function updateHash() {
         p.set('speed', String(replay.speed));
       }
     }
-    history.replaceState(null, '', '#' + p.toString());
+    const nextHash = '#' + p.toString();
+    if (location.hash !== nextHash) {
+      history.replaceState(null, '', nextHash);
+    }
+    lastHashWritten = nextHash;
   } catch (e) { /* hash is best-effort; never break the page */ }
 }
-function restoreFromHash() {
-  let params;
-  try { params = new URLSearchParams(initialHashString.replace(/^#/, '')); }
-  catch (e) { params = new URLSearchParams(); }
-  const countryParam = params.get('country');
-  const countryOk = countryParam
-    && HASH_COUNTRIES.indexOf(countryParam) >= 0 ? countryParam : null;
-  const serviceId = params.get('serviceId') || params.get('preview') || null;
-  const stationParam = params.get('station');
-  const trainCountry = countryFromServiceId(serviceId) || countryOk;
-  const stationCountry = countryFromStationKey(stationParam) || countryOk;
-  const view = params.get('view');
-  if (params.get('others') === 'off') {
-    showOthers = false;
-    document.getElementById('showOthersToggle').checked = false;
-  }
-  if (params.get('stations') === 'off') {
-    showStations = false;
-    document.getElementById('showStationsToggle').checked = false;
-  }
-  if (view === 'line' || view === 'map') trackView = view;
-  const replayParam = params.get('replay');
-  if (replayParam) {
-    const atMs = Date.parse(replayParam);
-    if (!isNaN(atMs)) {
-      stopReplayTimer();
-      replay = {atMs: atMs,
-        speed: parseInt(params.get('speed') || '1', 10) || 1,
-        playing: false, timer: null};
-      const d = new Date(atMs);
-      const pad = n => String(n).padStart(2, '0');
-      document.getElementById('replayDate').value =
-        d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
-      document.getElementById('replayTime').value =
-        pad(d.getHours()) + ':' + pad(d.getMinutes());
-      document.getElementById('replaySpeed').value = String(replay.speed);
-      updateReplayControls();
-    }
-  }
-  if (serviceId && trainCountry) {
-    trackCurrent = {country: trainCountry, serviceId: serviceId};
-    trackRouteKey = null;
-  }
-  if (stationParam && stationCountry) {
-    trackSelected = {kind: 'station', key: stationParam,
-      name: stationParam, country: stationCountry};
-    trackSearchStation = {country: stationCountry, key: stationParam,
-      name: stationParam};
-  }
-  const modeParam = params.get('mode');
-  trackMode = (modeParam === 'train' || modeParam === 'station')
-    ? modeParam
-    : (trackCurrent ? 'train' : trackSelected ? 'station' : 'train');
-  hashReady = true;
-  showPane('track', document.getElementById('tab-track'));
-  setTrackView(trackView);
-  applyTrackModeVisibility();
-  updateBanner();
-  if (trackMode === 'station' && trackSelected) {
-    showStationDetails(trackSelected.country, trackSelected.key,
-      trackSelected.name);
-    // Retained train loads in the background for an instant toggle;
-    // renderTrackView/updateTrackInfo keep it off Station view.
-    if (trackCurrent) loadRoute(true);
-  } else if (trackCurrent) {
-    document.getElementById('trackInfo').innerHTML =
-      '<p>Loading train…</p>';
-    loadRoute(true);
-  } else if (trackMode === 'station') {
-    document.getElementById('trackInfo').innerHTML =
-      '<p>Search for a station.</p>';
-  } else {
-    document.getElementById('trackInfo').innerHTML =
-      '<p>Search for a station or train number.</p>';
-  }
-  maybeLoadBeDisturbances();
-  updateHash();
+function clearRetainedTrain() {
+  if (!trackCurrent && !trackData) return;
+  trackCurrent = null;
+  trackData = null;
+  trackRouteKey = null;
+  nearbySeq++;
+  if (nearbyCtrl) nearbyCtrl.abort();
+  nearbyCtrl = null;
+  nearbyInFlightKey = null;
+  nearbyFailed = false;
+  trackBranches = [];
+  trackBranchKey = null;
+  trackBranchSourceKey = null;
+  trackBranchPendingKey = null;
+  clearStopsList();
+  document.getElementById('nearbyList').innerHTML =
+    '<p>No train selected yet.</p>';
 }
+function setRetainedTrain(country, serviceId) {
+  const changed = !trackCurrent
+    || trackCurrent.country !== country
+    || serviceKey(trackCurrent.serviceId) !== serviceKey(serviceId);
+  if (changed) {
+    trackRouteKey = null;
+    nearbySeq++;
+    if (nearbyCtrl) nearbyCtrl.abort();
+    nearbyCtrl = null;
+    nearbyInFlightKey = null;
+    nearbyFailed = false;
+    trackBranches = [];
+    trackBranchKey = null;
+    trackBranchSourceKey = null;
+    trackBranchPendingKey = null;
+    trackData = null;
+    clearStopsList();
+  }
+  trackCurrent = {country: country, serviceId: serviceId};
+  return changed;
+}
+function clearRetainedStation() {
+  clearTrackSelection();
+  trackSearchStation = null;
+}
+function setRetainedStation(country, key) {
+  const changed = !trackSelected
+    || trackSelected.country !== country
+    || trackSelected.key !== key;
+  const name = changed ? key : (trackSelected.name || key);
+  if (changed) {
+    stationToFilter = '';
+    stationFromFilter = '';
+    stationLines = null;
+    stationLinesKey = null;
+    stationBoardState = null;
+  }
+  trackSelected = {kind: 'station', key: key, name: name,
+    country: country};
+  trackSearchStation = {country: country, key: key, name: name};
+  return changed;
+}
+function setReplayFromHash(params) {
+  const replayParam = params.get('replay');
+  const atMs = replayParam ? Date.parse(replayParam) : NaN;
+  if (!isNaN(atMs)) {
+    let speed = parseInt(params.get('speed') || '1', 10) || 1;
+    if ([1, 5, 15, 60].indexOf(speed) < 0) speed = 1;
+    const changed = !replay || replay.atMs !== atMs
+      || replay.speed !== speed || replay.playing;
+    stopReplayTimer();
+    replay = {atMs: atMs, speed: speed, playing: false, timer: null};
+    const d = new Date(atMs);
+    const pad = n => String(n).padStart(2, '0');
+    document.getElementById('replayDate').value =
+      d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
+    document.getElementById('replayTime').value =
+      pad(d.getHours()) + ':' + pad(d.getMinutes());
+    document.getElementById('replaySpeed').value = String(speed);
+    updateReplayControls();
+    return changed;
+  }
+  const changed = !!replay;
+  stopReplayTimer();
+  replay = null;
+  document.getElementById('replayDate').value = '';
+  document.getElementById('replayTime').value = '';
+  document.getElementById('replaySpeed').value = '1';
+  updateReplayControls();
+  return changed;
+}
+// Apply a hash state, on first load or on hashchange when a link
+// is pasted/clicked while the app is already open. Selections in
+// the hash are exact (no serviceId = no retained train, no
+// station = no retained station), but all client caches survive:
+// switching back to a train/station seen before renders from
+// cache. App-written hashes are recorded in lastHashWritten and
+// ignored by the listener, so normalising a link cannot loop.
+function applyHashState(hashString, initial) {
+  if (applyingHash) return;
+  applyingHash = true;
+  try {
+    lastHashWritten = hashString || '';
+    let params;
+    try { params = new URLSearchParams((hashString || '').replace(/^#/, '')); }
+    catch (e) { params = new URLSearchParams(); }
+    const countryParam = params.get('country');
+    const countryOk = countryParam
+      && HASH_COUNTRIES.indexOf(countryParam) >= 0 ? countryParam : null;
+    const serviceId = params.get('serviceId') || params.get('preview') || null;
+    const stationParam = params.get('station');
+    const trainCountry = serviceId
+      ? (countryFromServiceId(serviceId) || countryOk) : null;
+    const stationCountry = stationParam
+      ? (countryFromStationKey(stationParam) || countryOk) : null;
+    const modeParam = params.get('mode');
+    const desiredMode = (modeParam === 'train' || modeParam === 'station')
+      ? modeParam
+      : (serviceId ? 'train' : stationParam ? 'station' : 'train');
+    const view = params.get('view');
+    if (view === 'line' || view === 'map') trackView = view;
+    showOthers = params.get('others') !== 'off';
+    showStations = params.get('stations') !== 'off';
+    document.getElementById('showOthersToggle').checked = showOthers;
+    document.getElementById('showStationsToggle').checked = showStations;
+    const replayChanged = setReplayFromHash(params);
+    // Suppress updateHash until the incoming selections replace
+    // the old ones; otherwise showPane would write the old state
+    // back over the link being applied.
+    hashReady = false;
+    showPane('track', document.getElementById('tab-track'));
+
+    if (stationParam && stationCountry) {
+      setRetainedStation(stationCountry, stationParam);
+    } else if (trackSelected || trackSearchStation) {
+      clearRetainedStation();
+    }
+    const trainChanged = serviceId && trainCountry
+      ? (!trackCurrent || trackCurrent.country !== trainCountry
+        || serviceKey(trackCurrent.serviceId) !== serviceKey(serviceId))
+      : !!trackCurrent;
+    trackMode = desiredMode;
+    hashReady = true;
+
+    if (desiredMode === 'station') {
+      if (serviceId && trainCountry) {
+        setRetainedTrain(trainCountry, serviceId);
+      } else {
+        clearRetainedTrain();
+      }
+      applyTrackModeVisibility();
+      setTrackView(trackView);
+      if (trackSelected) {
+        showStationDetails(trackSelected.country, trackSelected.key,
+          trackSelected.name);
+      } else {
+        document.getElementById('trackInfo').innerHTML =
+          '<p>Search for a station.</p>';
+        clearTrackRender();
+      }
+      // Retained train loads in the background for an instant
+      // toggle; station heading/diagram keep ownership of the view.
+      if (trackCurrent && (initial || trainChanged || replayChanged
+          || !trackData)) {
+        loadRoute(true);
+      }
+    } else if (serviceId && trainCountry) {
+      if (initial || trainChanged || replayChanged) {
+        startTracking(trainCountry, serviceId);
+      } else {
+        setTrackMode('train');
+      }
+      setTrackView(trackView);
+    } else {
+      clearRetainedTrain();
+      trackMode = 'train';
+      applyTrackModeVisibility();
+      setTrackView(trackView);
+      document.getElementById('trackInfo').innerHTML =
+        '<p>Search for a station or train number.</p>';
+      clearTrackRender();
+    }
+    if (desiredMode === 'train' && showOthers && trackData
+        && trackData.tracked && trackCurrent) {
+      loadBranches(trackData.tracked, trackData.others || [], false);
+    }
+    applyTrackModeVisibility();
+    updateBanner();
+    maybeLoadBeDisturbances();
+    updateHash();
+  } finally {
+    applyingHash = false;
+  }
+}
+function restoreFromHash() {
+  applyHashState(initialHashString, true);
+}
+window.addEventListener('hashchange', () => {
+  if (applyingHash || location.hash === lastHashWritten) return;
+  applyHashState(location.hash, false);
+});
 document.getElementById('histDate').value = new Date().toISOString().slice(0, 10);
 restoreFromHash();
 maybeLoadBeDisturbances();
