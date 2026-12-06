@@ -48,9 +48,31 @@ MAX_OTHERS = 8  # total cap on other trains shown on the map / in /api/nearby
 # pool — serial routing burned the whole budget on busy corridors
 # (8506 Napoli -> Bolzano returned one neighbour in 24s live).
 MAX_REVERSE_OTHERS = 3
-NEARBY_CANDIDATES_TO_ROUTE = 15
-NEARBY_ROUTE_WORKERS = 5
+# Route only pre-selected finalists, all in ONE parallel wave.
+# Live corridor evidence (8506, 6 Dec 2026): boards took ~2s but
+# candidate detail calls took several seconds each, so a pool of
+# 15 through 5 workers needed multiple waves and the 20s budget
+# expired with only the first — reverse-heavy, because the pool
+# was hint-sorted — wave routed: 2 others, both reverse, in
+# 19.7s. Finalists are quota'd by hint direction (reverse 3 /
+# same 4 / other 4, capped at 10; "other" is mostly partial-
+# corridor same-direction trains whose destination is off the
+# tracked route) and submitted interleaved, so even the first
+# completions contain a direction mix. 10 workers is a wider
+# burst than 5, but total detail calls drop from 15-25 to 10
+# (backups only on shortfall), identical calls coalesce, routes
+# cache for 60s and the nearby result for 90s — so the burst
+# happens at most once per train per cache window, not per
+# refresh. Waiting is adaptive: stop once enough eligible trains
+# in both directions have landed (see _route_wave), otherwise
+# keep waiting to the hard budget; abandoned calls still finish
+# into the route cache for the next build.
+NEARBY_CANDIDATES_TO_ROUTE = 10
+NEARBY_ROUTE_WORKERS = 10
 NEARBY_BOARD_WORKERS = 4
+# Soft deadline for a cold build: with >=6 eligible others in
+# both directions by then, return rather than wait for stragglers.
+NEARBY_SOFT_DEADLINE_SECONDS = 9.5
 # Wall-clock budget for the whole /api/nearby fan-out (tracked route
 # plus boards plus routing each other train). Live, one slow upstream
 # (ViaggiaTreno from Render) used to blow the response past 100s,
@@ -804,20 +826,74 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                 pool_keys.add(cand["key"])
                 taken += 1
 
-        _take("reverse", 5)
-        _take("same", 7)
-        _take("other", 6)
-        for cand in ranked:
-            if len(pool) >= NEARBY_CANDIDATES_TO_ROUTE:
-                break
-            if cand["key"] not in pool_keys:
+        _take("reverse", MAX_REVERSE_OTHERS)
+        _take("same", 4)
+        _take("other", 4)
+        # Fill remaining finalist slots, but not with a 4th reverse
+        # train while alternatives exist: selection caps reverse at
+        # 3, so that slot is better spent on a same/other candidate
+        # (a spare reverse is only a backup, and backups are the
+        # second wave's job).
+        for skip_reverse in (True, False):
+            for cand in ranked:
+                if len(pool) >= NEARBY_CANDIDATES_TO_ROUTE:
+                    break
+                if cand["key"] in pool_keys:
+                    continue
+                if skip_reverse and cand["hint_direction"] == "reverse" \
+                        and sum(1 for c in pool
+                                if c["hint_direction"] == "reverse") \
+                        >= MAX_REVERSE_OTHERS:
+                    continue
                 pool.append(cand)
                 pool_keys.add(cand["key"])
-        pool.sort(key=lambda c: -c["hint"])
         remaining = [c for c in ranked if c["key"] not in pool_keys]
+
+        def _interleave(cands: list[dict]) -> list[dict]:
+            """Round-robin by hint direction (reverse, other, same)
+            so submission order — and therefore the first parallel
+            wave and the first completions — always contains a
+            direction mix. Hint-sorting the pool is what made the
+            first live wave 4-reverse/1-same."""
+            groups = {d: [c for c in cands if c["hint_direction"] == d]
+                      for d in ("reverse", "other", "same")}
+            out: list[dict] = []
+            while any(groups.values()):
+                for d in ("reverse", "other", "same"):
+                    if groups[d]:
+                        out.append(groups[d].pop(0))
+            return out
+
+        pool = _interleave(pool)
 
         routed: list[dict] = []
         routed_keys: set[str] = set(seen)
+
+        def _enough() -> bool:
+            """Adaptive stop: enough eligible others, in BOTH
+            directions, that waiting for stragglers only trades
+            latency for marginal quality. >=7 both-ways stops
+            immediately; >=6 both-ways stops at the soft deadline.
+            A one-direction set never counts as enough while the
+            other direction may still land — ordering/latency must
+            not starve a direction."""
+            eligible = [r for r in routed if r["shared_stations"] >= 1]
+            dirs = {r["direction"] for r in eligible}
+            if not ({"same", "reverse"} <= dirs):
+                return False
+            # Count only what selection can actually take under
+            # the direction caps — 4 reverse + 1 same + 1 other
+            # is 5 selectable, not 6.
+            caps = {"reverse": MAX_REVERSE_OTHERS, "same": 6, "other": 3}
+            selectable = sum(
+                min(caps[d], sum(1 for r in eligible
+                                 if r["direction"] == d))
+                for d in caps)
+            if selectable >= 7:
+                return True
+            return (selectable >= 6
+                    and time.monotonic() - started
+                    >= NEARBY_SOFT_DEADLINE_SECONDS)
 
         def _route_wave(wave: list[dict]) -> None:
             if not wave:
@@ -827,36 +903,59 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                 futures = {executor.submit(
                     cached_route, country, c["svc"]["service_id"], at): c
                     for c in wave}
-                done, _pending = wait(
-                    futures, timeout=max(0.1, _budget_left() - 0.75))
-                for fut in done:
-                    cand = futures[fut]
-                    try:
-                        other_route = fut.result()
-                    except Exception:  # noqa: BLE001 — skip this train
-                        continue
-                    # The routed train may carry another spelling
-                    # of an id already shown (or of the tracked
-                    # train): canonical check before it is listed.
-                    routed_key = _service_key(
-                        country, other_route.get("service_id"))
-                    if routed_key in routed_keys or other_route.get("cancelled"):
-                        continue
-                    routed_keys.add(routed_key)
-                    cls = _classify_other(
-                        tracked, other_route, cand["hint_direction"],
-                        cand["hint"], anchor_ts, tracked_idx)
-                    routed.append({"cand": cand, "route": other_route, **cls})
+                pending = set(futures)
+                while pending:
+                    # Poll in short slices so the adaptive stop can
+                    # fire as soon as the set is good enough, and
+                    # the hard budget still bounds a slow upstream.
+                    timeout = min(0.25, max(0.05, _budget_left() - 0.75))
+                    done, pending = wait(pending, timeout=timeout)
+                    for fut in done:
+                        cand = futures[fut]
+                        try:
+                            other_route = fut.result()
+                        except Exception:  # noqa: BLE001 — skip this train
+                            continue
+                        # The routed train may carry another spelling
+                        # of an id already shown (or of the tracked
+                        # train): canonical check before it is listed.
+                        routed_key = _service_key(
+                            country, other_route.get("service_id"))
+                        if routed_key in routed_keys or other_route.get("cancelled"):
+                            continue
+                        routed_keys.add(routed_key)
+                        cls = _classify_other(
+                            tracked, other_route, cand["hint_direction"],
+                            cand["hint"], anchor_ts, tracked_idx)
+                        routed.append({"cand": cand, "route": other_route, **cls})
+                    if _enough() or _budget_left() <= 0.75:
+                        break
             finally:
+                # Abandoned calls keep running into the route cache
+                # (coalesced leaders), warming the next build.
                 executor.shutdown(wait=False, cancel_futures=True)
 
         _route_wave(pool)
-        # Second wave only when the first yielded too little
-        # (failures, locals) and budget remains — bounded, so a
-        # corridor cannot fan out without limit.
+        # Second wave when the first yielded too little OR a whole
+        # direction is missing while candidates for it were
+        # collected but unrouted (failures/slowness must not leave
+        # a reverse-only or same-only list). Backups are chosen
+        # for the missing direction first, interleaved, bounded.
         eligible = [r for r in routed if r["shared_stations"] >= 1]
-        if len(eligible) < 6 and remaining and _budget_left() > 6:
-            _route_wave(remaining[:10])
+        dirs = {r["direction"] for r in eligible}
+        missing = [d for d in ("same", "reverse") if d not in dirs]
+        if remaining and _budget_left() > 6 and (len(eligible) < 6 or missing):
+            backups: list[dict] = []
+            # "other" backups can classify as either direction, so
+            # they count towards a missing same/reverse alike.
+            wanted = set(missing) | {"other"} if missing else \
+                {"same", "reverse", "other"}
+            for cand in remaining:
+                if len(backups) >= 6:
+                    break
+                if cand["hint_direction"] in wanted:
+                    backups.append(cand)
+            _route_wave(_interleave(backups))
 
         # Selection: reserve reverse slots first, then fill by
         # score under direction caps, then any remaining by score.
@@ -888,11 +987,8 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                 continue
             _accept(item)
             counts[item["direction"]] = counts.get(item["direction"], 0) + 1
-        for item in by_score:
-            if len(selected) >= MAX_OTHERS:
-                break
-            if id(item) not in selected_ids:
-                _accept(item)
+        # Caps are hard (total <=8, reverse <=3, same <=6): the
+        # old uncapped final fill could return 4 reverse trains.
 
         # List order reads by the time the train is at a station
         # on the tracked route (its board time), then relevance.
