@@ -15,8 +15,12 @@ is right now:
     says so honestly in ``note``.
 
 No coordinates are ever invented: points that cannot be geocoded
-are dropped from the polyline and counted in ``unmapped_stops``.
-If no point can be placed at all, ``RuntimeError`` is raised.
+stay in ``stations`` (the stops list must show every calling
+point — James, 6 Dec 2026: Treviso/Mestre missing from a
+Conegliano->Venezia list) with ``lat``/``lon`` None and
+``mapped`` False; they are dropped only from the polyline/map
+and counted in ``unmapped_stops``. If no point can be placed at
+all, ``RuntimeError`` is raised.
 """
 from __future__ import annotations
 
@@ -764,9 +768,10 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
                 code=point.get("crs") or None)
             if found:
                 lat, lon = found
-        if not (isinstance(lat, (int, float)) and isinstance(lon, (int, float))):
+        mapped = (isinstance(lat, (int, float))
+                  and isinstance(lon, (int, float)))
+        if not mapped:
             unmapped += 1
-            continue
         scheduled, expected = _point_times(point, tz, now)
         departed = bool(point.get("departed"))
         arrived = bool(point.get("arrived"))
@@ -777,8 +782,9 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
             "name": point.get("name") or "",
             "code": point.get("crs") or "",
             "country": _point_country(point, country),
-            "lat": float(lat),
-            "lon": float(lon),
+            "lat": float(lat) if mapped else None,
+            "lon": float(lon) if mapped else None,
+            "mapped": mapped,
             "scheduled": point.get("scheduled") or "",
             "expected": _expected_clock(point.get("expected"),
                                         point.get("scheduled")),
@@ -796,14 +802,29 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
             # report nothing, so this is None for them.
             "_occupancy": point.get("occupancy"),
         })
-    if not stations:
+    mapped_stations = [s for s in stations if s["mapped"]]
+    if not mapped_stations:
         raise RuntimeError(
             "No calling points could be placed on a map for this service "
             f"({len(points)} stops, {unmapped} unmapped) — geocoding failed "
             "for every stop, so there is no route to draw")
 
-    polyline = [[s["lat"], s["lon"]] for s in stations]
+    polyline = [[s["lat"], s["lon"]] for s in mapped_stations]
     n = len(stations)
+
+    def _coords(idx: int) -> tuple[float, float]:
+        """Coordinates for station ``idx``: its own when mapped,
+        else the nearest mapped stop's (an unmapped stop has no
+        invented position — the marker sits at the closest known
+        point while status/stops still name the real stop)."""
+        s = stations[idx]
+        if s["mapped"]:
+            return s["lat"], s["lon"]
+        for dist in range(1, n):
+            for j in (idx - dist, idx + dist):
+                if 0 <= j < n and stations[j]["mapped"]:
+                    return stations[j]["lat"], stations[j]["lon"]
+        return mapped_stations[0]["lat"], mapped_stations[0]["lon"]
 
     # Next stop: first station not yet passed.
     next_idx = next((i for i, s in enumerate(stations) if not s["passed"]), None)
@@ -833,30 +854,39 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
             if s["_arrived"] and not s["_departed"]:
                 at_idx = i
                 break
-        if at_idx is not None:
-            s = stations[at_idx]
+        if next_idx == 0:
+            # Not yet departed — including inside the at-station
+            # window around the origin time. An anchored payload
+            # built exactly at departure (nearby for a tonight
+            # train) used to fall into the at-station branch and
+            # report status "running" with "Next stop: <origin>"
+            # (James's 17079 screenshot, 6 Dec 2026).
+            s = stations[0]
+            lat, lon = _coords(0)
             position = {
-                "lat": s["lat"], "lon": s["lon"], "source": "station",
+                "lat": lat, "lon": lon, "source": "station",
+                "between": None, "at_station": s["name"],
+                "progress": 0.0,
+            }
+            status = "not yet departed"
+        elif at_idx is not None:
+            s = stations[at_idx]
+            lat, lon = _coords(at_idx)
+            position = {
+                "lat": lat, "lon": lon, "source": "station",
                 "between": None, "at_station": s["name"],
                 "progress": round(at_idx / (n - 1), 4) if n > 1 else 1.0,
             }
         elif next_idx is None:
             # All points in the past.
             s = stations[-1]
+            lat, lon = _coords(n - 1)
             position = {
-                "lat": s["lat"], "lon": s["lon"], "source": "station",
+                "lat": lat, "lon": lon, "source": "station",
                 "between": None, "at_station": s["name"],
                 "progress": 1.0,
             }
             status = "arrived"
-        elif next_idx == 0:
-            s = stations[0]
-            position = {
-                "lat": s["lat"], "lon": s["lon"], "source": "station",
-                "between": None, "at_station": s["name"],
-                "progress": 0.0,
-            }
-            status = "not yet departed"
         else:
             prev, nxt = stations[next_idx - 1], stations[next_idx]
             t0, t1 = prev["_expected_ts"], nxt["_expected_ts"]
@@ -864,8 +894,10 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
                 frac = max(0.0, min(1.0, (now_ts - t0) / (t1 - t0)))
             else:
                 frac = 0.5
-            lat = prev["lat"] + (nxt["lat"] - prev["lat"]) * frac
-            lon = prev["lon"] + (nxt["lon"] - prev["lon"]) * frac
+            plat, plon = _coords(next_idx - 1)
+            nlat, nlon = _coords(next_idx)
+            lat = plat + (nlat - plat) * frac
+            lon = plon + (nlon - plon) * frac
             position = {
                 "lat": round(lat, 6), "lon": round(lon, 6),
                 "source": "estimated", "between": [prev["name"], nxt["name"]],
@@ -909,7 +941,7 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
         pub = {
             "name": s["name"], "code": s["code"],
             "country": s.get("country") or country,
-            "lat": s["lat"], "lon": s["lon"],
+            "lat": s["lat"], "lon": s["lon"], "mapped": s["mapped"],
             "scheduled": s["scheduled"], "expected": s["expected"],
             "platform": s["platform"], "cancelled": s["cancelled"],
             "passed": s["passed"], "is_next": s["is_next"],
@@ -942,6 +974,10 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
         "delay_minutes": delay,
         "cancelled": bool(details.get("cancelled")),
         "generated_at": now.isoformat(timespec="seconds"),
+        # The moment this payload describes (anchor for replay /
+        # tonight's nearby, else now). The client must never
+        # present a future anchor as the live "Updated" time.
+        "as_of_ts": now_ts,
         "status": status,
         "position": position,
         "next_stop": next_stop,
@@ -1225,11 +1261,19 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
             segment_idx = n - 1
         dep_indices: list[int] = []
         for idx in (segment_idx, segment_idx + 1, segment_idx + 2,
-                    segment_idx - 1, segment_idx - 2):
-            if 0 <= idx < n and idx not in dep_indices:
+                    segment_idx - 1, segment_idx - 2,
+                    segment_idx + 3, segment_idx - 3):
+            # Boards need a station key (code, or name for
+            # Belgium); an unmapped stop without one cannot
+            # anchor a board — skip to the next candidate.
+            if 0 <= idx < n and idx not in dep_indices and (
+                    stations[idx].get("code")
+                    or (stations[idx].get("country") or country) == "be"):
                 dep_indices.append(idx)
             if len(dep_indices) >= 3:
                 break
+        if segment_idx not in dep_indices and dep_indices:
+            segment_idx = dep_indices[0]
         board_specs = [(idx, "departure") for idx in dep_indices]
         board_specs.append((segment_idx, "arrival"))
 

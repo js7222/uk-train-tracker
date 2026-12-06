@@ -301,7 +301,16 @@ it (clicks within 400ms of a map move, or after travelling
 for a train, hub + stations within two graph hops for a
 station (fitting a whole representative network left Venezia
 at the edge of a Paris-centred map; invalid/(0,0) coordinates
-never reach the bounds).
+never reach the bounds). Station→Train toggle keeps the
+retained train only if it calls at the station on screen;
+otherwise it opens that station's next departure (a stale
+retained train unrelated to the station read as completely
+wrong times). Replay belongs to the selection it was set on:
+picking a different train/station returns to Live, while a
+shared link's replay is adopted for the link's selection; the
+replay panel is highlighted whenever replay is active. The
+dashboard HTML is served `no-cache` so deploys reach phones
+instead of a stale pre-slider page rendering old controls.
 
 **Find a train or station.** At the top of the Track tab, above
 the map/line view, a search section lets you pick a train or a
@@ -412,8 +421,12 @@ Station coordinates come from `src/geo.py`: a built-in seed table
 (UK CRS codes, Italian S-codes, German stop IDs, plus station names),
 then an on-disk cache `data/station_coords.json` (gitignored), then
 Nominatim (OpenStreetMap, throttled to 1 request/second). Stops that
-cannot be placed are dropped from the polyline and counted in
-`unmapped_stops` — coordinates are never invented. Service details
+cannot be placed stay in `stations` with `lat`/`lon` null and
+`mapped: false` (the stops list shows every calling point) and
+are dropped only from the polyline/map, counted in
+`unmapped_stops` — coordinates are never invented. Route
+payloads also carry `as_of_ts`, the moment they describe, so a
+future-anchored payload is never shown as live "Updated". Service details
 were extended with per-point `scheduled_ts` / `expected_ts`,
 `lat` / `lon`, `arrived` / `departed` (and Belgium's top-level
 `live_position`) in `src/darwin.py` and `src/europe.py`; the

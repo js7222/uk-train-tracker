@@ -511,6 +511,8 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .jump-to{display:inline-flex;gap:4px;align-items:center;white-space:nowrap}
 .jump-to input{min-width:0}
 .replay-panel{margin:8px 0 10px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc}
+.replay-panel.replay-active{border:2px solid #b45309;background:#fffbeb}
+.replay-panel.replay-active #replayClock{color:#92400e}
 .replay-meta{display:flex;justify-content:space-between;gap:10px;align-items:baseline;flex-wrap:wrap}
 #replayClock{font-weight:bold;font-size:15px}
 #replayDayLabel{color:#555;font-size:12px}
@@ -1316,6 +1318,14 @@ let stationLinesSeq = 0;
 // client-side from the route's station timestamps + this clock,
 // so playing moves the train with no refetch.
 let replay = null;
+// Which selection the replay clock was set FOR
+// ("train:country:serviceKey" / "station:country:key"). Replay
+// belongs to that selection: picking a different train/station
+// returns to Live instead of silently carrying a paused 03:50
+// clock into an unrelated view, where every time looks wrong
+// (James, 6 Dec 2026). A shared link's replay is adopted for
+// the link's selection on load.
+let replaySelectionKey = null;
 // Slider scrub state: while dragging, playback is temporarily
 // paused and positions update locally from data already on hand.
 // wasPlaying is restored on release; atEnd records that the thumb
@@ -1719,6 +1729,146 @@ function renderStationHeading() {
   document.getElementById('trackInfo').innerHTML =
     '<h3>' + title + '</h3><p><small>Routes in and out</small></p>';
 }
+function selectionKeyForTrain(country, serviceId) {
+  return 'train:' + country + ':' + serviceKey(serviceId);
+}
+function selectionKeyForStation(country, key) {
+  return 'station:' + country + ':' + key;
+}
+function currentSelectionKey() {
+  if (trackMode === 'station' && trackSelected) {
+    return selectionKeyForStation(trackSelected.country,
+      trackSelected.key);
+  }
+  if (trackCurrent) {
+    return selectionKeyForTrain(trackCurrent.country,
+      trackCurrent.serviceId);
+  }
+  if (trackSelected) {
+    return selectionKeyForStation(trackSelected.country,
+      trackSelected.key);
+  }
+  return null;
+}
+// A new selection (different train/station picked via search,
+// board row, stop click or the toggle's next-departure) returns
+// to Live unless the replay clock was set for exactly that
+// selection. Silent clear, no re-anchor: the caller is about to
+// load the new selection live. Hash application is exempt — a
+// shared link's replay is adopted for its selection instead.
+function clearReplayUnlessFor(selectionKey) {
+  if (!replay || applyingHash) return;
+  if (replaySelectionKey === selectionKey) return;
+  clearReplayCommit();
+  replayScrub = null;
+  stopReplayTimer();
+  replay = null;
+  replaySelectionKey = null;
+  document.getElementById('replayDate').value = '';
+  document.getElementById('replayTime').value = '';
+  updateReplayControls();
+}
+// Does this route call at this station? Code/name match with
+// the station's own country (merged cross-border routes carry
+// per-station countries).
+function routeCallsAtStation(route, station) {
+  if (!route || !station) return false;
+  const wanted = new Set(stationMatchKeys(
+    {name: station.name, code: station.key}));
+  return (route.stations || []).some(s =>
+    (!s.country || s.country === station.country)
+    && stationMatchKeys(s).some(k => wanted.has(k)));
+}
+// Retained train vs current station: true = calls there (keep
+// it on toggle), false = definitely unrelated (open the next
+// departure instead), null = cannot tell yet (route not loaded
+// and not on the station boards).
+function retainedTrainCallsAtStation(station) {
+  if (!trackCurrent || !station) return false;
+  if (trackData && trackData.tracked
+      && serviceKey(trackData.tracked.service_id)
+        === serviceKey(trackCurrent.serviceId)) {
+    return routeCallsAtStation(trackData.tracked, station);
+  }
+  const board = stationBoardState
+    && stationBoardState.key === station.key
+    && stationBoardState.country === station.country
+    ? stationBoardState : null;
+  if (board) {
+    const onBoard = [board.deps, board.arrs].some(b =>
+      b && (b.services || []).some(s =>
+        serviceKey(s.service_id) === serviceKey(trackCurrent.serviceId)));
+    if (onBoard) return true;
+    if (board.deps && board.arrs) return false;
+  }
+  return null;
+}
+function showRetainedTrain() {
+  if (trackData && trackData.tracked
+      && serviceKey(trackData.tracked.service_id)
+        === serviceKey(trackCurrent.serviceId)) {
+    updateTrackInfo(trackData.tracked, replayClockMs());
+    renderStopsList(trackData.tracked, replayClockMs(), false);
+    renderTrackView(trackData.tracked, false, trackData.others || []);
+  } else {
+    document.getElementById('trackInfo').innerHTML =
+      '<p>Loading train…</p>';
+  }
+  // Cache-aware: fresh data renders with no fetch, stale data
+  // renders instantly and refreshes in the background.
+  loadRoute(false);
+}
+// Station -> Train toggle. The retained train is kept only if
+// it actually calls at the station on screen; otherwise the
+// toggle opens that station's next departure. (James at
+// Treviso Centrale got 17079 Venezia -> Portogruaro, retained
+// from earlier browsing, search box still saying Treviso.)
+async function openTrainFromStationToggle(station) {
+  const calls = retainedTrainCallsAtStation(station);
+  if (calls === true) { showRetainedTrain(); return; }
+  if (calls === null && trackCurrent) {
+    // Route not on hand yet: load it, then decide. The station
+    // boards usually settle this without waiting.
+    document.getElementById('trackInfo').innerHTML =
+      '<p>Loading train…</p>';
+    await loadRoute(false);
+    if (trackMode !== 'train' || !trackSelected
+        || trackSelected.key !== station.key) return;
+    if (retainedTrainCallsAtStation(station) === true) return;
+  }
+  // Next departure from this station, from the loaded board
+  // when we have it, else fetched with a clear loading message.
+  let deps = stationBoardState
+    && stationBoardState.key === station.key
+    && stationBoardState.country === station.country
+    ? stationBoardState.deps : null;
+  if (!deps) {
+    document.getElementById('trackInfo').innerHTML =
+      '<p>Looking for next train from ' + station.name + '…</p>';
+    try {
+      deps = await fetchBoard(station.country, station.key,
+        'departure', 30);
+    } catch (e) { deps = null; }
+    if (trackMode !== 'train' || !trackSelected
+        || trackSelected.key !== station.key) return;
+  }
+  const nowS = Date.now() / 1000;
+  const upcoming = ((deps && deps.services) || [])
+    .filter(s => s.service_id && !s.cancelled
+      && (s.scheduled_ts == null || s.scheduled_ts >= nowS - 300))
+    .sort((a, b) => (a.scheduled_ts || 0) - (b.scheduled_ts || 0));
+  if (!upcoming.length) {
+    document.getElementById('trackInfo').innerHTML =
+      '<p>No departures from ' + station.name
+      + ' right now — pick a train from the Departures list.</p>';
+    document.getElementById('nearbyList').innerHTML =
+      '<p>No train selected yet.</p>';
+    clearTrackRender();
+    return;
+  }
+  startTracking(countryFromServiceId(upcoming[0].service_id),
+    upcoming[0].service_id);
+}
 // The two explicit views share one diagram. Train and station
 // selections are retained independently, so this toggle never
 // throws away the train, its nearby list, the station boards, or
@@ -1744,19 +1894,14 @@ function setTrackMode(mode) {
         '<p>Search for a station — e.g. Treviso.</p>';
       clearTrackRender();
     }
+  } else if (trackSelected) {
+    // Keep the retained train only if it calls at this station;
+    // otherwise open the station's next departure (see
+    // openTrainFromStationToggle). With no retained train at
+    // all this is also the useful Train view for the station.
+    openTrainFromStationToggle(trackSelected);
   } else if (trackCurrent) {
-    if (trackData && trackData.tracked
-        && serviceKey(trackData.tracked.service_id)
-          === serviceKey(trackCurrent.serviceId)) {
-      updateTrackInfo(trackData.tracked, replayClockMs());
-      renderStopsList(trackData.tracked, replayClockMs(), false);
-      renderTrackView(trackData.tracked, false, trackData.others || []);
-    } else {
-      document.getElementById('trackInfo').innerHTML = '<p>Loading train…</p>';
-    }
-    // Cache-aware: fresh data renders with no fetch, stale data
-    // renders instantly and refreshes in the background.
-    loadRoute(false);
+    showRetainedTrain();
   } else {
     document.getElementById('trackInfo').innerHTML =
       '<p>Search for a station or train number — e.g. Treviso, or RJ 84 Venezia.</p>';
@@ -1825,6 +1970,19 @@ function startTracking(countryArg, serviceIdArg) {
   const country = countryArg || countryFromServiceId(serviceId);
   const sameTrain = trackCurrent
     && serviceKey(trackCurrent.serviceId) === serviceKey(serviceId);
+  if (!sameTrain) {
+    // New train: a replay clock set for another selection does
+    // not carry over (see clearReplayUnlessFor).
+    clearReplayUnlessFor(selectionKeyForTrain(country, serviceId));
+    // The search box must not imply the shown train belongs to
+    // a typed station it may not call at: it now names the
+    // train. The station context for number search is retained
+    // separately (trackSearchStation).
+    const searchInput = document.getElementById('trackSearchInput');
+    if (searchInput && document.activeElement !== searchInput) {
+      searchInput.value = trackLabel(country, serviceId);
+    }
+  }
   trackMode = 'train';
   trackCurrent = {country: country, serviceId: serviceId};
   if (!sameTrain) {
@@ -2675,6 +2833,22 @@ function positionAt(route, clockMs) {
   if (!sts.length) return null;
   const clock = clockMs / 1000;
   const exp = s => (s.expected_ts != null ? s.expected_ts : s.scheduled_ts);
+  // Unmapped stops (lat/lon null) are real calling points with
+  // no invented position: coordinates come from the nearest
+  // mapped stop, names/status from the stop itself.
+  const coords = idx => {
+    const s = sts[idx];
+    if (s.lat != null && s.lon != null) return [s.lat, s.lon];
+    for (let dist = 1; dist < sts.length; dist++) {
+      for (const j of [idx - dist, idx + dist]) {
+        if (j >= 0 && j < sts.length
+            && sts[j].lat != null && sts[j].lon != null) {
+          return [sts[j].lat, sts[j].lon];
+        }
+      }
+    }
+    return [null, null];
+  };
   let nextIdx = -1;
   for (let i = 0; i < sts.length; i++) {
     const e = exp(sts[i]);
@@ -2683,25 +2857,35 @@ function positionAt(route, clockMs) {
   const n = sts.length;
   if (nextIdx === -1) {
     const s = sts[n - 1];
-    return {lat: s.lat, lon: s.lon, source: 'estimated', between: null,
+    const c = coords(n - 1);
+    return {lat: c[0], lon: c[1], source: 'estimated', between: null,
       at_station: s.name, progress: 1, status: 'arrived'};
   }
   const nxt = sts[nextIdx];
   const t1 = exp(nxt);
-  if (t1 != null && Math.abs(clock - t1) <= 120) {
-    return {lat: nxt.lat, lon: nxt.lon, source: 'estimated', between: null,
-      at_station: nxt.name, progress: n > 1 ? nextIdx / (n - 1) : 1, status: 'running'};
-  }
   if (nextIdx === 0) {
-    return {lat: nxt.lat, lon: nxt.lon, source: 'estimated', between: null,
-      at_station: null, progress: 0, status: 'not yet departed'};
+    // Before departure, including inside the at-station window
+    // around the origin time: never "running", never
+    // "Next stop: <origin>".
+    const c = coords(0);
+    return {lat: c[0], lon: c[1], source: 'estimated', between: null,
+      at_station: nxt.name, progress: 0, status: 'not yet departed'};
+  }
+  if (t1 != null && Math.abs(clock - t1) <= 120) {
+    const c = coords(nextIdx);
+    return {lat: c[0], lon: c[1], source: 'estimated', between: null,
+      at_station: nxt.name, progress: n > 1 ? nextIdx / (n - 1) : 1, status: 'running'};
   }
   const prev = sts[nextIdx - 1];
   const t0 = exp(prev);
   let frac = 0.5;
   if (t0 != null && t1 != null && t1 > t0) frac = Math.max(0, Math.min(1, (clock - t0) / (t1 - t0)));
-  return {lat: prev.lat + (nxt.lat - prev.lat) * frac,
-    lon: prev.lon + (nxt.lon - prev.lon) * frac, source: 'estimated',
+  const pc = coords(nextIdx - 1);
+  const nc = coords(nextIdx);
+  return {lat: pc[0] == null || nc[0] == null ? pc[0]
+      : pc[0] + (nc[0] - pc[0]) * frac,
+    lon: pc[1] == null || nc[1] == null ? pc[1]
+      : pc[1] + (nc[1] - pc[1]) * frac, source: 'estimated',
     between: [prev.name, nxt.name], at_station: null,
     progress: n > 1 ? ((nextIdx - 1) + frac) / (n - 1) : 0, status: 'running'};
 }
@@ -2752,6 +2936,11 @@ function updateReplayControls() {
   }
   const readout = replayReadoutText(nowMs, timeZone);
   clockEl.textContent = readout;
+  // Replay active must be unmissable in both views: the whole
+  // panel (always rendered above the diagram) is highlighted,
+  // not just the readout wording.
+  const panel = document.querySelector('.replay-panel');
+  if (panel) panel.classList.toggle('replay-active', !!replay);
   slider.setAttribute('aria-valuetext', readout);
   slider.dataset.mode = replayScrub ? 'scrubbing'
     : replay ? 'replay' : 'live';
@@ -2827,7 +3016,7 @@ function refreshPositions() {
   const clock = replay.atMs;
   trackMapTrainMarkers.forEach(m => {
     const p = positionAt(m.route, clock);
-    if (!p || !m.marker) return;
+    if (!p || p.lat == null || p.lon == null || !m.marker) return;
     if (m.marker.setLatLng) m.marker.setLatLng([p.lat + m.spread[0], p.lon + m.spread[1]]);
     if (m.marker.setIcon) m.marker.setIcon(mapTrainIcon(m.route, p.progress, m.isTracked));
   });
@@ -2891,6 +3080,8 @@ function applyReplay(atMs, speed, playing, opts) {
   }
   replay = {atMs: atMs, speed: speed || selectedReplaySpeed(),
     playing: !!playing, timer: null, hashTicks: 0};
+  // This clock belongs to the selection on screen now.
+  replaySelectionKey = currentSelectionKey();
   document.getElementById('replaySpeed').value = String(replay.speed);
   syncReplayInputs(atMs);
   if (playing) replay.timer = setInterval(replayTick, 1000);
@@ -2945,6 +3136,7 @@ function goLive() {
   replayScrub = null;
   stopReplayTimer();
   replay = null;
+  replaySelectionKey = null;
   document.getElementById('replayDate').value = '';
   document.getElementById('replayTime').value = '';
   updateReplayControls();
@@ -2981,6 +3173,7 @@ function replaySliderInput() {
   const nowMs = Date.now();
   const valueMs = Number(slider.value) * 1000;
   replayScrub.atEnd = Number(slider.value) >= Number(slider.max) - 1;
+  if (!replay) replaySelectionKey = currentSelectionKey();
   replay = {atMs: Math.min(valueMs, nowMs),
     speed: replay ? replay.speed : selectedReplaySpeed(),
     playing: false, timer: null, hashTicks: 0};
@@ -3102,12 +3295,26 @@ function updateTrackInfo(r, clockMs) {
   // are as of that anchor, so derive position/status/next from
   // the clock — exactly as in replay — and never present its
   // generated_at as the live "Updated" time.
-  const anchoredPayload = !replay && r._anchorBucket
-    && r._anchorBucket !== 'live';
+  const anchoredPayload = !replay && ((r._anchorBucket
+      && r._anchorBucket !== 'live')
+    // A payload describing a future moment (nearby anchored to
+    // tonight's departure) is not live data, whatever bucket
+    // it arrived under: derive from the clock and never show
+    // its generated_at as "Updated" (17079: Updated 23:09:00
+    // at 11:24).
+    || (r.as_of_ts != null && r.as_of_ts > Date.now() / 1000 + 120));
   const byClock = replay || anchoredPayload;
   const pos = byClock ? positionAt(r, clockMs) : r.position;
   if (!pos) return;
-  const status = byClock ? pos.status : r.status;
+  let status = byClock ? pos.status : r.status;
+  // Defensive, for payloads built before the origin-window fix:
+  // at the origin with the origin as next stop is not "running".
+  const firstStop = (r.stations || [])[0];
+  if (status === 'running' && firstStop
+      && pos.at_station === firstStop.name
+      && r.next_stop && r.next_stop.name === firstStop.name) {
+    status = 'not yet departed';
+  }
   const livePos = !byClock && r.position && r.position.source === 'live';
   // "Updated" follows the clock on screen: in replay that is the
   // replay clock (which advances every tick), not the moment the
@@ -3138,7 +3345,10 @@ function updateTrackInfo(r, clockMs) {
     + '<p><strong>' + head + '</strong>' + middle
     + '</p><p><small>' + (livePos ? 'Live position' : 'Estimated position')
     + (updated ? ' · Updated ' + updated : '')
-    + (r.unmapped_stops ? ' · ' + r.unmapped_stops + ' stop(s) unmapped' : '') + '</small></p>';
+    + (r.unmapped_stops
+      ? ' · ' + r.unmapped_stops + ' stop'
+        + (r.unmapped_stops === 1 ? '' : 's')
+        + ' not shown on the map' : '') + '</small></p>';
 }
 // ---------------------------------------------------------- stops list
 // The tracked train's calling points, in Train view below the
@@ -3837,7 +4047,10 @@ function buildStationGraph(hub, lines, trains) {
     }
   });
   nodes.filter(n => !kept.has(n.id) && isFinite(n.dist))
-    .sort((a, b) => (b.traffic - a.traffic) || (a.dist - b.dist))
+    .sort((a, b) => (b.traffic - a.traffic) || (a.dist - b.dist)
+      // Mapped stops first for the remaining cap: unmapped
+      // stops are in the stops list, but graph space is scarce.
+      || ((b.lat != null) - (a.lat != null)))
     .forEach(n => {
       if (kept.size < STATION_GRAPH_MAX_NODES) kept.add(n.id);
     });
@@ -4219,12 +4432,15 @@ function directionSignForOther(main, other, cls, runs) {
   }
   const msts = main.stations || [];
   const osts = other.stations || [];
-  if (msts.length >= 2 && shared.length === 1 && runs && runs.length) {
-    const a = msts[0], b = msts[msts.length - 1];
+  const mMapped = msts.filter(s => s.lat != null && s.lon != null);
+  if (mMapped.length >= 2 && shared.length === 1 && runs && runs.length) {
+    const a = mMapped[0], b = mMapped[mMapped.length - 1];
     const fork = msts[shared[0].mainIdx];
+    if (!fork || fork.lat == null || fork.lon == null) return 1;
     const axisLat = b.lat - a.lat;
     const axisLon = (b.lon - a.lon) * Math.cos((a.lat || 0) * Math.PI / 180);
-    const proj = s => ((s.lat - fork.lat) * axisLat
+    const proj = s => (s.lat == null || s.lon == null) ? 0
+      : ((s.lat - fork.lat) * axisLat
       + (s.lon - fork.lon) * Math.cos((fork.lat || 0) * Math.PI / 180) * axisLon);
     const run = runs[0];
     if (run.dir === 'after') {
@@ -4789,16 +5005,18 @@ function renderTrackMap(r, fit, others) {
     c.runs.forEach(run => {
       const forkStation = r.stations[run.fork.mainIdx];
       const runStations = c.route.stations.slice(run.from, run.to + 1);
-      const pts = run.dir === 'after'
+      const pts = (run.dir === 'after'
         ? [[forkStation.lat, forkStation.lon]].concat(runStations.map(s => [s.lat, s.lon]))
-        : runStations.map(s => [s.lat, s.lon]).concat([[forkStation.lat, forkStation.lon]]);
+        : runStations.map(s => [s.lat, s.lon]).concat([[forkStation.lat, forkStation.lon]]))
+        .filter(validLatLon);
       if (pts.length >= 2) {
         L.polyline(pts, {color: c.color, weight: 3, opacity: 0.9}).addTo(trackLayerGroup);
       }
       // Branch stations are detail: all at the default tier and
       // closer, run endpoints one tier out, none furthest out.
-      (showStations ? runStations.filter((s, j) => tier >= 2
-          || (tier === 1 && (j === 0 || j === runStations.length - 1))) : [])
+      (showStations ? runStations.filter((s, j) => (tier >= 2
+          || (tier === 1 && (j === 0 || j === runStations.length - 1)))
+          && s.lat != null && s.lon != null) : [])
         .forEach(s => {
         const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
         const marker = L.marker([s.lat, s.lon],
@@ -4818,7 +5036,11 @@ function renderTrackMap(r, fit, others) {
   // Hidden entirely when the "Stations" toggle is off; zoomed
   // out, only major stations (endpoints, forks, selected, next).
   let shownStations = 0;
+  const mappedStations = (r.stations || [])
+    .filter(s => s.lat != null && s.lon != null).length;
   (showStations ? r.stations : []).forEach((s, i) => {
+    // Unmapped stops are in the stops list, never on the map.
+    if (s.lat == null || s.lon == null) return;
     const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
     if (!stationLodVisible(i, r.stations.length, tier,
         forkMainIdxs.has(i), !!isSel, !!s.is_next)) return;
@@ -4872,8 +5094,8 @@ function renderTrackMap(r, fit, others) {
   });
   if (showOthers && fetched.shownOthers < fetched.totalOthers) {
     setLodHint(fetched.shownOthers, fetched.totalOthers, 'trains');
-  } else if (showStations && shownStations < r.stations.length) {
-    setLodHint(shownStations, r.stations.length, 'stations');
+  } else if (showStations && shownStations < mappedStations) {
+    setLodHint(shownStations, mappedStations, 'stations');
   } else {
     clearLodHint();
   }
@@ -4887,10 +5109,11 @@ function renderTrackMap(r, fit, others) {
   // Zoom subject: the tracked train's current position
   // (origin before it has one).
   const trackedPos = displayPosition(r);
+  const firstMapped = (r.stations || [])
+    .find(s => s.lat != null && s.lon != null);
   const trainFocus = trackedPos && validLatLon([trackedPos.lat, trackedPos.lon])
     ? [trackedPos.lat, trackedPos.lon]
-    : (r.stations && r.stations.length
-        ? [r.stations[0].lat, r.stations[0].lon] : null);
+    : (firstMapped ? [firstMapped.lat, firstMapped.lon] : null);
   if (trainFocus && validLatLon(trainFocus)) mapZoomFocus = trainFocus;
   if (fitting) {
     const fitPts = poly.filter(validLatLon);
@@ -6127,6 +6350,8 @@ async function showStationDetails(country, station, nameArg, force) {
   const changedStation = !trackSelected
     || trackSelected.key !== key || trackSelected.country !== country;
   if (changedStation) {
+    // New station: replay set for another selection ends here.
+    clearReplayUnlessFor(selectionKeyForStation(country, key));
     // New station: the map must centre on IT (live bug 6 Dec
     // 2026: Paris -> Venezia kept the map over northern France,
     // EC 14 -> Zürich zoomed out to the world). Refresh ticks
@@ -6343,6 +6568,9 @@ function setReplayFromHash(params) {
     stopReplayTimer();
     replay = {atMs: atMs, speed: speed, playing: false,
       timer: null, hashTicks: 0};
+    // Adopted for the link's selection in applyHashState, once
+    // the selections are applied.
+    replaySelectionKey = null;
     document.getElementById('replaySpeed').value = String(speed);
     syncReplayInputs(atMs);
     updateReplayControls();
@@ -6352,6 +6580,7 @@ function setReplayFromHash(params) {
   const changed = !!replay;
   stopReplayTimer();
   replay = null;
+  replaySelectionKey = null;
   document.getElementById('replayDate').value = '';
   document.getElementById('replayTime').value = '';
   document.getElementById('replaySpeed').value = '1';
@@ -6467,6 +6696,9 @@ function applyHashState(hashString, initial) {
     applyTrackModeVisibility();
     updateBanner();
     maybeLoadBeDisturbances();
+    // A shared link's replay belongs to the link's selection:
+    // toggling views keeps it, picking something else ends it.
+    if (replay) replaySelectionKey = currentSelectionKey();
     updateReplayControls();
     if (replay) refreshPositions();
     updateHash();
@@ -6557,7 +6789,13 @@ window.addEventListener('resize', () => {
 
 @app.get("/", response_class=HTMLResponse)
 def dashboard():
-    return DASHBOARD_HTML
+    # No-cache: the whole app is this one HTML document, and a
+    # phone holding a pre-slider copy rendered controls that no
+    # longer exist (James's screenshot, 6 Dec 2026 — no slider,
+    # old status wording). Revalidate on every load; the
+    # document is small and Render serves it from memory.
+    return HTMLResponse(DASHBOARD_HTML, headers={
+        "Cache-Control": "no-cache, must-revalidate"})
 
 
 if __name__ == "__main__":
