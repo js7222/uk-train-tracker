@@ -44,11 +44,13 @@ function fetchStub(url) {
   check('no station search/board calls',
     !calls.some(u => /stations|departures|arrivals/.test(u)),
     calls.join(' | '));
-  check('cross-country duplicate deduped to richer ÖBB row',
-    (box.textContent.match(/München/g) || []).length === 1
+  check('RJ 84 enriched in Italy + Austria groups, no blank row',
+    (box.textContent.match(/München/g) || []).length === 2
     && !/00:00/.test(box.textContent)
     && /11:35/.test(box.textContent)
-    && box.querySelectorAll('div').length === 1, box.textContent);
+    && box.querySelectorAll('.search-train').length === 2
+    && /Italy \(1\)/.test(box.textContent)
+    && /Austria \(1\)/.test(box.textContent), box.textContent);
   check('no station-checking wording',
     !/Still checking|at .*station|Add a station/i.test(box.textContent),
     box.textContent);

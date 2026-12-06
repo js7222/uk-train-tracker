@@ -627,6 +627,13 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 #trackSearchResults div:hover{background:#eef}
 #trackSearchResults div.search-status{cursor:default;color:#555;font-size:14px}
 #trackSearchResults div.search-status:hover{background:none}
+#trackSearchResults div.search-group-head{cursor:default;font-weight:bold;color:#0b2a6b;padding:10px 4px 2px}
+#trackSearchResults div.search-group-head:hover{background:none}
+#trackSearchResults div.search-chips{cursor:default;display:flex;flex-wrap:wrap;gap:6px;padding:6px 4px}
+#trackSearchResults div.search-chips:hover{background:none}
+#trackSearchResults .search-chip{border:1px solid #94a3b8;border-radius:999px;background:#fff;padding:4px 12px;cursor:pointer;font-size:14px}
+#trackSearchResults .search-chip.active{background:#0b2a6b;color:#fff;border-color:#0b2a6b}
+#trackSearchResults div.search-more{color:#0b2a6b;font-size:14px}
 #trackHint{display:flex;gap:8px;align-items:flex-start;margin:6px 0;color:#334155;font-size:14px}
 #trackHint button{padding:0 6px;line-height:1.4}
 #wakeNote,#trackUpdating,#diagramStatus{margin:6px 0;color:#475569;font-size:14px}
@@ -2895,8 +2902,9 @@ async function fetchStationSearchResultsUpstream(q, onProgress) {
   const emit = () => {
     if (onProgress) onProgress(shown.slice(), [...pending], failed.slice());
   };
-  await Promise.all(sources.map(([country, path, mapFn]) =>
-    api(path + encodeURIComponent(q), SEARCH_COUNTRY_TIMEOUT_MS)
+  const runSources = (list, timeoutMs) => Promise.all(list.map(
+    ([country, path, mapFn]) =>
+    api(path + encodeURIComponent(q), timeoutMs)
       .then(r => {
         const batch = rankStationResults(
           (r.stations || []).map(mapFn)
@@ -2907,9 +2915,26 @@ async function fetchStationSearchResultsUpstream(q, onProgress) {
           seen.add(k);
           shown.push(s);
         });
+        const fi = failed.indexOf(country);
+        if (fi >= 0) failed.splice(fi, 1);
       })
-      .catch(() => { failed.push(country); })
+      .catch(() => {
+        if (!failed.includes(country)) failed.push(country);
+      })
       .finally(() => { pending.delete(country); emit(); })));
+  await runSources(sources, SEARCH_COUNTRY_TIMEOUT_MS);
+  // Resilience (Ancona search timed out 3x live, 6 Dec 2026):
+  // a busy server can blow the 4s/country budget for every
+  // country at once. If nothing landed, retry the failed
+  // countries once with a longer budget, still progressive —
+  // only declare a timeout after the retry also fails. One
+  // slow country never blocks results already shown.
+  if (!shown.length && failed.length) {
+    const retry = sources.filter(([c]) => failed.includes(c));
+    retry.forEach(([c]) => pending.add(c));
+    emit();
+    await runSources(retry, 12000);
+  }
   // Never cache a total failure: Try again must really retry.
   if (shown.length || failed.length < sources.length) {
     stationSearchCache.set(cacheKey,
@@ -3132,12 +3157,9 @@ async function searchTrainDirect(number, seq) {
     : ['it', 'at', 'be', 'fr', 'es'];
   const found = [];
   const seen = new Set();
-  // Cross-country dedupe: the same cross-border train is
-  // returned by several providers (RJ 84: ÖBB rich
-  // Venezia->München 11:35, Italy blank origin/destination
-  // 00:00). Same number + compatible category + overlapping
-  // or blank route = same train; keep the richer row, fill
-  // its gaps from the poorer, never show the blank duplicate.
+  // Same-train detection across providers (RJ 84, IC 1588):
+  // same number + compatible category + overlapping or blank
+  // route = same train (used for enrichment/grouping below).
   const trainNum = s => (String(s.uid || '').match(/\d+/) || [''])[0]
     .replace(/^0+(?=\d)/, '');
   const trainCat = s => (String(s.uid || '').match(/^[A-Za-z]+/) || [''])[0]
@@ -3158,53 +3180,153 @@ async function searchTrainDirect(number, seq) {
     return pa.some(x => pb.some(y => x === y
       || x.includes(y) || y.includes(x)));
   };
-  const addFound = s => {
-    const idx = found.findIndex(f => sameTrain(f, s));
-    if (idx < 0) {
-      if ((s.uid || '').toUpperCase() === number.toUpperCase()) {
-        found.unshift(s);
-      } else {
-        found.push(s);
-      }
-      return;
+  // Grouped by country (James, 6 Dec 2026: "1588" flooded
+  // with Austria/Belgium and the Italian train was buried).
+  // Cross-country same train (RJ 84, IC 1588 Reggio->Milano):
+  // enrich blanks from the richer row but KEEP each country's
+  // row in its own group — never dedupe a country away.
+  // Dedupe merges only within the same country group.
+  const fillGaps = (dst, src) => {
+    ['origin', 'destination', 'scheduled', 'operator'].forEach(k => {
+      if ((!dst[k] || dst[k] === '00:00') && src[k]
+          && src[k] !== '00:00') dst[k] = src[k];
+    });
+    if (dst.delay_minutes == null) {
+      dst.delay_minutes = src.delay_minutes;
     }
+    if (!trainCat(dst) && trainCat(src)) dst.uid = src.uid;
+  };
+  const addFound = s => {
+    found.forEach(f => {
+      if (sameTrain(f, s)) { fillGaps(f, s); fillGaps(s, f); }
+    });
+    // Within-country merge only for true duplicates (same
+    // time or exact route): distinct same-number trains in
+    // one country (several RJ 1588 workings) stay separate.
+    const idx = found.findIndex(f => f.country === s.country
+      && sameTrain(f, s)
+      && ((f.scheduled && f.scheduled === s.scheduled)
+        || (normPlace(f.origin) === normPlace(s.origin)
+          && normPlace(f.destination)
+            === normPlace(s.destination)
+          && normPlace(f.origin))));
+    if (idx < 0) { found.push(s); return; }
     const cur = found[idx];
     const rich = richness(s) > richness(cur) ? s : cur;
-    const poor = rich === s ? cur : s;
-    ['origin', 'destination', 'scheduled', 'operator'].forEach(k => {
-      if ((!rich[k] || rich[k] === '00:00') && poor[k]
-          && poor[k] !== '00:00') rich[k] = poor[k];
-    });
-    if (rich.delay_minutes == null) {
-      rich.delay_minutes = poor.delay_minutes;
-    }
+    fillGaps(rich, rich === s ? cur : s);
     found[idx] = rich;
+  };
+  let countryFilter = 'all';
+  const expanded = new Set();
+  const GROUP_ORDER = ['it', 'at', 'be', 'fr', 'es', 'ch', 'uk', 'de'];
+  const catWeight = s => ({RJ: 0, RJX: 0, NJ: 0, EN: 0, EC: 0,
+    ICE: 0, TGV: 0, AVE: 0, IC: 1, IR: 1, FR: 1}[trainCat(s)] ?? 2);
+  const rankInCountry = s => {
+    const exact = (s.uid || '').toUpperCase()
+      === number.toUpperCase() ? 0
+      : trainNum(s) === number.split(' ').pop()
+        .replace(/^0+(?=\d)/, '') ? 1 : 2;
+    // Running now: departed within the last 6h (scheduled
+    // origin time) ranks ahead of later/earlier trains.
+    let running = 2;
+    const m = /^(\d{2}):(\d{2})$/.exec(s.scheduled || '');
+    if (m) {
+      const now = new Date();
+      const mins = (+m[1]) * 60 + (+m[2]);
+      const nowMins = now.getHours() * 60 + now.getMinutes();
+      running = mins <= nowMins && nowMins - mins <= 360 ? 0
+        : mins > nowMins ? 1 : 2;
+    }
+    return [exact, running, catWeight(s), s.scheduled || '99:99'];
   };
   const render = () => {
     if (stale() || !found.length) return;
+    const groups = new Map();
+    found.forEach(s => {
+      if (!groups.has(s.country)) groups.set(s.country, []);
+      groups.get(s.country).push(s);
+    });
+    groups.forEach(list => list.sort((a, b) => {
+      const ra = rankInCountry(a), rb = rankInCountry(b);
+      for (let i = 0; i < ra.length; i++) {
+        if (ra[i] < rb[i]) return -1;
+        if (ra[i] > rb[i]) return 1;
+      }
+      return 0;
+    }));
+    const present = GROUP_ORDER.filter(c => groups.has(c))
+      .concat([...groups.keys()].filter(c => !GROUP_ORDER.includes(c)));
+    if (countryFilter !== 'all' && !groups.has(countryFilter)) {
+      countryFilter = 'all';
+    }
     box.innerHTML = '';
-    found.slice(0, 10).forEach(s => {
-      const el = document.createElement('div');
-      el.innerHTML = '<strong></strong> ';
-      el.querySelector('strong').textContent = s.uid || number;
-      const route = s.origin && s.destination
-        ? s.origin + ' → ' + s.destination
-        : s.destination ? '→ ' + s.destination
-        : s.origin ? 'from ' + s.origin : '';
-      el.appendChild(document.createTextNode(
-        (s.scheduled && s.scheduled !== '00:00'
-          ? s.scheduled + ' ' : '') + route
-        + ' (' + (COUNTRY_NAMES[s.country] || s.country) + ')'
-        + (s.cancelled ? ' · Cancelled'
-           : s.delay_minutes != null
-             ? ' · ' + delayLabel(s.delay_minutes) : '')));
-      el.addEventListener('click', () => trackTrain(s.service_id, null,
-        hintFromBoardService(s, 'departure', s.origin || '')));
-      attachPrefetch(el, () => {
-        prefetchRoute(s.country, s.service_id, false);
-        prefetchNearby(s.country, s.service_id);
+    if (present.length > 1) {
+      const chips = document.createElement('div');
+      chips.className = 'search-chips';
+      ['all'].concat(present).forEach(c => {
+        const chip = document.createElement('button');
+        chip.type = 'button';
+        chip.className = 'search-chip'
+          + (countryFilter === c ? ' active' : '');
+        chip.dataset.country = c;
+        chip.textContent = c === 'all'
+          ? 'All (' + found.length + ')'
+          : (COUNTRY_NAMES[c] || c) + ' (' + groups.get(c).length + ')';
+        chip.addEventListener('click', () => {
+          countryFilter = c;
+          render();
+        });
+        chips.appendChild(chip);
       });
-      box.appendChild(el);
+      box.appendChild(chips);
+    }
+    present.forEach(country => {
+      if (countryFilter !== 'all' && countryFilter !== country) return;
+      const list = groups.get(country);
+      const head = document.createElement('div');
+      head.className = 'search-group-head';
+      head.dataset.country = country;
+      head.textContent = (COUNTRY_NAMES[country] || country)
+        + ' (' + list.length + ')';
+      box.appendChild(head);
+      const cap = expanded.has(country) ? list.length : 5;
+      list.slice(0, cap).forEach(s => {
+        const el = document.createElement('div');
+        el.className = 'search-train';
+        el.dataset.country = country;
+        el.innerHTML = '<strong></strong> ';
+        el.querySelector('strong').textContent = s.uid || number;
+        const route = s.origin && s.destination
+          ? s.origin + ' → ' + s.destination
+          : s.destination ? '→ ' + s.destination
+          : s.origin ? 'from ' + s.origin : '';
+        el.appendChild(document.createTextNode(
+          (s.scheduled && s.scheduled !== '00:00'
+            ? s.scheduled + ' ' : '') + route
+          + (s.cancelled ? ' · Cancelled'
+             : s.delay_minutes != null
+               ? ' · ' + delayLabel(s.delay_minutes) : '')));
+        el.addEventListener('click', () => trackTrain(s.service_id, null,
+          hintFromBoardService(s, 'departure', s.origin || '')));
+        attachPrefetch(el, () => {
+          const pc = countryFromServiceId(s.service_id);
+          prefetchRoute(pc, s.service_id, false);
+          prefetchNearby(pc, s.service_id);
+        });
+        box.appendChild(el);
+      });
+      if (list.length > cap) {
+        const more = document.createElement('div');
+        more.className = 'search-more';
+        more.dataset.country = country;
+        more.textContent = 'Show ' + (list.length - cap)
+          + ' more ' + (COUNTRY_NAMES[country] || country) + ' trains';
+        more.addEventListener('click', () => {
+          expanded.add(country);
+          render();
+        });
+        box.appendChild(more);
+      }
     });
   };
   await Promise.all(order.map(country =>
@@ -5732,9 +5854,13 @@ async function computeStationLinesInner(country, key, name, depsBoard,
   };
   // First frame from whatever is already on hand, else board
   // spines instantly (dots load is session-cached ~18KB).
+  // If dots were not loaded yet (or a previous dots fetch
+  // failed), retry and recompute spines whenever they land —
+  // even if some routes are already on hand (Ancona live:
+  // spines never drew because dots had failed once).
   if (routeByKey.size || spineLines.length) applyPartial(false);
-  else loadStationDots().then(() => {
-    if (!routeByKey.size && selectedHere()) {
+  if (!spineLines.length) loadStationDots().then(() => {
+    if (selectedHere() || prefetch) {
       spineLines = boardSpineLines(country, key, hub.name,
         depsBoard, arrsBoard);
       if (spineLines.length) applyPartial(false);
@@ -5792,9 +5918,25 @@ async function computeStationLinesInner(country, key, name, depsBoard,
     clearInterval(statusTimer);
   }
   if (!prefetch && seq !== stationLinesSeq) return;
+  // Last chance for board spines before the final frame: if
+  // dots still had not landed, one bounded retry so a final
+  // hub-only graph is never presented without spines/status.
+  if (!spineLines.length) {
+    await Promise.race([
+      loadStationDots().catch(() => []),
+      new Promise(r => setTimeout(r, 3000))]);
+    spineLines = boardSpineLines(country, key, hub.name,
+      depsBoard, arrsBoard);
+  }
   const finalObj = applyPartial(true);
   if (selectedHere()) {
-    setDiagramStatus(finalObj && finalObj.stubFallback
+    let finalNodes = 0;
+    try {
+      finalNodes = stationGraphForTierOn(finalObj, LOD_DEFAULT_TIER)
+        .graph.nodes.length;
+    } catch (e) { /* status below still explains */ }
+    setDiagramStatus(finalObj && (finalObj.stubFallback
+        || finalNodes <= 2)
       ? 'Route details unavailable just now — showing '
         + 'destinations from the board.'
       : '');
@@ -6739,25 +6881,41 @@ let stationDotsPromise = null;
 let otherStationLayer = null;
 let otherDotsTimer = null;
 function loadStationDots() {
-  if (stationDotsData) return Promise.resolve(stationDotsData);
+  if (stationDotsData && stationDotsData.length) {
+    return Promise.resolve(stationDotsData);
+  }
   if (stationDotsPromise) return stationDotsPromise;
   try {
     const cached = sessionStorage.getItem('stationDotsV2');
     if (cached) {
-      stationDotsData = JSON.parse(cached);
-      return Promise.resolve(stationDotsData);
+      const parsed = JSON.parse(cached);
+      if (Array.isArray(parsed) && parsed.length) {
+        stationDotsData = parsed;
+        return Promise.resolve(stationDotsData);
+      }
     }
   } catch (e) { /* ignore */ }
+  // A failed/empty dots fetch must NOT poison the session:
+  // Ancona stayed hub-only live because one slow dots call
+  // cached [] in memory forever, so board spines (which need
+  // dot coords) could never draw. Failure clears state so
+  // the next caller retries.
   stationDotsPromise = api('/api/station-dots', 15000)
     .then(r => {
-      stationDotsData = r.stations || [];
+      const stations = (r && r.stations) || [];
+      if (!stations.length) throw new Error('empty station dots');
+      stationDotsData = stations;
       try {
         sessionStorage.setItem('stationDotsV2',
           JSON.stringify(stationDotsData));
       } catch (e) { /* ignore */ }
       return stationDotsData;
     })
-    .catch(() => { stationDotsData = []; return stationDotsData; });
+    .catch(() => {
+      stationDotsData = null;
+      stationDotsPromise = null;
+      return [];
+    });
   return stationDotsPromise;
 }
 // Importance 1 (major terminus) .. 5 (local). Every zoom step

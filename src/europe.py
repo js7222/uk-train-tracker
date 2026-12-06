@@ -365,6 +365,12 @@ IT_FALLBACK = [
     {"stationName": "Verona Porta Nuova", "stationId": "S00616"},
     {"stationName": "Genova Piazza Principe", "stationId": "S00820"},
     {"stationName": "Bari Centrale", "stationId": "S01111"},
+    {"stationName": "Reggio di Calabria Centrale",
+     "stationId": "S11781"},
+    {"stationName": "Trieste Centrale", "stationId": "S03317"},
+    {"stationName": "Treviso Centrale", "stationId": "S02712"},
+    {"stationName": "Venezia Mestre", "stationId": "S02589"},
+    {"stationName": "Ancona", "stationId": "S07113"},
 ]
 
 _SAN_TOKENS = {"san", "santa", "santo", "sant", "s"}
@@ -957,6 +963,31 @@ class ItalyProvider:
                 "scheduled": sched,
                 "delay_minutes": None, "cancelled": False,
             })
+        # Enrich blanks from the route itself (cached andamento):
+        # cercaNumeroTreno often returns only origin code + date
+        # (1588: IT:S11781:1588 blank origin/destination/time),
+        # which buried the Italian result under Austria's richer
+        # IC 1588 row for the same train (James, 6 Dec 2026).
+        for row in out:
+            if row["origin"] and row["destination"] \
+                    and row["scheduled"]:
+                continue
+            try:
+                details = self.get_service_details(row["service_id"])
+            except Exception:  # noqa: BLE001 — keep the bare row
+                continue
+            if not isinstance(details, dict):
+                continue
+            row["origin"] = row["origin"] or details.get("origin") or ""
+            row["destination"] = row["destination"] \
+                or details.get("destination") or ""
+            if not row["scheduled"] \
+                    and details.get("scheduled") != "00:00":
+                row["scheduled"] = details.get("scheduled") or ""
+            points = details.get("calling_points") or []
+            if points and row["delay_minutes"] is None:
+                row["delay_minutes"] = points[0].get("delay_minutes")
+            row["cancelled"] = bool(details.get("cancelled"))
         return out
 
     def get_service_details(self, service_id: str,

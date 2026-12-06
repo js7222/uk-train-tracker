@@ -492,13 +492,39 @@ class AustriaProvider:
             sid = f"AT:{num}:{date_str}:{origin_id}:{dep_hhmm}"
             if sid in seen:
                 continue
+            # JourneyMatch is worldwide: "1588" returned Romanian,
+            # Swedish, Czech, Spanish and German trains flooding
+            # the Austria results (James, 6 Dec 2026). Keep only
+            # trains touching Austria/Italy/Switzerland (UIC extId
+            # prefixes 81/83/85); a train wholly in Italy or
+            # Switzerland is grouped under that country (IC 1588
+            # Reggio->Milano is Italian, S 1588 Thusis->Chur
+            # Swiss), cross-border via Austria stays Austrian.
+            dest_id = fields.get("LS") or ""
+            prefixes = {str(origin_id)[:2], str(dest_id)[:2]}
+            if not prefixes & {"81", "83", "85"}:
+                continue
+            if prefixes == {"83"}:
+                group_country = "it"
+            elif prefixes == {"85"}:
+                group_country = "ch"
+            elif "81" in prefixes:
+                group_country = "at"
+            elif "83" in prefixes:
+                # Cross-border out of Italy (RJ 84 Venezia->
+                # München): ÖBB row grouped Austria; the Italian
+                # provider's own enriched row shows under Italy.
+                group_country = "at"
+            elif "85" in prefixes:
+                group_country = "ch"
+            else:
+                continue
             seen.add(sid)
             origin_loc = loc_by_id.get(origin_id) or {}
-            dest_id = fields.get("LS") or ""
             dest_loc = loc_by_id.get(dest_id) or {}
             out.append({
                 "service_id": sid, "uid": _uid(prod) or query,
-                "country": "at", "operator": "ÖBB",
+                "country": group_country, "operator": "ÖBB",
                 "origin": _clean_name(origin_loc.get("name") or "")
                 or _known_names.get(origin_id) or "",
                 "destination": _clean_name(dest_loc.get("name") or "")
