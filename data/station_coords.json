@@ -55,6 +55,62 @@
     47.81108,
     16.233656
   ],
+  "ch:arth-goldau": [
+    47.049035,
+    8.549436
+  ],
+  "ch:basel sbb": [
+    47.5474,
+    7.58956
+  ],
+  "ch:bellinzona": [
+    46.195425,
+    9.029509
+  ],
+  "ch:bern": [
+    46.948831,
+    7.439129
+  ],
+  "ch:chiasso": [
+    45.83217,
+    9.031446
+  ],
+  "ch:genève": [
+    46.210212,
+    6.142455
+  ],
+  "ch:lausanne": [
+    46.516793,
+    6.629091
+  ],
+  "ch:lugano": [
+    46.005502,
+    8.946996
+  ],
+  "ch:luzern": [
+    47.050176,
+    8.31018
+  ],
+  "ch:st. gallen": [
+    47.423177,
+    9.369896
+  ],
+  "ch:winterthur": [
+    47.500333,
+    8.723818
+  ],
+  "ch:zuerich hb": [
+    47.37817,
+    8.54019
+  ],
+  "ch:zug": [
+    47.173693,
+    8.515046
+  ],
+  "ch:zürich hb": [
+    47.378176,
+    8.540212
+  ],
   "de:munchen hbf": [
     48.139851,
     11.55477
@@ -75,6 +131,10 @@
     41.3798632,
     2.14101688
   ],
+  "es:barcelone-sants": [
+    41.378961,
+    2.139834
+  ],
   "es:bilbao intermod abando indalecio prieto": [
     43.2601304,
     -2.9285592
@@ -83,9 +143,13 @@
     39.061553,
     -3.604213
   ],
+  "es:figueres-vilafant": [
+    42.264581,
+    2.943028
+  ],
   "es:girona": [
-    41.9793629,
-    2.81693689
+    41.979371,
+    2.816957
   ],
   "es:m laga mar a zambrano": [
     36.7113388,
@@ -118,6 +182,86 @@
   "es:zaragoza delicias": [
     41.6586576,
     -0.9112693
+  ],
+  "fr:antibes": [
+    43.585971,
+    7.119913
+  ],
+  "fr:béziers": [
+    43.336295,
+    3.218895
+  ],
+  "fr:cannes": [
+    43.553908,
+    7.019711
+  ],
+  "fr:chambéry - challes-les-eaux": [
+    45.571302,
+    5.919547
+  ],
+  "fr:dijon": [
+    47.323411,
+    5.027256
+  ],
+  "fr:les arcs - draguignan": [
+    43.455725,
+    6.482424
+  ],
+  "fr:lyon part dieu": [
+    45.760596,
+    4.859409
+  ],
+  "fr:lyon perrache": [
+    45.748508,
+    4.825777
+  ],
+  "fr:marseille saint-charles": [
+    43.302666,
+    5.380407
+  ],
+  "fr:modane": [
+    45.193555,
+    6.659139
+  ],
+  "fr:montpellier sud de france": [
+    43.595146,
+    3.924009
+  ],
+  "fr:mulhouse": [
+    47.742691,
+    7.34316
+  ],
+  "fr:narbonne": [
+    43.190618,
+    3.005667
+  ],
+  "fr:nice-ville": [
+    43.704556,
+    7.261904
+  ],
+  "fr:nîmes pont du gard": [
+    43.816809,
+    4.507678
+  ],
+  "fr:paris gare de lyon": [
+    48.844945,
+    2.373481
+  ],
+  "fr:perpignan": [
+    42.696096,
+    2.879355
+  ],
+  "fr:saint-jean-de-maurienne arvan": [
+    45.277542,
+    6.354716
+  ],
+  "fr:toulon": [
+    43.128353,
+    5.929404
+  ],
+  "fr:valence tgv rhône-alpes sud": [
+    44.991907,
+    4.978652
   ],
   "it:agropoli castellabate": [
     40.3516086,
@@ -308,8 +452,8 @@
     9.1593019
   ],
   "it:milano porta garibaldi": [
-    45.4845605,
-    9.1873439
+    45.484916,
+    9.187694
   ],
   "it:milano rogoredo": [
     45.4335948,
@@ -346,6 +490,10 @@
   "it:orvieto": [
     42.7239959,
     12.1266901
+  ],
+  "it:oulx cesana claviere sestriere": [
+    45.038795,
+    6.831431
   ],
   "it:padova": [
     45.417828,
@@ -514,6 +662,10 @@
   "it:trieste airport": [
     45.81743,
     13.485537
+  ],
+  "it:turin porta susa": [
+    45.074118,
+    7.666675
   ],
   "it:udine": [
     46.0559274,

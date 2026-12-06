@@ -20,9 +20,9 @@ app runs in demo mode with clearly labelled generated data.
   GET  /api/departures?station=HRH&to=VIC&rows=10
   GET  /api/arrivals?station=HRH&rows=10
   GET  /api/service?serviceId=...
-  GET  /api/route?country=uk|it|be|de|at|es&serviceId=...
+  GET  /api/route?country=uk|it|be|de|at|es|fr|ch&serviceId=...
          -> route polyline + live/estimated train position for the map
-  GET  /api/nearby?country=uk|it|be|de|at|es&serviceId=...
+  GET  /api/nearby?country=uk|it|be|de|at|es|fr|ch&serviceId=...
          -> the tracked route + up to 8 other trains in both
             directions, classified by shared stations, each with
             "match" (same-route/nearby) and "direction" fields
@@ -250,7 +250,8 @@ def _europe_board(country: str, station: str, kind: str, rows: int,
         provider = europe.get_provider(country)
         when = _parse_at(at, {"it": "Europe/Rome", "be": "Europe/Brussels",
                               "de": "Europe/Berlin", "at": "Europe/Vienna",
-                              "es": "Europe/Madrid"}.get(provider.country, "Europe/Rome"))
+                              "es": "Europe/Madrid", "fr": "Europe/Paris",
+                              "ch": "Europe/Zurich"}.get(provider.country, "Europe/Rome"))
         board = provider.get_board(station, kind=kind, rows=rows, when=when,
                                    recent_cap=recent)
     except ValueError as exc:
@@ -308,14 +309,16 @@ def route_endpoint(country: str = Query("uk"),
                    serviceId: str = Query(..., min_length=1),
                    at: str | None = Query(None)):
     country = (country or "").strip().lower()
-    if country not in ("uk", "it", "be", "de", "at", "es"):
+    if country not in ("uk", "it", "be", "de", "at", "es", "fr", "ch"):
         return JSONResponse(
-            {"error": f"Unknown country: {country!r} (use uk, it, be, de, at or es)"},
+            {"error": f"Unknown country: {country!r} (use uk, it, be, de, at, es, fr or ch)"},
             status_code=400)
     try:
         when = _parse_at(at, {"uk": "Europe/London", "it": "Europe/Rome",
                               "be": "Europe/Brussels", "de": "Europe/Berlin",
-                              "at": "Europe/Vienna", "es": "Europe/Madrid"}[country])
+                              "at": "Europe/Vienna", "es": "Europe/Madrid",
+                              "fr": "Europe/Paris",
+                              "ch": "Europe/Zurich"}[country])
         at_ts = int(when.timestamp()) if when is not None else None
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -342,14 +345,16 @@ def nearby_endpoint(country: str = Query("uk"),
     is a 502; other trains failing individually are just skipped,
     so "others" may be empty."""
     country = (country or "").strip().lower()
-    if country not in ("uk", "it", "be", "de", "at", "es"):
+    if country not in ("uk", "it", "be", "de", "at", "es", "fr", "ch"):
         return JSONResponse(
-            {"error": f"Unknown country: {country!r} (use uk, it, be, de, at or es)"},
+            {"error": f"Unknown country: {country!r} (use uk, it, be, de, at, es, fr or ch)"},
             status_code=400)
     try:
         when = _parse_at(at, {"uk": "Europe/London", "it": "Europe/Rome",
                               "be": "Europe/Brussels", "de": "Europe/Berlin",
-                              "at": "Europe/Vienna", "es": "Europe/Madrid"}[country])
+                              "at": "Europe/Vienna", "es": "Europe/Madrid",
+                              "fr": "Europe/Paris",
+                              "ch": "Europe/Zurich"}[country])
         at_ts = int(when.timestamp()) if when is not None else None
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -956,7 +961,8 @@ function showPane(name, btn) {
 // the data itself. Service ids carry a prefix (IT:/BE./BE:/DE:,
 // DEMO-); Darwin ids carry none, so an unprefixed id is UK.
 const COUNTRY_NAMES = {uk: 'UK', it: 'Italy', be: 'Belgium', de: 'Germany',
-  at: 'Austria', es: 'Spain'};
+  at: 'Austria', es: 'Spain', fr: 'France',
+  ch: 'Switzerland'};
 function countryFromServiceId(id) {
   if (!id) return null;
   if (id.indexOf('IT:') === 0) return 'it';
@@ -964,6 +970,8 @@ function countryFromServiceId(id) {
   if (id.indexOf('DE:') === 0) return 'de';
   if (id.indexOf('AT:') === 0) return 'at';
   if (id.indexOf('ES:') === 0) return 'es';
+  if (id.indexOf('FR:') === 0) return 'fr';
+  if (id.indexOf('CH:') === 0) return 'ch';
   return 'uk';
 }
 function countryFromStationKey(key) {
@@ -1535,6 +1543,24 @@ function parseTrackSearch(raw) {
   const tokens = q.split(' ');
   const isTrainToken = t => /^(?:[A-Za-z]{1,4})?\d{1,6}[A-Za-z]?$/.test(t)
     || /^\d[A-Za-z]\d{2}$/.test(t);  // UK headcode shape, e.g. 1A23
+  // Category prefix as its own word: "RJ 84", "EC 36 Venezia",
+  // "AVE 03303", "IC 3120", "TGV 6609 Paris". Without this the
+  // category word was treated as a station query and "RJ 84"
+  // failed with "No station match" (live, 6 Dec 2026).
+  const CATEGORIES = ['RJ', 'EC', 'NJ', 'EN', 'IC', 'ICE', 'AVE',
+    'AVLO', 'AVANT', 'TGV', 'TER', 'REX', 'IR', 'RE', 'S', 'FR',
+    'LYRIA', 'OUIGO', 'INTERCITES'];
+  for (let i = 0; i + 1 < tokens.length; i++) {
+    if (CATEGORIES.includes(tokens[i].toUpperCase())
+        && /^\d{1,6}[A-Za-z]?$/.test(tokens[i + 1])) {
+      const number = tokens[i].toUpperCase() + ' '
+        + tokens[i + 1].toUpperCase();
+      const stationQuery = tokens
+        .filter((_, j) => j !== i && j !== i + 1).join(' ');
+      return {kind: 'train', query: q, number: number,
+              stationQuery: stationQuery};
+    }
+  }
   const trainIdx = tokens.findIndex(isTrainToken);
   if (trainIdx < 0) return {kind: 'station', query: q, stationQuery: q};
   const number = tokens[trainIdx].toUpperCase();
@@ -1578,6 +1604,10 @@ async function fetchStationSearchResults(q) {
     one('/api/europe/stations?country=at&q=' + encodeURIComponent(q), 'at',
         s => ({name: s.stationName, code: s.stationId})),
     one('/api/europe/stations?country=es&q=' + encodeURIComponent(q), 'es',
+        s => ({name: s.stationName, code: s.stationId})),
+    one('/api/europe/stations?country=fr&q=' + encodeURIComponent(q), 'fr',
+        s => ({name: s.stationName, code: s.stationId})),
+    one('/api/europe/stations?country=ch&q=' + encodeURIComponent(q), 'ch',
         s => ({name: s.stationName, code: s.stationId})),
   ]);
   // Exact/prefix name matches first across the merged list, so
@@ -1710,18 +1740,24 @@ async function searchTrainNumber(number, station, seq) {
   const render = (deps, arrs, final) => {
     if (stale()) return true;
     const needle = number.toLowerCase();
+    // "RJ 84" must also match boards whose uid is the bare number
+    // (Italy "84") — and rank the category-exact uid first.
+    const numPart = needle.split(' ').pop().replace(/^0+(?=\d)/, '');
     const seen = new Set();
     const matches = [];
     const add = (board, kind) => {
       (board && board.services || []).forEach(s => {
         const uid = String(s.uid || '').toLowerCase();
         const id = String(s.service_id || '').toLowerCase();
-        if (uid.indexOf(needle) < 0 && id.indexOf(needle) < 0) return;
+        const uidNum = uid.split(' ').pop().replace(/^0+(?=\d)/, '');
+        if (uid.indexOf(needle) < 0 && id.indexOf(needle) < 0
+            && uidNum !== numPart) return;
         const key = serviceKey(s.service_id);
         if (seen.has(key)) return;
         seen.add(key);
         matches.push({service: s, kind: kind,
-          exact: uid === needle ? 0 : uid.indexOf(needle) === 0 ? 1 : 2});
+          exact: uid === needle ? 0 : uidNum === numPart ? 1
+            : uid.indexOf(needle) === 0 ? 2 : 3});
       });
     };
     add(deps, 'departure');
@@ -1759,13 +1795,14 @@ async function searchTrainNumber(number, station, seq) {
   // slice misses it entirely. Today first, then yesterday
   // (overnight trains); only offered if the route really calls
   // at this station.
+  const bareNumber = number.split(' ').pop();
   const italyFallback = async () => {
     if (country !== 'it' || !/^S\d+$/.test(station.key)
-        || !/^\d+$/.test(number)) return false;
+        || !/^\d+$/.test(bareNumber)) return false;
     const midnight = startOfZonedDayMs(
       replay ? replay.atMs : Date.now(), 'Europe/Rome');
     for (const ts of [midnight, midnight - 86400000]) {
-      const id = 'IT:' + station.key + ':' + number + ':' + ts;
+      const id = 'IT:' + station.key + ':' + bareNumber + ':' + ts;
       try {
         const r = await fetchRoute('it', id, replayAtParam());
         if (stale()) return true;
@@ -1792,13 +1829,13 @@ async function searchTrainNumber(number, station, seq) {
   const AT_KNOWN_IT_STATIONS = {S02593: '8300094', S02589: '8300093'};
   const austriaFallback = async () => {
     if (country !== 'it' || !AT_KNOWN_IT_STATIONS[station.key]
-        || !/^\d+$/.test(number)) return false;
+        || !/^\d+$/.test(bareNumber)) return false;
     try {
       const board = await fetchBoard('at',
         AT_KNOWN_IT_STATIONS[station.key], 'departure', 50, 30);
       if (stale()) return true;
       const hit = (board.services || []).find(s =>
-        String(s.uid || '').split(' ').pop() === number);
+        String(s.uid || '').split(' ').pop() === bareNumber);
       if (!hit) return false;
       box.innerHTML = '';
       const el = document.createElement('div');
@@ -2044,7 +2081,8 @@ function othersClockMs() {
 // time, matching its station times), otherwise the user's own.
 const REPLAY_TIMEZONES = {uk: 'Europe/London', it: 'Europe/Rome',
   be: 'Europe/Brussels', de: 'Europe/Berlin', at: 'Europe/Vienna',
-  es: 'Europe/Madrid'};
+  es: 'Europe/Madrid', fr: 'Europe/Paris',
+  ch: 'Europe/Zurich'};
 function replayTimeZone() {
   const country = trackMode === 'station'
     ? (trackSelected && trackSelected.country)
@@ -4023,6 +4061,14 @@ function trackLabel(country, serviceId) {
     const m = /^ES:(\d{4,5})/.exec(serviceId);
     if (m) return m[1];
   }
+  if (country === 'fr') {
+    const parts = serviceId.split(':');
+    if (parts.length === 3) return parts[1];
+  }
+  if (country === 'ch') {
+    const parts = serviceId.split(':');
+    if (parts.length >= 3) return parts[2];
+  }
   return serviceId;
 }
 // Create the Leaflet map once; shared by the tracked-train view
@@ -5288,7 +5334,7 @@ async function showStationDetails(country, station, nameArg, force) {
 // (retaining any station for the toggle), a station alone opens
 // Station view. history.replaceState avoids history spam.
 const HASH_PANES = ['live', 'service', 'history', 'it', 'be', 'de', 'track'];
-const HASH_COUNTRIES = ['uk', 'it', 'be', 'de', 'at', 'es'];
+const HASH_COUNTRIES = ['uk', 'it', 'be', 'de', 'at', 'es', 'fr', 'ch'];
 function updateHash() {
   if (!hashReady) return;
   try {

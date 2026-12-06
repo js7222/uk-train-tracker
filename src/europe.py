@@ -9,6 +9,11 @@ Providers (all no account / no key):
        6 Dec 2026; full cross-border journeys incl. Italian legs
   es — Renfe official open data GTFS + GTFS-RT JSON (src/spain.py),
        CC BY 4.0, verified live 6 Dec 2026; Renfe only
+  fr — SNCF open data GTFS static + SIRI Lite ET (src/france.py),
+       ODbL, verified live 6 Dec 2026; SNCF only (no Eurostar /
+       Frecciarossa / Renfe AVE / most Transilien)
+  ch — transport.opendata.ch + search.ch (src/switzerland.py),
+       keyless, verified live 6 Dec 2026; SBB + private railways
 
 Common model — no provider-specific field names leak past this file.
 A service is:
@@ -32,7 +37,7 @@ A board is:
 
 Timezones: every epoch / ISO time is converted to the station's local
 time (Europe/Rome, Europe/Brussels, Europe/Berlin, Europe/Vienna,
-Europe/Madrid) for scheduled and expected. ``delay_minutes`` is the
+Europe/Madrid, Europe/Paris, Europe/Zurich) for scheduled and expected. ``delay_minutes`` is the
 single source of truth for lateness: expected is derived from
 scheduled + delay_minutes, never copied from a provider's own
 "expected" string. Services also carry ``scheduled_date`` (ISO date
@@ -1204,7 +1209,9 @@ class GermanyProvider:
 
 
 from src.austria import AustriaProvider
+from src.france import FranceProvider
 from src.spain import SpainProvider
+from src.switzerland import SwitzerlandProvider
 
 PROVIDERS = {
     "it": ItalyProvider(),
@@ -1213,17 +1220,21 @@ PROVIDERS = {
     "at": AustriaProvider(),
     # SpainProvider holds timetable state: instantiate once.
     "es": SpainProvider(),
+    # FranceProvider likewise (windowed GTFS in memory).
+    "fr": FranceProvider(),
+    "ch": SwitzerlandProvider(),
 }
 
 COUNTRY_NAMES = {"it": "Italy", "be": "Belgium", "de": "Germany",
-                 "at": "Austria", "es": "Spain"}
+                 "at": "Austria", "es": "Spain", "fr": "France",
+                 "ch": "Switzerland"}
 
 
 def get_provider(country: str):
     provider = PROVIDERS.get((country or "").strip().lower())
     if provider is None:
         raise ValueError(
-            f"Unknown country: {country!r} (use it, be, de, at or es)")
+            f"Unknown country: {country!r} (use it, be, de, at, es, fr or ch)")
     return provider
 
 

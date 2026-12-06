@@ -32,7 +32,7 @@ from src import darwin, europe
 from src.cache import TTLCache
 from src.geo import geocode_station
 
-COUNTRIES = {"uk", "it", "be", "de", "at", "es"}
+COUNTRIES = {"uk", "it", "be", "de", "at", "es", "fr", "ch"}
 TZ = {
     "uk": ZoneInfo("Europe/London"),
     "it": ZoneInfo("Europe/Rome"),
@@ -40,6 +40,8 @@ TZ = {
     "de": ZoneInfo("Europe/Berlin"),
     "at": ZoneInfo("Europe/Vienna"),
     "es": ZoneInfo("Europe/Madrid"),
+    "fr": ZoneInfo("Europe/Paris"),
+    "ch": ZoneInfo("Europe/Zurich"),
 }
 AT_STATION_WINDOW = 120  # seconds either side of a point's expected time
 MAX_OTHERS = 8  # total cap on other trains shown on the map / in /api/nearby
@@ -279,12 +281,18 @@ _BORDER_AT_EXTID = {
     "brennero brenner": "8398301", "tarvisio boscoverde": "8303915",
     "villach hbf": "8100147", "villach": "8100147",
 }
-_BORDER_NOTE_ONLY = {
-    # Border endpoints with no provider on the other side yet:
-    # label the truncation honestly instead of implying terminus.
-    "chiasso": "continues into Switzerland (Swiss leg not shown)",
-    "domodossola": "continues into Switzerland (Swiss leg not shown)",
+_BORDER_CH_ID = {
+    # ViaggiaTreno truncates ECs at the Swiss border; Swiss data
+    # starts at Como/Domodossola. Ids verified live 6 Dec 2026
+    # (transport.opendata.ch): Chiasso 8505307, Domodossola
+    # 8301003 (Italian UIC in Swiss data).
+    "chiasso": "8505307",
+    "domodossola": "8301003",
 }
+# French border endpoints a ViaggiaTreno TGV leg may end at;
+# resolved to SNCF UIC ids through France station search.
+_BORDER_FR_NAMES = {"modane", "bardonecchia", "ventimiglia",
+                    "vintimille", "menton"}
 _IT_ORIGIN_SCODES = {
     # Only codes verified against live data; anything else is
     # resolved through Italy station search at stitch time.
@@ -308,8 +316,16 @@ def _point_country(point: dict, default: str) -> str:
         return "at" if code.startswith("81") else "it"
     if re.fullmatch(r"(11|12|13)\d{5}", code):
         return "at"
-    if re.fullmatch(r"87\d{3}", code):
+    if re.fullmatch(r"87\d{6}", code):
         return "fr"
+    if re.fullmatch(r"85\d{6}", code):
+        return "ch"
+    if re.fullmatch(r"88\d{6}", code):
+        return "be"
+    if re.fullmatch(r"83\d{6}", code):
+        return "it"
+    if re.fullmatch(r"71\d{6}", code):
+        return "es"
     if re.fullmatch(r"\d{5}", code):
         return "es"
     if re.fullmatch(r"80\d{5}", code):
@@ -325,8 +341,27 @@ def _merge_calling_points(primary: list[dict], extra: list[dict]) -> list[dict]:
     (BRENNERO vs Brennero/Brenner), so border aliases fold too."""
     def key(point: dict) -> str:
         name = _norm_name(str(point.get("name") or "").split("/")[0])
-        if name in ("brennero", "brenner"):
-            return "brennero"
+        name = re.sub(r"\b(i|ch|a|d|f)$", "", name).strip()
+        aliases = {
+            "brennero": "brennero", "brenner": "brennero",
+            "domodossola": "domodossola",
+            "como s giovanni": "como san giovanni",
+            "como san giovanni": "como san giovanni",
+            "zurich hb": "zurich hb", "zuerich hb": "zurich hb",
+            "geneve": "geneve", "genf": "geneve", "geneva": "geneve",
+            "bruxelles midi": "bruxelles midi",
+            "brussels south": "bruxelles midi",
+            "brussel zuid": "bruxelles midi",
+            "barcelone sants": "barcelona sants",
+            "barcelona sants": "barcelona sants",
+            "ventimiglia": "ventimiglia", "vintimille": "ventimiglia",
+            "wien hbf": "wien hbf", "vienna hbf": "wien hbf",
+            "munchen hbf": "munchen hbf", "munich hbf": "munchen hbf",
+            "milano porta garibaldi": "milano porta garibaldi",
+            "milan porta garibaldi": "milano porta garibaldi",
+        }
+        if name in aliases:
+            return aliases[name]
         # ViaggiaTreno abbreviates: "Venezia S.lucia" is Scotty's
         # "Venezia Santa Lucia".
         name = re.sub(r"\bs lucia\b", "santa lucia", name)
@@ -356,113 +391,322 @@ def _merge_calling_points(primary: list[dict], extra: list[dict]) -> list[dict]:
     return points
 
 
+def _service_number_date(country: str, service_id: str,
+                         details: dict) -> tuple[str, str]:
+    """(train number, yyyymmdd service date) from a service id,
+    falling back to the first calling point / uid digits."""
+    parts = str(service_id).split(":")
+    number, date = "", ""
+    if country == "it" and len(parts) == 4:
+        number = parts[2]
+        try:
+            date = datetime.fromtimestamp(
+                int(parts[3]) / 1000, TZ["it"]).strftime("%Y%m%d")
+        except (ValueError, OverflowError, OSError):
+            pass
+    elif country == "at" and len(parts) == 5:
+        number, date = parts[1], parts[2]
+    elif country == "fr" and len(parts) == 3:
+        number, date = parts[1], parts[2]
+    elif country == "ch" and len(parts) >= 3:
+        date, number = parts[1], parts[2]
+    elif country == "be":
+        m = re.search(r"(\d{2,6})\s*$", str(details.get("uid") or ""))
+        number = m.group(1) if m else ""
+    if not number:
+        m = re.search(r"(\d{2,6})\s*$", str(details.get("uid") or ""))
+        number = m.group(1) if m else ""
+    if not date:
+        points = details.get("calling_points") or []
+        first_ts = _ts(points[0].get("scheduled_ts")) if points else None
+        base = datetime.fromtimestamp(first_ts, TZ[country]) \
+            if first_ts else datetime.now(TZ[country])
+        date = base.strftime("%Y%m%d")
+    return number, date
+
+
+def _merged_details(details: dict, primary: list[dict],
+                    extra: list[dict], with_country: str,
+                    number: str, note: str,
+                    uid: str | None = None) -> dict | None:
+    merged = _merge_calling_points(primary, extra)
+    if len(merged) < max(len(primary), len(extra)):
+        return None
+    return {**details,
+            "calling_points": merged,
+            "origin": merged[0]["name"],
+            "destination": merged[-1]["name"],
+            "uid": uid or details.get("uid"),
+            "stitched": {"with": with_country, "number": number},
+            "cross_border_note": note}
+
+
+def _consistent(primary: list[dict], extra: list[dict]) -> bool:
+    """Two legs are the same train only if they share a stop name
+    at a close scheduled time (guards against same-number reverse
+    workings, e.g. constructing a ViaggiaTreno id from the Italian
+    terminus of a Paris->Milano TGV)."""
+    def index(points):
+        out = {}
+        for pt in points:
+            name = _norm_name(str(pt.get("name") or "").split("/")[0])
+            ts = _ts(pt.get("scheduled_ts"))
+            if name and ts:
+                out.setdefault(name, []).append(ts)
+        return out
+    a, b = index(primary), index(extra)
+    for name in set(a) & set(b):
+        if any(abs(x - y) <= 3 * 3600 for x in a[name] for y in b[name]):
+            return True
+    return False
+
+
+def _it_details_for(number: str, date_yyyymmdd: str,
+                    origin_name: str) -> dict | None:
+    """ViaggiaTreno details by number/date/origin-name, or None.
+    Origin resolved via seed codes then Italy search."""
+    name = _norm_name(origin_name)
+    scode = _IT_ORIGIN_SCODES.get(name)
+    if not scode:
+        for hit in europe.get_provider("it").search_stations(origin_name):
+            if _norm_name(hit["stationName"]) == name:
+                scode = hit["stationId"]
+                break
+    if not scode:
+        return None
+    try:
+        day = datetime.strptime(date_yyyymmdd, "%Y%m%d").replace(
+            tzinfo=TZ["it"])
+    except ValueError:
+        return None
+    it_id = f"IT:{scode}:{number}:{int(day.timestamp() * 1000)}"
+    try:
+        return europe.get_provider("it").get_service_details(it_id)
+    except Exception:  # noqa: BLE001 — absent from IT feed
+        return None
+
+
 def _stitch_cross_border(country: str, service_id: str,
                          details: dict) -> dict:
-    """Merge the neighbouring provider's leg into ``details`` when
-    the train crosses the IT/AT border. Best-effort: any failure
-    returns details unchanged (plus a truncation note where the
-    border endpoint is recognised)."""
+    """Merge neighbouring providers' legs into ``details`` for
+    cross-border trains. Best-effort: any failure returns details
+    unchanged (plus an honest truncation note where a border
+    endpoint is recognised but could not be stitched).
+
+    Verified patterns (6 Dec 2026): IT truncates at Brennero
+    (AT leg via Scotty), Chiasso/Domodossola (CH leg via
+    opendata.ch, Swiss data starts Como/Domodossola, Milano leg
+    only in ViaggiaTreno); Scotty/SNCF/Renfe carry full journeys
+    incl. foreign legs, so AT/FR/ES mainly enrich realtime from
+    the neighbouring provider; CH enriches its Italian leg from
+    ViaggiaTreno and Austrian/French legs via Scotty/SNCF."""
     points = details.get("calling_points") or []
     if not points:
         return details
     try:
+        number, date = _service_number_date(country, service_id, details)
+        if not number.isdigit():
+            return details
+        endpoints = [points[0], points[-1]]
+        foreign = {c for c in (_point_country(p, country) for p in points)
+                   if c != country}
+
         if country == "it":
-            parts = str(service_id).split(":")
-            if len(parts) != 4:
-                return details
-            number = parts[2]
-            origin_ts_ms = int(parts[3])
-            date = datetime.fromtimestamp(
-                origin_ts_ms / 1000, TZ["it"]).strftime("%Y%m%d")
-            endpoints = [points[0], points[-1]]
-            border = None
             for point in endpoints:
                 name = _norm_name(str(point.get("name") or ""))
-                if name in _BORDER_NOTE_ONLY:
-                    details = {**details, "cross_border_note":
-                        f"This train {_BORDER_NOTE_ONLY[name]}."}
-                    return details
-                if name in _BORDER_AT_EXTID:
-                    border = (name, point)
-                    break
-            if border is None:
-                return details
-            at = europe.get_provider("at")
-            sched = _ts(border[1].get("scheduled_ts"))
-            approx = None
-            if sched:
+                sched = _ts(point.get("scheduled_ts"))
                 approx = datetime.fromtimestamp(
-                    sched, TZ["at"]).strftime("%H%M")
-            other = at.find_journey(number, date,
-                                    _BORDER_AT_EXTID[border[0]],
-                                    approx_hhmm=approx)
-            if not other or not other.get("calling_points"):
-                details = {**details, "cross_border_note":
-                    "Continues across the border; the Austrian"
-                    " leg could not be loaded."}
-                return details
-            merged = _merge_calling_points(
-                points, other["calling_points"])
-            if len(merged) <= len(points):
-                return details
-            return {**details,
-                    "calling_points": merged,
-                    "origin": merged[0]["name"],
-                    "destination": merged[-1]["name"],
-                    "uid": other.get("uid") or details.get("uid"),
-                    "stitched": {"with": "at", "number": number},
-                    "cross_border_note":
-                        "Cross-border journey stitched from"
-                        " ViaggiaTreno (Italian leg) and ÖBB"
-                        " Scotty (Austrian leg)."}
+                    sched, TZ["at"]).strftime("%H%M") if sched else None
+                if name in _BORDER_AT_EXTID:
+                    other = europe.get_provider("at").find_journey(
+                        number, date, _BORDER_AT_EXTID[name],
+                        approx_hhmm=approx)
+                    if other and other.get("calling_points"):
+                        out = _merged_details(
+                            details, points, other["calling_points"],
+                            "at", number,
+                            "Cross-border journey stitched from"
+                            " ViaggiaTreno (Italian leg) and ÖBB"
+                            " Scotty (Austrian leg).",
+                            uid=other.get("uid"))
+                        if out:
+                            return out
+                    return {**details, "cross_border_note":
+                        "Continues across the border; the Austrian"
+                        " leg could not be loaded."}
+                if name in _BORDER_CH_ID:
+                    other = europe.get_provider("ch").find_journey(
+                        number, date, _BORDER_CH_ID[name],
+                        approx_hhmm=approx)
+                    if other and other.get("calling_points") \
+                            and _consistent(points,
+                                            other["calling_points"]):
+                        out = _merged_details(
+                            details, points, other["calling_points"],
+                            "ch", number,
+                            "Cross-border journey stitched from"
+                            " ViaggiaTreno (Italian leg) and Swiss"
+                            " timetable data (opentransportdata.swiss).",
+                            uid=other.get("uid"))
+                        if out:
+                            return out
+                    return {**details, "cross_border_note":
+                        "Continues into Switzerland; the Swiss"
+                        " leg could not be loaded."}
+                if name in _BORDER_FR_NAMES:
+                    fr = europe.get_provider("fr")
+                    station_id = None
+                    for hit in fr.search_stations(
+                            point.get("name") or ""):
+                        if _norm_name(hit["stationName"]) == name:
+                            station_id = hit["stationId"]
+                            break
+                    other = fr.find_journey(
+                        number, date, station_id,
+                        approx_hhmm=approx) if station_id else None
+                    if other and other.get("calling_points") \
+                            and _consistent(points,
+                                            other["calling_points"]):
+                        out = _merged_details(
+                            details, points, other["calling_points"],
+                            "fr", number,
+                            "Cross-border journey stitched from"
+                            " ViaggiaTreno (Italian leg) and SNCF"
+                            " open data (French leg).",
+                            uid=other.get("uid"))
+                        if out:
+                            return out
+                    return {**details, "cross_border_note":
+                        "Continues into France; the French"
+                        " leg could not be loaded."}
+            return details
+
         if country == "at":
-            # Scotty already carries the full journey; enrich the
-            # Italian leg with ViaggiaTreno realtime when the train
-            # exists there (Nightjets do not — then Scotty stands).
-            italian = [p for p in points
-                       if _point_country(p, "at") == "it"]
-            if not italian:
-                return details
-            parts = str(service_id).split(":")
-            number = parts[1] if len(parts) == 5 else ""
-            if not number.isdigit():
-                return details
-            origin_name = _norm_name(str(points[0].get("name") or ""))
-            scode = _IT_ORIGIN_SCODES.get(origin_name)
-            if not scode:
-                # Resolve via Italy search (cached); exact-ish match.
-                for hit in europe.get_provider("it").search_stations(
-                        points[0].get("name") or ""):
-                    if _norm_name(hit["stationName"]) == origin_name:
-                        scode = hit["stationId"]
-                        break
-            if not scode:
-                return details
-            first_ts = _ts(points[0].get("scheduled_ts"))
-            if first_ts is None:
-                return details
-            day = datetime.fromtimestamp(first_ts, TZ["it"]).replace(
-                hour=0, minute=0, second=0, microsecond=0)
-            it_id = f"IT:{scode}:{number}:{int(day.timestamp() * 1000)}"
-            try:
-                it_details = europe.get_provider("it") \
-                    .get_service_details(it_id)
-            except Exception:  # noqa: BLE001 — NJ absent from IT feed
+            if "it" in foreign:
+                it_details = _it_details_for(
+                    number, date, points[0].get("name") or "")
+                if it_details and _consistent(
+                        it_details.get("calling_points") or [], points):
+                    out = _merged_details(
+                        details,
+                        it_details.get("calling_points") or [], points,
+                        "it", number,
+                        "Cross-border journey stitched from"
+                        " ÖBB Scotty and ViaggiaTreno (Italian leg).")
+                    if out:
+                        return out
                 return {**details, "cross_border_note":
                     "Full cross-border journey from ÖBB Scotty;"
                     " this train does not appear in ViaggiaTreno."}
-            merged = _merge_calling_points(
-                it_details.get("calling_points") or [], points)
-            if len(merged) < len(points):
-                return details
-            return {**details,
-                    "calling_points": merged,
-                    "origin": merged[0]["name"],
-                    "destination": merged[-1]["name"],
-                    "stitched": {"with": "it", "number": number},
-                    "cross_border_note":
-                        "Cross-border journey stitched from"
-                        " ÖBB Scotty and ViaggiaTreno (Italian leg)."}
+            if "ch" in foreign:
+                ch_point = next(p for p in points
+                                if _point_country(p, "at") == "ch")
+                other = europe.get_provider("ch").find_journey(
+                    number, date, ch_point.get("crs") or "")
+                if other and other.get("calling_points") \
+                        and _consistent(points, other["calling_points"]):
+                    out = _merged_details(
+                        details, points, other["calling_points"],
+                        "ch", number,
+                        "Cross-border journey stitched from ÖBB"
+                        " Scotty and Swiss timetable data.")
+                    if out:
+                        return out
+            return details
+
+        if country == "ch":
+            if "it" in foreign:
+                names = {_norm_name(str(p.get("name") or ""))
+                         for p in points}
+                # Gotthard/Simplon ECs: Swiss data starts at
+                # Como/Domodossola, Italian origin is Milano.
+                origin = "Milano Centrale" if names & {
+                    "chiasso", "domodossola", "como s giovanni",
+                    "como san giovanni"} else points[0].get("name") or ""
+                it_details = _it_details_for(number, date, origin)
+                if it_details and _consistent(
+                        it_details.get("calling_points") or [], points):
+                    out = _merged_details(
+                        details,
+                        it_details.get("calling_points") or [], points,
+                        "it", number,
+                        "Cross-border journey stitched from Swiss"
+                        " timetable data and ViaggiaTreno"
+                        " (Italian leg).")
+                    if out:
+                        return out
+                return {**details, "cross_border_note":
+                    "Swiss timetable data starts at the border;"
+                    " the Italian leg could not be loaded."}
+            if "at" in foreign:
+                at_point = next(p for p in points
+                                if _point_country(p, "ch") == "at")
+                other = europe.get_provider("at").find_journey(
+                    number, date, at_point.get("crs") or "")
+                if other and other.get("calling_points") \
+                        and _consistent(points, other["calling_points"]):
+                    out = _merged_details(
+                        details, points, other["calling_points"],
+                        "at", number,
+                        "Cross-border journey stitched from Swiss"
+                        " timetable data and ÖBB Scotty.")
+                    if out:
+                        return out
+            if "fr" in foreign:
+                fr_point = next(p for p in points
+                                if _point_country(p, "ch") == "fr")
+                other = europe.get_provider("fr").find_journey(
+                    number, date, fr_point.get("crs") or "")
+                if other and other.get("calling_points") \
+                        and _consistent(points, other["calling_points"]):
+                    out = _merged_details(
+                        details, points, other["calling_points"],
+                        "fr", number,
+                        "Cross-border journey stitched from Swiss"
+                        " timetable data and SNCF open data.")
+                    if out:
+                        return out
+            return details
+
+        if country == "fr":
+            if "it" in foreign:
+                it_point = next(p for p in reversed(points)
+                                if _point_country(p, "fr") == "it")
+                it_details = _it_details_for(
+                    number, date, it_point.get("name") or "")
+                if it_details and _consistent(
+                        it_details.get("calling_points") or [], points):
+                    out = _merged_details(
+                        details,
+                        it_details.get("calling_points") or [], points,
+                        "it", number,
+                        "Cross-border journey stitched from SNCF"
+                        " open data and ViaggiaTreno (Italian leg).")
+                    if out:
+                        return out
+            if foreign:
+                return {**details, "cross_border_note":
+                    "Full cross-border journey from SNCF open data."}
+            return details
+
+        if country == "be" and foreign & {"fr"}:
+            other = europe.get_provider("fr").find_journey(
+                number, date, None)
+            if other and other.get("calling_points") \
+                    and _consistent(points, other["calling_points"]):
+                out = _merged_details(
+                    details, points, other["calling_points"],
+                    "fr", number,
+                    "Cross-border journey stitched from iRail and"
+                    " SNCF open data (French leg).",
+                    uid=other.get("uid"))
+                if out:
+                    return out
+            return details
+
+        if country == "es" and foreign:
+            return {**details, "cross_border_note":
+                "Full cross-border journey from Renfe open data."}
     except Exception:  # noqa: BLE001 — stitching must never break a route
         return details
     return details
@@ -478,7 +722,7 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
     country = (country or "").strip().lower()
     if country not in COUNTRIES:
         raise ValueError(
-            f"Unknown country: {country!r} (use uk, it, be, de, at or es)")
+            f"Unknown country: {country!r} (use uk, it, be, de, at, es, fr or ch)")
     tz = TZ[country]
     if at is not None:
         now = datetime.fromtimestamp(at, tz)
@@ -498,7 +742,7 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
         # and Germany ignore it — their ids are already dated.
         details = europe.get_provider(country).get_service_details(
             service_id, when=when)
-        if country in ("it", "at"):
+        if country in ("it", "at", "ch", "fr", "be", "es"):
             details = _stitch_cross_border(country, service_id, details)
 
     live = details.get("live_position") or {}
@@ -728,7 +972,7 @@ def _station_board(country: str, station: dict, kind: str = "departure",
     if country == "uk":
         return darwin.get_board(station.get("code") or "", rows=20,
                                 kind=kind, when=when)
-    if country not in ("it", "be", "de", "at", "es"):
+    if country not in ("it", "be", "de", "at", "es", "fr", "ch"):
         raise ValueError(f"No board provider for {country!r}")
     provider = europe.get_provider(country)
     key = station.get("name") or "" if country == "be" else station.get("code") or ""
@@ -754,6 +998,14 @@ def _route_label(country: str, service_id: str) -> str:
         trip = service_id[3:] if service_id.startswith("ES:") else service_id
         match = re.match(r"^(\d{4,5})", trip)
         return match.group(1) if match else trip
+    if country == "fr":
+        parts = service_id.split(":")
+        if len(parts) == 3:
+            return parts[1]
+    if country == "ch":
+        parts = service_id.split(":")
+        if len(parts) >= 3:
+            return parts[2]
     return service_id
 
 
@@ -935,7 +1187,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     # Austria Scotty boards work past and future (realtime retained
     # for past boards); Spain boards are timetable-derived for any
     # anchor in the loaded window — both always anchorable.
-    if at is None or country in ("it", "at", "es") \
+    if at is None or country in ("it", "at", "es", "fr", "ch") \
             or (country == "uk" and not darwin.darwin_configured()):
         boards_ok = True
     elif country == "be":
@@ -1009,6 +1261,10 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                 return parts[2]
             if c == "at" and len(parts) == 5:
                 return parts[1]
+            if c == "fr" and len(parts) == 3:
+                return parts[1]
+            if c == "ch" and len(parts) >= 3:
+                return parts[2]
             return None
 
         tracked_number = _train_number(country, service_id)
@@ -1019,8 +1275,8 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                 sid = svc.get("service_id")
                 if not sid or svc.get("cancelled"):
                     continue
-                if tracked_number and svc_country in ("it", "at") \
-                        and country in ("it", "at") \
+                if tracked_number and svc_country in ("it", "at", "fr", "ch") \
+                        and country in ("it", "at", "fr", "ch") \
                         and _train_number(svc_country, sid) == tracked_number:
                     continue
                 key = _service_key(svc_country, sid)
