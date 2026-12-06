@@ -550,8 +550,8 @@ small{color:#555}
 <button onclick="startTracking()">Track</button>
 <button onclick="stopTracking()">Stop</button>
 <label><input type="checkbox" id="trackAutoRefresh" checked> Auto-refresh</label></p>
-<p><label>Date: <input type="date" id="replayDate"></label>
-<label>Time: <input type="time" id="replayTime"></label>
+<p><label>Date: <input type="date" id="replayDate" onchange="replaySeek()"></label>
+<label>Time: <input type="time" id="replayTime" onchange="replaySeek()"></label>
 <button id="replayPlayBtn" onclick="toggleReplayPlay()">Play</button>
 <label><select id="replaySpeed" onchange="setReplaySpeed()"><option value="1">1×</option><option value="5">5×</option><option value="15">15×</option><option value="60">60×</option></select></label>
 <button onclick="goLive()">Live</button>
@@ -1019,7 +1019,15 @@ function startTracking(countryArg) {
   updateHash();
   updateBanner();
   maybeLoadBeDisturbances(country);
-  loadRoute(true);
+  // A past date/time in the fields means replay: start paused at
+  // that time instead of loading live. (Within the last minute
+  // counts as "now".) A replay already running keeps its own clock.
+  const pastMs = replay ? null : replayInputsMs();
+  if (pastMs != null && pastMs < Date.now() - 60000) {
+    applyReplay(pastMs, parseInt(document.getElementById('replaySpeed').value, 10) || 1, false);
+  } else {
+    loadRoute(true);
+  }
 }
 function stopTracking() {
   trackCurrent = null;
@@ -1248,6 +1256,16 @@ function replayClockMs() { return replay ? replay.atMs : Date.now(); }
 function replayAtParam() {
   return replay ? '&at=' + encodeURIComponent(new Date(replay.atMs).toISOString()) : '';
 }
+// What the date/time fields hold, as a timestamp (null when no date
+// is set). The fields are the user's statement of intent: a past
+// time there means replay, whether they press Play or Track.
+function replayInputsMs() {
+  const date = document.getElementById('replayDate').value;
+  const time = document.getElementById('replayTime').value || '00:00';
+  if (!date) return null;
+  const ms = new Date(date + 'T' + time).getTime();
+  return isNaN(ms) ? null : ms;
+}
 // Position of a train at a clock time, mirroring the server's
 // interpolation (route.py): at a station within 2 minutes of its
 // expected time, else interpolated in time between the last passed
@@ -1312,7 +1330,8 @@ function updateReplayControls() {
     return;
   }
   btn.textContent = replay.playing ? 'Pause' : 'Play';
-  clockEl.textContent = 'Replay: ' + fmtClock(replay.atMs) + ' · ' + replay.speed + '×';
+  clockEl.textContent = 'Replay: ' + fmtClock(replay.atMs) + ' · ' + replay.speed + '×'
+    + (replay.playing ? '' : ' · paused');
 }
 function stopReplayTimer() {
   if (replay && replay.timer) { clearInterval(replay.timer); replay.timer = null; }
@@ -1433,6 +1452,16 @@ function goLive() {
     showStationDetails(trackSelected.country, trackSelected.key, trackSelected.name);
   }
 }
+// Changing the date/time fields while a replay is active re-seeks
+// the replay clock to the new value (positions re-render there, and
+// the train/boards are re-fetched at the new time). With no replay
+// active the fields just sit there — Track picks a past time up.
+function replaySeek() {
+  if (!replay) return;
+  const atMs = replayInputsMs();
+  if (atMs == null) return;
+  applyReplay(atMs, replay.speed, replay.playing);
+}
 function nearbyRow(o) {
   const status = o.cancelled ? 'Cancelled'
     : o.delay_minutes ? o.delay_minutes + ' min late' : 'On time';
@@ -1488,7 +1517,12 @@ function updateTrackInfo(r, clockMs) {
   const status = replay ? pos.status : r.status;
   const next = replay ? nextStopAt(r, clockMs) : r.next_stop;
   const livePos = !replay && r.position && r.position.source === 'live';
-  const updated = (r.generated_at || '').slice(11, 19) || '';
+  // "Updated" follows the clock on screen: in replay that is the
+  // replay clock (which advances every tick), not the moment the
+  // route was fetched — otherwise it freezes at the replay start.
+  const updated = replay
+    ? new Date(clockMs).toTimeString().slice(0, 8)
+    : (r.generated_at || '').slice(11, 19) || '';
   info.innerHTML = '<h3>' + r.origin + ' → ' + r.destination + ' (' + r.operator + ')</h3>'
     + '<p><strong>Train is ' + at + '</strong> · ' + status
     + (r.delay_minutes === null ? '' : ' · ' + (r.delay_minutes > 0 ? r.delay_minutes + ' min late' : ' · On time'))
@@ -2080,6 +2114,7 @@ function boardRowHtml(country, s, kind) {
   // Belgium only: iRail occupancy, shown only when reported.
   const occ = country === 'be' ? occupancyLabel(s.occupancy) : '';
   return '<tr class="detail-row" onclick="trackTrain(\\'' + s.service_id + '\\')">'
+    + '<td><strong>' + (s.uid || '—') + '</strong></td>'
     + '<td>' + s.scheduled + '</td><td class="' + cls + '">' + (s.cancelled ? 'Cancelled' : s.expected) + '</td>'
     + '<td>' + other + '</td><td>' + (s.operator || '') + '</td>'
     + '<td>' + (s.platform || '—') + '</td><td class="' + cls + '">' + status + occ + '</td></tr>';
@@ -2118,7 +2153,7 @@ async function showStationDetails(country, station, nameArg) {
     if (noPastBoards) return '';
     if (!board) return '<p style="color:#c00">Could not load ' + kind + ': ' + (kind === 'departure' ? depErr : arrErr) + '</p>';
     if (!board.services || !board.services.length) return '<p>No ' + kind + ' right now.</p>';
-    return '<table><tr><th>Scheduled</th><th>Expected</th><th>' + (kind === 'arrival' ? 'From' : 'To')
+    return '<table><tr><th>Train</th><th>Scheduled</th><th>Expected</th><th>' + (kind === 'arrival' ? 'From' : 'To')
       + '</th><th>Operator</th><th>Platform</th><th>Status</th></tr>'
       + board.services.slice(0, 10).map(s => boardRowHtml(country, s, kind)).join('') + '</table>';
   };

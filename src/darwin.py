@@ -330,6 +330,22 @@ def _demo_seed(station: str, when: datetime) -> int:
     return int(h[:8], 16)
 
 
+def _demo_route_index(service_id: str, n: int) -> int:
+    """Route (destination/operator) for a demo service id — a pure
+    function of the id, so the same train keeps the same identity
+    live or replayed. (The old hour-based seed changed the route
+    whenever the clock crossed an hour boundary.)"""
+    h = hashlib.sha256(service_id.encode()).hexdigest()
+    return int(h[:8], 16) % n
+
+
+def _demo_number(service_id: str) -> str:
+    """Deterministic plausible train number for a demo service id,
+    so demo trains have a number to show (and to search by)."""
+    h = hashlib.sha256(service_id.encode()).hexdigest()
+    return str(1000 + int(h[:8], 16) % 9000)
+
+
 def demo_board(station: str, to: str | None = None, rows: int = 10,
                kind: str = "departure", now: datetime | None = None) -> dict:
     """Deterministic plausible demo board for any CRS.
@@ -350,7 +366,8 @@ def demo_board(station: str, to: str | None = None, rows: int = 10,
     services = []
     for i in range(rows):
         dep = start + timedelta(minutes=30 * i)
-        name, crs, operator = routes[(seed + i) % len(routes)]
+        svc_id = f"DEMO-{station}-{dep.strftime('%H%M')}-{i}"
+        name, crs, operator = routes[_demo_route_index(svc_id, len(routes))]
         sched = dep.strftime("%H:%M")
         # Deterministic delay pattern: mostly on time, some late,
         # one cancelled per board.
@@ -368,8 +385,8 @@ def demo_board(station: str, to: str | None = None, rows: int = 10,
         else:
             expected, status, delay, cancelled = "On time", "On time", 0, False
         svc = {
-            "service_id": f"DEMO-{station}-{dep.strftime('%H%M')}-{i}",
-            "uid": f"DEMO{station}{i}",
+            "service_id": svc_id,
+            "uid": _demo_number(svc_id),
             "operator": operator,
             "scheduled": sched,
             "expected": expected,
@@ -403,11 +420,12 @@ def demo_service_details(service_id: str, when: datetime | None = None) -> dict:
     """Demo calling points for a demo service id (or any id).
 
     For a real demo board id (``DEMO-{station}-{HHMM}-{i}``) the
-    destination and start time are taken from the id, using the same
-    deterministic seed/index as ``demo_board``, so the route matches
-    the board row the user clicked. ``when`` anchors the date (replay):
-    the HHMM in the id is placed on ``when``'s date instead of today,
-    so a replayed demo train runs at the replay time.
+    destination and start time are taken from the id — the route is
+    a pure function of the id (see ``_demo_route_index``), so it
+    matches the board row the user clicked, live or replayed.
+    ``when`` anchors the date (replay): the HHMM in the id is placed
+    on ``when``'s date instead of today, so a replayed demo train
+    runs at the replay time.
     """
     parts = service_id.split("-")
     station = parts[1] if len(parts) > 2 and parts[0] == "DEMO" else "HRH"
@@ -415,17 +433,14 @@ def demo_service_details(service_id: str, when: datetime | None = None) -> dict:
     base = when or datetime.now()
     now = base
     start = now.replace(minute=0, second=0, microsecond=0)
-    idx = 0
     if len(parts) > 3 and parts[0] == "DEMO":
         try:
             hhmm = parts[2]
             start = now.replace(hour=int(hhmm[:2]), minute=int(hhmm[2:]),
                                 second=0, microsecond=0)
-            idx = int(parts[3])
         except (ValueError, IndexError):
             pass
-    seed = _demo_seed(station, now)
-    dest_name, dest_crs, operator = routes[(seed + idx) % len(routes)]
+    dest_name, dest_crs, operator = routes[_demo_route_index(service_id, len(routes))]
     points = []
     stops = [("Horsham", "HRH"), ("Crawley", "CRW"), ("Three Bridges", "TBD"),
              ("Gatwick Airport", "GTW"), ("East Croydon", "ECR"),
