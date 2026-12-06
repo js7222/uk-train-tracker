@@ -557,7 +557,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 button.viewbtn{padding:6px 14px;margin-right:4px;border:1px solid #888;border-radius:6px;background:#eee}
 button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-weight:bold}
 #trackDiagram{position:relative}
-#trackLine{position:relative;border:1px solid #888;border-radius:6px;overflow:hidden;background:#fbfdff;touch-action:pan-y}
+#trackLine{position:relative;border:1px solid #888;border-radius:6px;overflow:hidden;background:#fbfdff;touch-action:none;cursor:grab}
 #trackLine.line-zoomed{touch-action:none;cursor:grab}
 #trackLine.line-zoomed:active{cursor:grabbing}
 /* Very long/branching routes widen past the container and
@@ -839,7 +839,7 @@ small{color:#555}
 <span>View: <button id="mapViewBtn" class="viewbtn active" onclick="setTrackView('map')">Map</button>
 <button id="lineViewBtn" class="viewbtn" onclick="setTrackView('line')">Line</button></span>
 <label><input type="checkbox" id="showOthersToggle" checked onchange="setTrackToggles()"> Other trains</label>
-<label id="showBranchesWrap"><input type="checkbox" id="showBranchesToggle" checked onchange="setTrackToggles()"> Branches</label>
+<label id="showBranchesWrap"><input type="checkbox" id="showBranchesToggle" onchange="setTrackToggles()"> Branches</label>
 <label><input type="checkbox" id="showStationsToggle" checked onchange="setTrackToggles()"> Other stations</label>
 <span class="zoom-controls" role="group" aria-label="Zoom: more detail in, less out"><button type="button" id="zoomOutBtn" aria-label="Zoom out — fewer, most relevant trains" onclick="diagramZoomStep(-1)">−</button><button type="button" id="zoomInBtn" aria-label="Zoom in — more trains and detail" onclick="diagramZoomStep(1)">+</button></span>
 <span class="spacer"></span>
@@ -1782,9 +1782,15 @@ let nearbyCtrl = null;
 // cleared by the manual retry.
 let nearbyFailed = false;
 let showOthers = true;    // "Show other trains" toggle
-let showBranches = true;  // "Branches" toggle (Train view, Map +
+let showBranches = false; // "Branches" toggle (Train view, Map +
                           // Line: partial-share branch lines and
-                          // trains on the diverging stretch)
+                          // trains on the diverging stretch).
+                          // OFF by default (James 13:09 6 Dec
+                          // 2026, 3886 at Udine "still a mess"):
+                          // default train Line = main line +
+                          // stops + same-route trains only;
+                          // branches are opt-in via the toggle
+                          // or hash branches=on.
 let showStations = true;  // "Other stations" toggle (never the
                           // tracked train's own stops — see below)
 // ------------------------------------------------- zoom level-of-detail
@@ -1984,7 +1990,11 @@ function updateZoomButtons() {
 // proportional so the focus does not jump.
 function lineTierForScale() {
   const ratio = lineZoom.scale / (lineZoom.fitScale || 1);
-  return ratio < 0.62 ? 0 : ratio < 0.85 ? 1 : ratio < 1.25 ? 2
+  // Tier-3 threshold below the 1.25x button step: at exactly
+  // 1.25 the first "+" click could land a float hair under the
+  // threshold and only scale, revealing no extra stops — one
+  // click must cross a detail tier (James, 6 Dec 2026).
+  return ratio < 0.62 ? 0 : ratio < 0.85 ? 1 : ratio < 1.2 ? 2
     : ratio < 1.9 ? 3 : 4;
 }
 function applyLineTransform() {
@@ -1995,11 +2005,17 @@ function applyLineTransform() {
   const ch = parseFloat(container.style.height) || container.clientHeight || 340;
   const W = parseFloat(inner.style.width) || cw;
   const H = parseFloat(inner.style.height) || ch;
-  // Clamp pan: diagram may not be dragged wholly off-screen;
-  // smaller than the viewport = centred.
-  const clampAxis = (t, size, view) => size * lineZoom.scale <= view
-    ? (view - size * lineZoom.scale) / 2
-    : Math.max(view - size * lineZoom.scale - 40, Math.min(40, t));
+  // Clamp pan generously: diagram may be dragged until only
+  // ~60px remains in view, at ANY zoom (James 13:10: "I can't
+  // drag the position round properly" — the old clamp
+  // re-centred anything smaller than the viewport, so dragging
+  // at fit scale snapped straight back).
+  const clampAxis = (t, size, view) => {
+    const lo = -size * lineZoom.scale + 60;
+    const hi = view - 60;
+    return lo > hi ? (view - size * lineZoom.scale) / 2
+      : Math.max(lo, Math.min(hi, t));
+  };
   lineZoom.tx = clampAxis(lineZoom.tx, W, cw);
   lineZoom.ty = clampAxis(lineZoom.ty, H, ch);
   inner.style.transform = 'translate(' + lineZoom.tx + 'px,'
@@ -2085,18 +2101,21 @@ function diagramZoomStep(delta) {
   // Finer steps (James 12:55: 1.4x jumps too much).
   zoomLineTo(lineZoom.scale * (delta > 0 ? 1.25 : 1 / 1.25));
 }
-// Pan (drag) + pinch + ctrl-wheel on the line diagram. Plain
-// wheel / one-finger vertical scroll still scrolls the page at
-// fit scale (touch-action: pan-y); zoomed in, drag pans.
+// Pan (drag) + pinch + ctrl-wheel on the line diagram.
+// touch-action:none on the container (page scrolls from
+// outside the diagram); drag pans at any zoom, mouse + touch.
+// Pointer capture starts only once the drag threshold is
+// crossed, so a tap still clicks the station/train under it;
+// a real drag suppresses the trailing click.
 function initLineZoomGestures() {
   const container = document.getElementById('trackLine');
   if (!container || container.dataset.zoomGestures) return;
   container.dataset.zoomGestures = '1';
   const pointers = new Map();
-  let pinchDist = 0, moved = 0;
+  let pinchDist = 0, moved = 0, captured = false;
   container.addEventListener('pointerdown', e => {
     pointers.set(e.pointerId, {x: e.clientX, y: e.clientY});
-    moved = 0;
+    if (pointers.size === 1) { moved = 0; captured = false; }
     if (pointers.size === 2) {
       const pts = [...pointers.values()];
       pinchDist = Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y);
@@ -2119,10 +2138,14 @@ function initLineZoomGestures() {
       moved += 2;
       return;
     }
-    if (lineZoom.scale <= lineZoom.fitScale * 1.05) return;
     const dx = e.clientX - prev.x, dy = e.clientY - prev.y;
     moved += Math.abs(dx) + Math.abs(dy);
-    if (moved > 4) {
+    if (moved > 6) {
+      if (!captured && container.setPointerCapture) {
+        try { container.setPointerCapture(e.pointerId); } catch (err) {}
+        captured = true;
+      }
+      e.preventDefault();
       lineZoom.tx += dx; lineZoom.ty += dy;
       applyLineTransform();
     }
@@ -2131,6 +2154,7 @@ function initLineZoomGestures() {
     pointers.delete(e.pointerId);
     if (moved > 8) suppressMarkerClickUntil = Date.now() + 400;
     pinchDist = 0;
+    captured = false;
   };
   container.addEventListener('pointerup', endPointer);
   container.addEventListener('pointercancel', endPointer);
@@ -5526,7 +5550,7 @@ async function computeStationLinesInner(country, key, name, depsBoard,
         label: t.service.uid || trackLabel(country, route.service_id)};
     }).filter(Boolean);
     const realLines = lines.filter(Boolean);
-    const useSpines = !realLines.length && spineLines.length;
+    let useSpines = !realLines.length && spineLines.length;
     // Spine endpoints not yet covered by a real route stay as
     // spokes (Reggio from Roma board while its route is in
     // wave 2 / failed) — board geography is never lost.
@@ -5539,17 +5563,41 @@ async function computeStationLinesInner(country, key, name, depsBoard,
             && !covered.has(l.route.destination))
           || (l.route.destination === hub.name
             && !covered.has(l.route.origin)));
-    const obj = {hub: hub,
-      lines: useSpines ? spineLines
-        : realLines.concat(extraSpines).slice(0, 8),
-      trains: trains, graphCache: {},
-      complete: !!complete && !useSpines,
-      stubFallback: !!useSpines && !!complete};
-    // Lazy: building the graph on every chunk (even when the
-    // redraw is coalesced away) was pure waste; render builds
-    // it once via stationGraphForTier, dots check via getter.
-    Object.defineProperty(obj, 'graph', {
-      get() { return stationGraphForTierOn(obj, LOD_DEFAULT_TIER).graph; }});
+    const makeObj = linesArr => {
+      const o = {hub: hub, lines: linesArr, trains: trains,
+        graphCache: {}, complete: !!complete && !useSpines,
+        stubFallback: !!useSpines && !!complete};
+      // Lazy: building the graph on every chunk (even when the
+      // redraw is coalesced away) was pure waste; render builds
+      // it once via stationGraphForTier, dots check via getter.
+      Object.defineProperty(o, 'graph', {
+        get() { return stationGraphForTierOn(o, LOD_DEFAULT_TIER).graph; }});
+      return o;
+    };
+    let obj = makeObj(useSpines ? spineLines
+      : realLines.concat(extraSpines).slice(0, 8));
+    // Ancona live degradation (6 Dec 2026, after e8800af):
+    // spines drew, partial chunks replaced them with plain
+    // spokes, and the FINAL graph pruned to hub-only with no
+    // status — realLines was non-empty (routes resolved) but
+    // their calling points merged/pruned to the hub alone, so
+    // useSpines was false and complete overrode the fuller
+    // displayed graph. Invariant: an empty/pruned real graph
+    // never replaces a fuller displayed graph; board spines
+    // persist whenever the real graph is (near-)empty, and
+    // the final status explains the fallback.
+    const graphNodes = o => {
+      try {
+        return stationGraphForTierOn(o, LOD_DEFAULT_TIER)
+          .graph.nodes.length;
+      } catch (e) { return 0; }
+    };
+    let objNodes = graphNodes(obj);
+    if (objNodes <= 2 && spineLines.length && !useSpines) {
+      useSpines = true;
+      obj = makeObj(spineLines);
+      objNodes = graphNodes(obj);
+    }
     // Never let a partial recompute (board refresh changed the
     // signature) replace a complete graph on screen or in the
     // retained store with a smaller one: the old graph stays
@@ -5565,7 +5613,36 @@ async function computeStationLinesInner(country, key, name, depsBoard,
       && routeCount(prevRetained.lines) > 0;
     const prevFuller = holdPartial || (prevRetained
       && routeCount(prevRetained.lines) > routeCount(obj));
-    if (complete || !prevFuller) {
+    // Degraded final/partial: pruned to (near) hub-only while a
+    // fuller graph is retained/displayed — complete must NOT
+    // override it (Ancona). Keep the fuller graph, re-stamp it
+    // as stub fallback under the new signature so the 60s
+    // retry guard applies and the status explains.
+    const displayedNodes = stationLines
+      && stationLines.hub.key === key ? graphNodes(stationLines) : 0;
+    const prevNodes = prevRetained
+      ? graphNodes(prevRetained.lines) : 0;
+    const degraded = objNodes <= 2
+      && Math.max(displayedNodes, prevNodes) > 2;
+    if (degraded && complete) {
+      const keep = displayedNodes >= prevNodes && stationLines
+        && stationLines.hub.key === key
+        ? stationLines : prevRetained.lines;
+      keep.stubFallback = true;
+      keep.complete = false;
+      stationLinesByStation.delete(myKey);
+      stationLinesByStation.set(myKey,
+        {lines: keep, signature: signature, at: Date.now(),
+         bucket: stationLinesBucket(), complete: false});
+      if (selectedHere()) {
+        stationLines = keep;
+        stationLinesKey = myKey;
+        stationLinesSignature = signature;
+        renderTrackView(null, false, []);
+      }
+      return keep;
+    }
+    if ((complete && !degraded) || !prevFuller) {
       stationLinesByStation.delete(myKey);
       stationLinesByStation.set(myKey,
         {lines: obj, signature: signature, at: Date.now(),
@@ -5606,9 +5683,9 @@ async function computeStationLinesInner(country, key, name, depsBoard,
       }
       const displayedFuller = stationLines
         && stationLines.hub.key === key
-        && (holdPartial
+        && (holdPartial || degraded
           || routeCount(stationLines) > routeCount(obj));
-      if (complete || !displayedFuller) {
+      if ((complete && !degraded) || !displayedFuller) {
         stationLines = obj;
         stationLinesKey = myKey;
       }
@@ -7424,14 +7501,22 @@ function renderLineView(r, others) {
     c.segments = (c.drawRuns || c.runs).map(run => {
       const forkX = mainX(run.fork.mainIdx);
       const k = run.to - run.from + 1;
+      // Short fork stub only (James 13:09: full branch segments
+      // with floating labels were "still a mess"): the whole
+      // diverging stretch compresses into <=90px from the fork,
+      // endpoint labelled at the stub end, branch train rides
+      // the stub. No full-width branch lanes.
+      const maxOff = DX + Math.max(0, k - 1) * branchSpacing;
+      const stubScale = Math.min(1, 90 / Math.max(1, maxOff));
       const xs = [];
       for (let j = 0; j < k; j++) {
         xs.push(run.dir === 'after'
-          ? forkX + c.dirSign * (DX + j * branchSpacing)
-          : forkX - c.dirSign * (DX + (k - 1 - j) * branchSpacing));
+          ? forkX + c.dirSign * (DX + j * branchSpacing) * stubScale
+          : forkX - c.dirSign * (DX + (k - 1 - j) * branchSpacing)
+              * stubScale);
       }
       return {run: run, xs: xs, forkX: forkX,
-              spacing: branchSpacing, y: 0};
+              spacing: branchSpacing * stubScale, y: 0};
     });
   });
 
@@ -7501,33 +7586,18 @@ function renderLineView(r, others) {
     : {labels: [], aboveH: 0, belowH: 0};
   branches.forEach(c => {
     c.segments.forEach(seg => {
-      // Branch station labels are clutter-prone (3876: Gemona /
-      // S.giovanni / Manzano pile). Full set only zoomed in
-      // (tier 3+); at the default tier only stations near the
-      // branch train, near the join, or the branch endpoint;
-      // segment endpoints one tier out, none at tier 0.
-      // Collision suppression at draw time (below) drops any
-      // remaining label that would stack on another.
+      // Stub branches carry NO intermediate station labels
+      // (Codroipo/Pordenone floating far from nodes, 3886):
+      // only the endpoint, adjacent to the stub end. The
+      // branch route label below names the destination too.
       seg.plan = showStations
         ? planStationLabels(seg.xs.map((x, j) => {
             const idx = seg.run.from + j;
             return {station: c.route.stations[idx], x: x, idx: idx,
               endpoint: idx === 0
                 || idx === (c.route.stations || []).length - 1};
-          }).filter((item, j) => {
-            if (tier >= 3) return true;
-            if (tier === 2) {
-              const joinIdx = seg.run.dir === 'after'
-                ? seg.run.from : seg.run.to;
-              return item.endpoint
-                || Math.abs(item.idx - joinIdx) <= 1
-                || (c.trainIdx != null
-                  && Math.abs(item.idx - c.trainIdx) <= 1.5);
-            }
-            return tier === 1
-              && (j === 0 || j === seg.xs.length - 1);
-          }),
-          {spacing: seg.spacing, diagramWidth: width,
+          }).filter(item => item.endpoint),
+          {spacing: Math.max(56, seg.spacing), diagramWidth: width,
                outward: c.side})
         : {labels: [], aboveH: 0, belowH: 0};
     });
@@ -7554,13 +7624,15 @@ function renderLineView(r, others) {
     const sideBranches = branches.filter(c => c.side === side);
     const rows = [...new Set(sideBranches.map(c => c.row))]
       .sort((a, b) => a - b);
-    let nextOffset = (side === 'above' ? mainPlan.aboveH : mainPlan.belowH) + 34;
+    // Short stub lanes: fixed modest offsets, never a
+    // full-height vertical drop to a distant lane.
     rows.forEach(row => {
       const inRow = sideBranches.filter(c => c.row === row);
-      inRow.forEach(c => { c.offset = nextOffset; });
+      const offset = 58 + row * 38;
+      inRow.forEach(c => { c.offset = offset; });
       const extent = Math.max(...inRow.map(c => c.extent));
-      branchTotal[side] = Math.max(branchTotal[side], nextOffset + extent);
-      nextOffset += extent + 30;
+      branchTotal[side] = Math.max(branchTotal[side],
+        offset + Math.min(extent, 44));
     });
   });
   // Main label in its own band at the very top, wrapped/clamped
@@ -7612,8 +7684,8 @@ function renderLineView(r, others) {
     c.labLeft = Math.max(2, Math.min(labLeft,
       Math.max(2, width - c.labelWidth - 2)));
     c.labTop = c.side === 'above'
-      ? c.y - c.stationExtent - 6 - c.labelHeight
-      : c.y + c.stationExtent + 6;
+      ? c.y - c.labelHeight - 4
+      : c.y + 4;
     fixedLabelBoxes.push({l: c.labLeft, r: c.labLeft + c.labelWidth,
       t: c.labTop, b: c.labTop + c.labelHeight});
   });
@@ -7662,9 +7734,12 @@ function renderLineView(r, others) {
       segEl.dataset.forkX = String(seg.forkX);
       segEl.dataset.direction = c.dirSign < 0 ? 'left' : 'right';
       if (showStations) {
+        // Stub: endpoint dot only, no intermediate station pile.
         for (let j = 0; j < seg.xs.length; j++) {
-          if (!(tier >= 2 || (tier === 1
-              && (j === 0 || j === seg.xs.length - 1)))) continue;
+          const idx = run.from + j;
+          const isEndpoint = idx === 0
+            || idx === (c.route.stations || []).length - 1;
+          if (!isEndpoint) continue;
           const s = c.route.stations[run.from + j];
           const x = seg.xs[j];
           const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
@@ -8952,9 +9027,9 @@ function applyHashState(hashString, initial) {
     if (initial || params.get('others') != null) {
       showOthers = params.get('others') !== 'off';
     }
-    // Old links without branches= default on.
+    // Branches off by default; only branches=on opts in.
     if (initial || params.get('branches') != null) {
-      showBranches = params.get('branches') !== 'off';
+      showBranches = params.get('branches') === 'on';
     }
     if (initial || params.get('stations') != null) {
       showStations = params.get('stations') !== 'off';

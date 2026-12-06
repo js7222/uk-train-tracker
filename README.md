@@ -692,3 +692,43 @@ A failed fetch is logged and skipped; it never crashes the app.
 (`uvicorn app:app --host 0.0.0.0 --port $PORT`, health check
 `/health`). Set `DARWIN_API_KEY` (and optionally the Upstash vars)
 in Render after the first deploy.
+
+## Tests
+
+Regression tests live in `tests/` (they used to be throwaway
+harnesses in `/tmp`; every fix round now lands with its test
+committed). No network: upstreams are stubbed throughout.
+
+```sh
+tests/run_all.sh          # everything, CI-ready
+```
+
+- **Python unit tests** (`tests/test_*.py`, stdlib `unittest`,
+  no new deps): cache SWR / thin-never-cached / coalescing,
+  search classification + canonical service keys + Italy direct
+  train lookup, Railjet/Nightjet board merge + nearby
+  interleaving, 9584 nearby budget/board-fill, station-dots
+  dataset/importance, cross-border stitching keys/aliases.
+
+  ```sh
+  python3 -m unittest discover -s tests -v
+  ```
+
+- **JS harnesses** (`tests/js/harness-*.js`, jsdom): the page
+  under test is extracted fresh from `app.py`'s
+  `DASHBOARD_HTML` on every run, so they always exercise the
+  committed frontend. Covers search semantics (train ID vs
+  station, no cross-filtering), Roma/Mestre/Milano station
+  graphs, Ancona spines + degradation sequence, branches
+  toggle + train-line default (branches off, short stubs),
+  zoom tiers/counter-scaled labels, drag-pan + tap-select,
+  dots, placeholder, refresh failure, selection race.
+  Leaflet is vendored under `tests/js/vendor/` for offline runs.
+
+  ```sh
+  cd tests/js && npm install   # once, for jsdom
+  npm test                     # or: node run.js [filter]
+  ```
+
+  Without jsdom installed the JS runner skips with a clear
+  message (exit 0); the Python suite always runs.

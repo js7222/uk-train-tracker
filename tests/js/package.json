@@ -1,0 +1,1 @@
+{"description":"jsdom regression harnesses for the train tracker frontend (page extracted fresh from app.py)","devDependencies":{"jsdom":"^31.0.1"},"name":"uk-train-tracker-tests","private":true,"scripts":{"test":"node run.js"},"version":"1.0.0"}
