@@ -9,9 +9,12 @@ Providers (all no account / no key):
 Common model — no provider-specific field names leak past this file.
 A service is:
   {service_id, uid, operator, scheduled "HH:MM", expected "HH:MM" |
-   "On time" | "Cancelled", platform, status, delay_minutes int|None,
+   "Cancelled", platform, status, delay_minutes int|None,
    cancelled bool, cancel_reason, delay_reason,
    destination/origin, destination_crs/origin_crs}
+``expected`` is always a clock time (or "Cancelled"); whether the
+train is on time / early / late is carried by ``status`` and
+``delay_minutes`` — never by putting words in ``expected``.
 Belgium (iRail) services additionally carry "occupancy": "low"/"medium"/
 "high", or None when iRail reports nothing usable; Belgium vehicle
 details carry the same per calling point. See belgium_disturbances()
@@ -51,12 +54,13 @@ def _hhmm(dt: datetime) -> str:
 
 
 def _expected(scheduled: datetime, delay_minutes: int | None, cancelled: bool) -> str:
+    # Always a clock time: callers render "Departs <station>
+    # <expected>", so returning "On time" here produced "Departs
+    # Venezia S.lucia On time · On time". On-time-ness is status.
     if cancelled:
         return "Cancelled"
     if delay_minutes is None:
         return _hhmm(scheduled)
-    if delay_minutes == 0:
-        return "On time"
     return _hhmm(scheduled + timedelta(minutes=delay_minutes))
 
 
@@ -65,7 +69,9 @@ def _status(delay_minutes: int | None, cancelled: bool) -> str:
         return "Cancelled"
     if delay_minutes is None:
         return "Scheduled"
-    if delay_minutes <= 0:
+    if delay_minutes < 0:
+        return f"{-delay_minutes} min early"
+    if delay_minutes == 0:
         return "On time"
     return f"{delay_minutes} min late"
 

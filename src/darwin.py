@@ -216,6 +216,18 @@ def _service_from_darwin(svc: dict, kind: str = "departure") -> dict:
         other_name, other_crs = _loc_name(other), _loc_crs(other)
     cancelled = bool(svc.get("isCancelled"))
     delay = None if cancelled else _delay_minutes(scheduled, expected)
+    # Status wording from the delay, consistently with europe.py:
+    # an early train is "1 min early", never "-1 min late".
+    if cancelled:
+        status = "Cancelled"
+    elif delay is None:
+        status = expected or "Scheduled"
+    elif delay < 0:
+        status = f"{-delay} min early"
+    elif delay == 0:
+        status = "On time"
+    else:
+        status = f"{delay} min late"
     return {
         "service_id": svc.get("serviceId") or svc.get("serviceID") or "",
         "uid": svc.get("serviceId") or "",
@@ -223,7 +235,7 @@ def _service_from_darwin(svc: dict, kind: str = "departure") -> dict:
         "scheduled": scheduled,
         "expected": expected,
         "platform": svc.get("platform") or "",
-        "status": "Cancelled" if cancelled else ("On time" if expected.lower() == "on time" else expected),
+        "status": status,
         "delay_minutes": delay,
         "cancelled": cancelled,
         "cancel_reason": svc.get("cancelReason") or "",
@@ -383,7 +395,8 @@ def demo_board(station: str, to: str | None = None, rows: int = 10,
             exp = dep + timedelta(minutes=delay)
             expected, status, cancelled = exp.strftime("%H:%M"), "12 min late", False
         else:
-            expected, status, delay, cancelled = "On time", "On time", 0, False
+            # expected is a clock time; on-time-ness is the status.
+            expected, status, delay, cancelled = sched, "On time", 0, False
         svc = {
             "service_id": svc_id,
             "uid": _demo_number(svc_id),

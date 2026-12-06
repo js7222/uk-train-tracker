@@ -400,14 +400,14 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .line-station-selected{background:#0b2a6b;width:18px;height:18px;box-shadow:0 0 0 3px #fff,0 0 0 5px #0b2a6b}
 .line-train{background:#e67e22;width:14px;height:14px}
 .line-train-tracked{background:#0b2a6b;width:18px;height:18px;box-shadow:0 0 0 2px #fff,0 0 0 4px #0b2a6b}
-.line-row-label{position:absolute;font-size:11px;font-weight:bold;color:#333;white-space:nowrap}
+.line-row-label{position:absolute;font-size:11px;line-height:13px;font-weight:bold;color:#333;white-space:nowrap}
 .branch-line{position:absolute;height:3px;border-radius:2px}
 .branch-connector{position:absolute;height:3px;border-radius:2px;transform-origin:0 50%}
-.branch-label{position:absolute;font-size:11px;font-weight:bold;white-space:nowrap}
+.branch-label{position:absolute;font-size:11px;line-height:13px;font-weight:bold;overflow-wrap:break-word}
 .line-dot.line-station-hub{width:18px;height:18px;box-shadow:0 0 0 3px #fff,0 0 0 5px #0b2a6b}
 .line-dot.line-station-join{box-shadow:0 0 0 2px #fff,0 0 0 4px #1d4ed8}
-.line-label{position:absolute;transform:translateX(-50%);font-size:11px;text-align:center;width:72px;overflow-wrap:break-word;color:#333}
-.line-train-label{position:absolute;transform:translateX(-50%);font-size:11px;font-weight:bold;text-align:center;width:72px;color:#b45309}
+.line-label{position:absolute;transform:translateX(-50%);font-size:11px;line-height:13px;text-align:center;width:72px;overflow-wrap:break-word;color:#333}
+.line-train-label{position:absolute;transform:translateX(-50%);font-size:11px;line-height:13px;font-weight:bold;text-align:center;width:72px;white-space:nowrap;color:#b45309}
 #trackStationResults div,#trackTrainResults div{padding:4px;cursor:pointer}
 #trackStationResults div:hover,#trackTrainResults div:hover{background:#eef}
 #trackDetails{border:1px solid #888;border-radius:6px;padding:10px;margin:10px 0;background:#fff}
@@ -611,6 +611,71 @@ async function api(path, timeoutMs, onCtrl) {
     throw e;
   } finally { clearTimeout(timer); }
 }
+// Delay wording, one place: an early train is "1 min early",
+// never "-1 min late" (a negative delay_minutes is truthy, so the
+// old inline ternaries rendered exactly that on the Trieste
+// board). Unknown delay keeps the old "On time" board wording.
+function delayLabel(minutes) {
+  if (minutes == null || minutes === 0) return 'On time';
+  return minutes > 0 ? minutes + ' min late' : (-minutes) + ' min early';
+}
+function delayClass(s) {
+  return s.cancelled ? 'cancelled' : (s.delay_minutes > 0 ? 'late' : 'ontime');
+}
+// An expected TIME: some providers report the words "On time" in
+// their expected field, and rendering "Departs <station>
+// <expected>" then read "Departs Venezia S.lucia On time · On
+// time". A non-clock expected falls back to the scheduled time;
+// on-time-ness is delayLabel's job, shown once.
+function isClockTime(v) {
+  return typeof v === 'string' && v.length === 5 && v.charAt(2) === ':';
+}
+function expectedTime(s) {
+  if (!s) return '';
+  if (isClockTime(s.expected)) return s.expected;
+  return isClockTime(s.scheduled) ? s.scheduled : (s.expected || '');
+}
+// Canonical service identity for dedupe / self-exclusion. Italy
+// ids embed a timestamp that is not stable: boards use the
+// service date at midnight, a deep link may use the departure
+// moment — the same train 3447 therefore had two ids and showed
+// up as its own neighbour. Key Italy ids by origin + number +
+// Europe/Rome calendar date of the timestamp (mirrors
+// src/route.py _service_key); other ids key on themselves.
+function serviceKey(id) {
+  if (!id) return '';
+  const parts = String(id).split(':');
+  if (parts.length === 4 && parts[0] === 'IT') {
+    const ts = parseInt(parts[3], 10);
+    if (!isNaN(ts)) {
+      let day;
+      try {
+        day = new Intl.DateTimeFormat('en-CA',
+          {timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit',
+           day: '2-digit'}).format(new Date(ts));
+      } catch (e) { day = new Date(ts).toISOString().slice(0, 10); }
+      return 'IT:' + parts[1] + ':' + parts[2] + ':' + day;
+    }
+  }
+  return String(id);
+}
+// The tracked train is never its own neighbour, and no train is
+// listed/drawn twice — whatever the payload says. Applied to
+// every others list before it is rendered or remembered.
+function sanitizeOthers(others, trackedId) {
+  const seen = new Set();
+  if (trackedId) seen.add(serviceKey(trackedId));
+  if (typeof trackCurrent !== 'undefined' && trackCurrent) {
+    seen.add(serviceKey(trackCurrent.serviceId));
+  }
+  return (others || []).filter(o => {
+    if (!o || !o.service_id || !o.position) return false;
+    const k = serviceKey(o.service_id);
+    if (seen.has(k)) return false;
+    seen.add(k);
+    return true;
+  });
+}
 function showPane(name, btn) {
   // Disabled tabs (Live board, Service details, History & stats,
   // Italy, Belgium, Germany) are paused for now — their panes and JS
@@ -691,14 +756,14 @@ function pickStation(crs) {
 }
 function serviceRow(s, kind) {
   const other = kind === 'arrival' ? s.origin : s.destination;
-  const cls = s.cancelled ? 'cancelled' : (s.delay_minutes ? 'late' : 'ontime');
-  const exp = s.cancelled ? 'Cancelled' : s.expected;
+  const cls = delayClass(s);
+  const exp = s.cancelled ? 'Cancelled' : expectedTime(s);
   return '<tr><td><a href="#" onclick="showService(\\'' + s.service_id + '\\');return false">' + s.service_id + '</a>'
     + ' <a href="#" onclick="trackTrain(\\'uk\\',\\'' + s.service_id + '\\');return false">Track</a></td>'
     + '<td>' + s.scheduled + '</td><td class="' + cls + '">' + exp + '</td>'
     + '<td>' + other + '</td><td>' + (s.operator || '') + '</td>'
     + '<td>' + (s.platform || '—') + '</td>'
-    + '<td class="' + cls + '">' + (s.cancelled ? 'Cancelled' : (s.delay_minutes ? s.delay_minutes + ' min late' : 'On time')) + '</td></tr>';
+    + '<td class="' + cls + '">' + (s.cancelled ? 'Cancelled' : delayLabel(s.delay_minutes)) + '</td></tr>';
 }
 async function loadBoard(kind) {
   currentKind = kind || currentKind;
@@ -735,14 +800,14 @@ async function loadService() {
   try {
     const d = await api('/api/service?serviceId=' + encodeURIComponent(id));
     box.innerHTML = '<h3>' + d.origin + ' → ' + d.destination + ' (' + d.operator + ')</h3>'
-      + '<p>Scheduled ' + d.scheduled + ' · Expected ' + d.expected + ' · Platform ' + (d.platform || '—')
+      + '<p>Scheduled ' + d.scheduled + ' · Expected ' + expectedTime(d) + ' · Platform ' + (d.platform || '—')
       + (d.cancelled ? ' · <span class="cancelled">Cancelled</span>' : '')
       + ' · <a href="#" onclick="trackTrain(\\'uk\\',\\'' + id + '\\');return false">Track this train</a></p>'
       + (d.note ? '<p class="banner demo">' + d.note + '</p>' : '')
       + '<table><tr><th>Station</th><th>Scheduled</th><th>Expected</th><th>Platform</th><th>Status</th></tr>'
       + d.calling_points.map(cp => '<tr><td>' + cp.name + ' (' + cp.crs + ')</td><td>' + cp.scheduled
-        + '</td><td>' + cp.expected + '</td><td>' + (cp.platform || '—') + '</td><td>'
-        + (cp.cancelled ? '<span class="cancelled">Cancelled</span>' : 'On time') + '</td></tr>').join('') + '</table>';
+        + '</td><td>' + expectedTime(cp) + '</td><td>' + (cp.platform || '—') + '</td><td>'
+        + (cp.cancelled ? '<span class="cancelled">Cancelled</span>' : delayLabel(cp.delay_minutes)) + '</td></tr>').join('') + '</table>';
   } catch (e) { box.innerHTML = '<p style="color:#c00">Error: ' + e.message + '</p>'; }
 }
 async function loadHistory() {
@@ -755,7 +820,7 @@ async function loadHistory() {
     box.innerHTML = '<h3>' + h.count + ' snapshots — ' + h.station + ' on ' + h.date + '</h3>'
       + (h.count ? '<table><tr><th>Fetched</th><th>Service</th><th>To</th><th>Sched</th><th>Expected</th><th>Platform</th><th>Status</th><th>Delay</th></tr>'
         + h.snapshots.map(s => '<tr><td>' + s.fetched_at + '</td><td>' + s.service_id + '</td><td>' + s.destination
-          + '</td><td>' + s.scheduled + '</td><td>' + s.expected + '</td><td>' + (s.platform || '—') + '</td><td>'
+          + '</td><td>' + s.scheduled + '</td><td>' + expectedTime(s) + '</td><td>' + (s.platform || '—') + '</td><td>'
           + s.status + '</td><td>' + (s.delay_minutes === null ? '—' : s.delay_minutes + ' min') + '</td></tr>').join('') + '</table>'
         : '<p>No snapshots stored for that station/date yet — load a live board or add the station to the watchlist.</p>');
   } catch (e) { box.innerHTML = '<p style="color:#c00">Error: ' + e.message + '</p>'; }
@@ -820,14 +885,14 @@ function countryPick(country, id) {
 }
 function countryServiceRow(country, s, kind) {
   const other = kind === 'arrival' ? s.origin : s.destination;
-  const cls = s.cancelled ? 'cancelled' : (s.delay_minutes ? 'late' : 'ontime');
-  const exp = s.cancelled ? 'Cancelled' : s.expected;
+  const cls = delayClass(s);
+  const exp = s.cancelled ? 'Cancelled' : expectedTime(s);
   return '<tr><td><a href="#" onclick="countryShowService(\\'' + country + '\\',\\'' + s.service_id + '\\');return false">' + s.service_id + '</a>'
     + ' <a href="#" onclick="trackTrain(\\'' + country + '\\',\\'' + s.service_id + '\\');return false">Track</a></td>'
     + '<td>' + s.scheduled + '</td><td class="' + cls + '">' + exp + '</td>'
     + '<td>' + other + '</td><td>' + (s.operator || '') + '</td>'
     + '<td>' + (s.platform || '—') + '</td>'
-    + '<td class="' + cls + '">' + (s.cancelled ? 'Cancelled' : (s.delay_minutes ? s.delay_minutes + ' min late' : 'On time')) + '</td></tr>';
+    + '<td class="' + cls + '">' + (s.cancelled ? 'Cancelled' : delayLabel(s.delay_minutes)) + '</td></tr>';
 }
 async function countryLoadBoard(country, kind) {
   countryKind[country] = kind || countryKind[country];
@@ -862,14 +927,14 @@ async function countryLoadService(country) {
   try {
     const d = await api('/api/europe/service?country=' + country + '&serviceId=' + encodeURIComponent(id));
     box.innerHTML = '<h3>' + d.origin + ' → ' + d.destination + ' (' + d.operator + ')</h3>'
-      + '<p>Scheduled ' + d.scheduled + ' · Expected ' + d.expected + ' · Platform ' + (d.platform || '—')
+      + '<p>Scheduled ' + d.scheduled + ' · Expected ' + expectedTime(d) + ' · Platform ' + (d.platform || '—')
       + (d.cancelled ? ' · <span class="cancelled">Cancelled</span>' : '')
       + ' · <a href="#" onclick="trackTrain(\\'' + country + '\\',\\'' + id + '\\');return false">Track this train</a></p>'
       + (d.note ? '<p class="banner demo">' + d.note + '</p>' : '')
       + '<table><tr><th>Station</th><th>Scheduled</th><th>Expected</th><th>Platform</th><th>Status</th></tr>'
       + d.calling_points.map(cp => '<tr><td>' + cp.name + ' (' + cp.crs + ')</td><td>' + cp.scheduled
-        + '</td><td>' + cp.expected + '</td><td>' + (cp.platform || '—') + '</td><td>'
-        + (cp.cancelled ? '<span class="cancelled">Cancelled</span>' : 'On time') + '</td></tr>').join('') + '</table>';
+        + '</td><td>' + expectedTime(cp) + '</td><td>' + (cp.platform || '—') + '</td><td>'
+        + (cp.cancelled ? '<span class="cancelled">Cancelled</span>' : delayLabel(cp.delay_minutes)) + '</td></tr>').join('') + '</table>';
   } catch (e) { box.innerHTML = '<p style="color:#c00">Error: ' + e.message + '</p>'; }
 }
 
@@ -1130,7 +1195,7 @@ async function trackSearchTrain() {
     }
     box.innerHTML = matches.map((s, i) => '<div data-i="' + i + '"><strong>' + (s.uid || s.service_id) + '</strong> '
       + s.scheduled + ' → ' + s.destination + ' · '
-      + (s.cancelled ? 'Cancelled' : s.delay_minutes ? s.delay_minutes + ' min late' : 'On time') + '</div>').join('');
+      + (s.cancelled ? 'Cancelled' : delayLabel(s.delay_minutes)) + '</div>').join('');
     box.querySelectorAll('div').forEach(el => el.addEventListener('click', () => {
       const s = matches[+el.getAttribute('data-i')];
       trackTrain(s.service_id);
@@ -1406,9 +1471,11 @@ function refreshPositions() {
     if (!p) return;
     d.el.style.left = p.x + 'px';
     d.el.style.top = p.y + 'px';
-    d.labelEl.style.left = p.x + 'px';
+    // Explicit label box (see planStationLabels): left is the
+    // box edge, clamped inside the diagram at the ends.
+    d.labelEl.style.left = clampLabelLeft(p.x + (p.labelDx || 0),
+      d.labelWidth || 56, d.width) + 'px';
     d.labelEl.style.top = (p.y + p.labelDy) + 'px';
-    setLabelClamp(d.labelEl, p.x, d.width);
   });
   const updStations = (list, isLine) => {
     const clockS = clock / 1000;
@@ -1503,14 +1570,17 @@ function replaySeek() {
   applyReplay(atMs, replay.speed, replay.playing);
 }
 function nearbyRow(o) {
-  const status = o.cancelled ? 'Cancelled'
-    : o.delay_minutes ? o.delay_minutes + ' min late' : 'On time';
-  const next = o.next_stop ? ' · Next: <strong>' + o.next_stop.name + '</strong> ' + o.next_stop.expected : '';
+  const status = o.cancelled ? 'Cancelled' : delayLabel(o.delay_minutes);
+  const next = o.next_stop ? ' · Next: <strong>' + o.next_stop.name + '</strong> ' + expectedTime(o.next_stop) : '';
   return '<div class="nearby-row" onclick="trackTrain(\\'' + o.service_id + '\\')">'
     + '<strong>' + o.label + '</strong> ' + o.scheduled + ' → ' + o.destination
     + ' · ' + status + ' · ' + (o.match === 'nearby' ? 'nearby' : 'same route') + next + '</div>';
 }
 function renderNearbyList(others) {
+  // Never the tracked train itself, never a duplicate — even if
+  // the payload (or a previous train's list) contains it.
+  others = sanitizeOthers(others,
+    trackData && trackData.tracked ? trackData.tracked.service_id : null);
   const box = document.getElementById('nearbyList');
   if (!others || !others.length) {
     box.innerHTML = '<p>No other trains on this route right now.</p>';
@@ -1561,12 +1631,12 @@ function updateTrackInfo(r, clockMs) {
     ? new Date(clockMs).toTimeString().slice(0, 8)
     : (r.generated_at || '').slice(11, 19) || '';
   const delayPart = r.delay_minutes == null ? ''
-    : r.delay_minutes > 0 ? ' · ' + r.delay_minutes + ' min late' : ' · On time';
+    : ' · ' + delayLabel(r.delay_minutes);
   let head, middle;
   if (status === 'not yet departed') {
     // "Departs <origin> <time>", not "Next stop: <origin>".
     const first = (r.stations || [])[0] || {};
-    const depTime = first.expected || first.scheduled || r.scheduled || '';
+    const depTime = expectedTime(first) || expectedTime(r) || r.scheduled || '';
     head = 'Train is at ' + r.origin;
     middle = ' · Departs <strong>' + r.origin + '</strong> ' + depTime + delayPart;
   } else {
@@ -1575,7 +1645,7 @@ function updateTrackInfo(r, clockMs) {
     const next = replay ? nextStopAt(r, clockMs) : r.next_stop;
     head = 'Train is ' + at;
     middle = ' · ' + status + delayPart
-      + (next ? ' · Next stop: <strong>' + next.name + '</strong> ' + next.expected
+      + (next ? ' · Next stop: <strong>' + next.name + '</strong> ' + expectedTime(next)
               : ' · No further stops');
   }
   info.innerHTML = '<h3>' + r.origin + ' → ' + r.destination + ' (' + r.operator + ')</h3>'
@@ -1607,7 +1677,7 @@ async function loadRoute(fit) {
     // Keep any other trains already loaded (from the previous
     // refresh) until the background nearby load replaces them —
     // a refresh must not flash the list empty every 30s.
-    const prevOthers = (trackData && trackData.others) || [];
+    const prevOthers = sanitizeOthers((trackData && trackData.others) || [], r.service_id);
     trackData = {tracked: r, others: prevOthers};
     if (prevOthers.length) renderNearbyList(prevOthers);
     // Only write "Loading…" when a nearby load is about to start:
@@ -1704,9 +1774,11 @@ async function loadNearby(myKey) {
     if (seq !== nearbySeq) return;  // superseded by a newer nearby load
     // Drop anything unusable before rendering: a null or
     // position-less summary would throw inside nearbyRow /
-    // renderLineView (.filter(o => o.position)) and leave the
-    // section on "Loading…" — and it must never reach trackData.
-    const others = (data.others || []).filter(o => o && o.service_id && o.position);
+    // renderLineView and leave the section on "Loading…" — and
+    // it must never reach trackData. sanitizeOthers also drops
+    // the tracked train itself (Italy id aliases included) and
+    // duplicates.
+    const others = sanitizeOthers(data.others || [], trackCurrent.serviceId);
     // Render FIRST, remember second: if rendering throws, the
     // section shows "unavailable" instead of staying on "Loading…"
     // with a half-remembered list that then breaks every later
@@ -1775,8 +1847,8 @@ async function loadBranches(tracked, others, force) {
   const branchKey = myKey + '@' + (replay ? 'replay'
     : anchor ? String(Math.round(anchor / 1000)) : 'live');
   if (!force && trackBranchKey === branchKey && trackBranches.length) return;
-  const list = (showOthers ? (others || []) : [])
-    .filter(o => o && o.service_id && o.position).slice(0, 8);
+  const list = sanitizeOthers(showOthers ? (others || []) : [],
+    tracked.service_id).slice(0, 8);
   if (!list.length) { trackBranches = []; trackBranchKey = branchKey; return; }
   const results = await Promise.allSettled(list.map(o =>
     api('/api/route?country=' + tracked.country
@@ -1914,7 +1986,18 @@ function interpAnchors(anchors, x) {
 // in the nearby list only. Shared by the line view and the map so
 // both follow the same rules.
 function classifyFetched(main) {
-  const fetched = (showOthers ? (trackBranches || []) : []).map(b => {
+  // Last line of defence for both views: a fetched route that IS
+  // the tracked train (Italy id alias) or a duplicate of another
+  // fetched route is never drawn as an "other" train.
+  const seenKeys = new Set([serviceKey(main.service_id)]);
+  const branchesIn = (showOthers ? (trackBranches || []) : []).filter(b => {
+    if (!b || !b.route || !b.route.service_id) return false;
+    const k = serviceKey(b.route.service_id);
+    if (seenKeys.has(k)) return false;
+    seenKeys.add(k);
+    return true;
+  });
+  const fetched = branchesIn.map(b => {
     const cls = classifyOther(main, b.route);
     return {branch: b, route: b.route, label: b.label, cls: cls,
             runs: cls.kind === 'partial' ? branchRuns(b.route, cls.shared) : []};
@@ -1931,11 +2014,140 @@ function classifyFetched(main) {
   });
   return fetched;
 }
-// Keep a centred label inside the diagram at the ends.
-function setLabelClamp(el, x, width) {
-  if (x < 40) { el.style.transform = 'none'; el.style.textAlign = 'left'; }
-  else if (x > width - 40) { el.style.transform = 'translateX(-100%)'; el.style.textAlign = 'right'; }
-  else { el.style.transform = 'translateX(-50%)'; el.style.textAlign = 'center'; }
+// ------------------------------------------------- line label layout
+// Station labels are PLANNED as explicit boxes (left/top/width/
+// height in px, transform: none) before anything is drawn. The
+// old scheme centred a fixed 72px label on each station and
+// "clamped" the ends by dropping the transform — which left the
+// first label's box starting AT the first station and extending
+// 72px right, straight over the next same-side label, and let
+// the last labels run past the right edge on a 12-station route
+// (James's Venezia -> Trieste view: "Venezia S.lucia 22:39"
+// overlapped by "Quarto D'altino", Trieste Centrale unreadable).
+// Now: when stations are close together, labels stagger into
+// two rows above AND two below the line (each row's labels are
+// four stations apart, so they get ~116px on a phone), every
+// box is clamped inside the diagram, and the diagram height
+// grows to fit the rows. Train-number labels live in the inner
+// band next to the line (station labels start 24px away), so
+// the two can never overlap.
+const LABEL_LINE_H = 13;
+function estimateLabelLines(text, width, bold) {
+  // Conservative wrap estimate for 11px system-ui: ~6.3px/char
+  // (6.7 bold). Greedy word wrap; a word longer than the box
+  // breaks across lines (overflow-wrap: break-word in CSS).
+  const charW = bold ? 6.7 : 6.3;
+  const avail = Math.max(24, width - 4);
+  let lines = 1, cur = 0;
+  String(text).split(' ').forEach(word => {
+    const w = word.length * charW;
+    if (w > avail) {
+      if (cur > 0) lines++;
+      lines += Math.ceil(w / avail) - 1;
+      cur = w % avail;
+    } else if (cur === 0) {
+      cur = w;
+    } else if (cur + charW + w <= avail) {
+      cur += charW + w;
+    } else {
+      lines++;
+      cur = w;
+    }
+  });
+  return lines;
+}
+function labelBoxHeight(text, width, bold) {
+  return estimateLabelLines(text, width, bold) * LABEL_LINE_H + 2;
+}
+function clampLabelLeft(centreX, width, diagramWidth) {
+  return Math.max(2, Math.min(centreX - width / 2,
+    Math.max(2, diagramWidth - width - 2)));
+}
+// Plan station labels for one line (main or branch segment).
+// items: [{station, x, endpoint}] in order. opts: {spacing,
+// diagramWidth, outward: 'above'|'below'|null} — outward plans
+// branch labels on the outer side only, so they cannot collide
+// with the main line's labels. Returns {labels, aboveH, belowH}
+// where each label is {station, text, left, top, width, height}
+// with top RELATIVE to the line's y, and aboveH/belowH are how
+// far the labels reach from the line on each side.
+function planStationLabels(items, opts) {
+  const spacing = opts.spacing || 56;
+  const outward = opts.outward || null;
+  // Rows per side: main labels alternate sides, so one row per
+  // side gives each label 2*spacing; branch labels all sit on
+  // one side, so one row gives only spacing. Stagger into two
+  // rows when that is too narrow to read.
+  const rowsPerSide = outward
+    ? (spacing < 64 ? 2 : 1)
+    : (spacing < 52 ? 2 : 1);
+  const perRow = outward ? rowsPerSide : rowsPerSide * 2;
+  let width = Math.min(118, spacing * perRow - 10);
+  // End labels clamp inward, which shifts them towards the next
+  // label in their row: cap the width so a clamped end label
+  // still clears that neighbour (first box right edge is
+  // 2 + width; the neighbour's left edge is its centre - width/2).
+  if (items.length > perRow) {
+    width = Math.min(width,
+      (items[0].x + spacing * perRow - 8) / 1.5,
+      (opts.diagramWidth - items[items.length - 1].x
+        + spacing * perRow - 8) / 1.5);
+  }
+  width = Math.max(52, width);
+  const seq = outward
+    ? [['above', 0], ['above', 1]].map(([s, r]) =>
+        [outward, r]).slice(0, rowsPerSide)
+    : [['above', 0], ['below', 0], ['above', 1], ['below', 1]]
+        .slice(0, rowsPerSide * 2);
+  const labels = items.map((item, i) => {
+    const s = item.station;
+    // Crowded intermediate stops drop their time (the dot title
+    // and station panel still carry it); origin/destination
+    // always show name + time.
+    const text = (item.endpoint || width >= 84)
+      ? s.name + ' ' + s.scheduled : s.name;
+    const [side, row] = seq[i % seq.length];
+    return {station: s, x: item.x, text: text, side: side, row: row,
+      width: width, height: labelBoxHeight(text, width, false),
+      left: clampLabelLeft(item.x, width, opts.diagramWidth), top: 0};
+  });
+  // Row heights per side, then tops: inner row starts 24px from
+  // the line (clear of the train-number band), outer row beyond
+  // it with a 6px gap.
+  const rowMax = {above: [0, 0], below: [0, 0]};
+  labels.forEach(l => {
+    rowMax[l.side][l.row] = Math.max(rowMax[l.side][l.row], l.height);
+  });
+  const extent = side => {
+    if (!rowMax[side][0] && !rowMax[side][1]) return 0;
+    return 24 + rowMax[side][0]
+      + (rowMax[side][1] ? 6 + rowMax[side][1] : 0);
+  };
+  labels.forEach(l => {
+    if (l.side === 'above') {
+      l.top = l.row === 0 ? -24 - l.height
+        : -24 - rowMax.above[0] - 6 - l.height;
+    } else {
+      l.top = l.row === 0 ? 24 : 24 + rowMax.below[0] + 6;
+    }
+  });
+  return {labels: labels, aboveH: extent('above'),
+          belowH: extent('below'), width: width,
+          rowsPerSide: rowsPerSide};
+}
+function drawPlannedLabel(inner, plan, lineY, cls, dataset) {
+  const el = document.createElement('div');
+  el.className = cls;
+  el.style.left = plan.left + 'px';
+  el.style.top = (lineY + plan.top) + 'px';
+  el.style.width = plan.width + 'px';
+  el.style.height = plan.height + 'px';
+  el.style.transform = 'none';
+  el.style.textAlign = 'center';
+  el.textContent = plan.text;
+  if (dataset) Object.assign(el.dataset, dataset);
+  inner.appendChild(el);
+  return el;
 }
 function renderTrackView(r, fit, others) {
   // No train tracked: draw the selected station's hub lines, if any.
@@ -1980,7 +2192,7 @@ function renderTrackFallback(r) {
   const fb = document.getElementById('trackFallback');
   fb.style.display = 'block';
   fb.innerHTML = '<p><strong>Map unavailable</strong> — the Leaflet map library did not load. Calling points:</p><ol>'
-    + r.stations.map(s => '<li>' + s.name + ' — scheduled ' + s.scheduled + ', expected ' + s.expected
+    + r.stations.map(s => '<li>' + s.name + ' — scheduled ' + s.scheduled + ', expected ' + expectedTime(s)
       + (s.passed ? ' (passed)' : s.is_next ? ' (next)' : '') + occupancyLabel(s.occupancy) + '</li>').join('') + '</ol>';
 }
 function trackLabel(country, serviceId) {
@@ -2036,7 +2248,7 @@ function renderTrackMap(r, fit, others) {
       }
       (showStations ? runStations : []).forEach(s => {
         L.circleMarker([s.lat, s.lon], {radius: 4, color: '#fff', weight: 1, fillColor: c.color, fillOpacity: 0.9})
-          .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled + ' · Expected ' + s.expected)
+          .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled + ' · Expected ' + expectedTime(s))
           .on('click', () => showStationDetails(c.route.country, s))
           .addTo(trackLayerGroup);
       });
@@ -2051,7 +2263,7 @@ function renderTrackMap(r, fit, others) {
     const color = isSel ? '#0b2a6b' : s.cancelled ? '#c00' : s.passed ? '#1e40af' : s.is_next ? '#3b82f6' : '#93c5fd';
     const marker = L.circleMarker([s.lat, s.lon], {radius: isSel ? 8 : 6, color: '#fff', weight: isSel ? 3 : 1, fillColor: color, fillOpacity: 0.95})
       .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled
-        + ' · Expected ' + s.expected + (s.platform ? '<br>Platform ' + s.platform : '')
+        + ' · Expected ' + expectedTime(s) + (s.platform ? '<br>Platform ' + s.platform : '')
         + '<br>Click the dot for departures &amp; arrivals')
       .on('click', () => showStationDetails(r.country, s))
       .addTo(trackLayerGroup);
@@ -2124,7 +2336,7 @@ function renderStationLinesMap(fit) {
       const isHub = s.code === hub.key || s.name === hub.name;
       L.circleMarker([s.lat, s.lon], {radius: isHub ? 10 : 4, color: '#fff', weight: isHub ? 3 : 1,
         fillColor: isHub ? '#0b2a6b' : line.color, fillOpacity: 0.95})
-        .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled + ' · Expected ' + s.expected)
+        .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled + ' · Expected ' + expectedTime(s))
         .on('click', () => showStationDetails(line.route.country, s))
         .addTo(trackLayerGroup);
     });
@@ -2174,7 +2386,7 @@ function drawLineRow(inner, row, top, width, mainNames) {
       + (joins ? ' line-station-join' : '');
     dot.style.left = x + 'px';
     dot.style.top = (top + 40) + 'px';
-    dot.title = s.name + ' — scheduled ' + s.scheduled + ', expected ' + s.expected
+    dot.title = s.name + ' — scheduled ' + s.scheduled + ', expected ' + expectedTime(s)
       + (joins ? ' (joins the main line here)' : '');
     dot.addEventListener('click', () => showStationDetails(row.route.country, s));
     inner.appendChild(dot);
@@ -2254,9 +2466,13 @@ function renderLineView(r, others) {
   const n = main.length;
   const container = document.getElementById('trackLine');
   const W = (container && container.clientWidth) || 600;
-  const PAD = 26;
+  // PAD keeps the end station dots (and a spread tracked dot)
+  // fully inside the box; end LABELS are clamped as boxes by
+  // planStationLabels, so the whole diagram — labels included —
+  // fits the container width. Only a very long route scrolls.
+  const PAD = 18;
   let spacing = n > 1 ? (W - 2 * PAD) / (n - 1) : 0;
-  if (n > 1 && spacing < 34) spacing = 34;  // very long route: scroll
+  if (n > 1 && spacing < 28) spacing = 28;  // very long route: scroll
   if (spacing > 110) spacing = 110;
   const mainX = i => PAD + i * spacing;
   const mainRight = mainX(Math.max(0, n - 1));
@@ -2281,28 +2497,20 @@ function renderLineView(r, others) {
     c.side = side;
     c.row = sideCount[side]++;
   });
-  const ROW_DY = 72;
-  // Label bands: station labels sit further from the line
-  // (above: y-52, below: y+18) than train number labels
-  // (above: y-16, below: y+4), so the two never overlap.
-  const mainY = 26 + sideCount.above * ROW_DY + 54;
-  const height = mainY + 54 + sideCount.below * ROW_DY + 18;
-  const branchY = c => mainY + (c.side === 'above' ? -1 : 1) * (c.row + 1) * ROW_DY;
 
-  // Branch segment geometry. A segment may overlap the main
-  // line's x-range (it is offset vertically); it is shifted to
-  // stay inside the container — compressing its station spacing
-  // first — so the whole diagram fits a phone unless a branch is
+  // Branch segment geometry (x only for now; y follows once the
+  // label extents are known). A segment is shifted to stay
+  // inside the container — compressing its station spacing
+  // first — so the diagram fits a phone unless a branch is
   // extremely long. The diagonal connector just gets longer.
   let contentRight = mainRight;
   branches.forEach(c => {
-    const y = branchY(c);
     c.segments = c.runs.map(run => {
       const forkX = mainX(run.fork.mainIdx);
       const k = run.to - run.from + 1;
       let bs = Math.max(36, Math.min(84, spacing || 56));
       const avail = baseWidth - 2 * PAD;
-      if ((k - 1) * bs > avail && k > 1) bs = Math.max(30, avail / (k - 1));
+      if ((k - 1) * bs > avail && k > 1) bs = Math.max(24, avail / (k - 1));
       const segLen = (k - 1) * bs;
       const DX = 30;
       let x0 = run.dir === 'after' ? forkX + DX : forkX - DX - segLen;
@@ -2311,10 +2519,68 @@ function renderLineView(r, others) {
       const xs = [];
       for (let j = 0; j < k; j++) xs.push(x0 + j * bs);
       contentRight = Math.max(contentRight, x0 + segLen);
-      return {run: run, y: y, xs: xs, forkX: forkX};
+      return {run: run, xs: xs, forkX: forkX, spacing: bs, y: 0};
     });
   });
   const width = Math.max(baseWidth, contentRight + PAD);
+
+  // ---- label plans (explicit boxes; see planStationLabels) ----
+  const mainPlan = showStations
+    ? planStationLabels(main.map((s, i) => ({
+        station: s, x: mainX(i), endpoint: i === 0 || i === n - 1})),
+        {spacing: spacing || 56, diagramWidth: width})
+    : {labels: [], aboveH: 0, belowH: 0};
+  branches.forEach(c => {
+    c.segments.forEach(seg => {
+      seg.plan = showStations
+        ? planStationLabels(seg.xs.map((x, j) => {
+            const idx = seg.run.from + j;
+            return {station: c.route.stations[idx], x: x,
+              endpoint: idx === 0
+                || idx === (c.route.stations || []).length - 1};
+          }), {spacing: seg.spacing, diagramWidth: width,
+               outward: c.side})
+        : {labels: [], aboveH: 0, belowH: 0};
+    });
+    // Branch route label ("9708 → Milano Centrale") sits in its
+    // own band OUTSIDE the branch station labels, so it cannot
+    // collide with them or with train-number labels.
+    c.labelText = c.label + ' → ' + c.route.destination;
+    c.labelWidth = Math.max(56, Math.min(190, width - 4,
+      Math.ceil(c.labelText.length * 6.7) + 10));
+    c.labelHeight = labelBoxHeight(c.labelText, c.labelWidth, true);
+    c.stationExtent = Math.max(0, ...c.segments.map(seg =>
+      c.side === 'above' ? seg.plan.aboveH : seg.plan.belowH));
+    c.extent = c.stationExtent + 6 + c.labelHeight;
+  });
+  // Branch segment offsets from the main line: the first branch
+  // on a side sits beyond the main station labels; further
+  // branches stack beyond the previous branch's labels.
+  const branchTotal = {above: 0, below: 0};
+  ['above', 'below'].forEach(side => {
+    let nextOffset = (side === 'above' ? mainPlan.aboveH : mainPlan.belowH) + 34;
+    branches.filter(c => c.side === side)
+      .sort((a, b) => a.row - b.row)
+      .forEach(c => {
+        c.offset = nextOffset;
+        branchTotal[side] = Math.max(branchTotal[side], c.offset + c.extent);
+        nextOffset = c.offset + c.extent + 30;
+      });
+  });
+  // Main label in its own band at the very top, wrapped/clamped
+  // to the diagram width like every other label.
+  const mainLabelText = r.origin + ' → ' + r.destination;
+  const mainLabelWidth = Math.max(56, Math.min(width - 4,
+    Math.ceil(mainLabelText.length * 6.7) + 10));
+  const mainLabelHeight = labelBoxHeight(mainLabelText, mainLabelWidth, true);
+  const mainY = mainLabelHeight + 10
+    + Math.max(mainPlan.aboveH, branchTotal.above) + 6;
+  const height = mainY
+    + Math.max(mainPlan.belowH, branchTotal.below) + 10;
+  branches.forEach(c => {
+    c.y = mainY + (c.side === 'above' ? -c.offset : c.offset);
+    c.segments.forEach(seg => { seg.y = c.y; });
+  });
   inner.style.width = width + 'px';
   inner.style.height = height + 'px';
 
@@ -2326,24 +2592,16 @@ function renderLineView(r, others) {
     inner.appendChild(el);
     return el;
   };
-  // Which x-ranges have a branch segment above / below, so main
-  // station labels and train labels can keep to the other side.
-  const coverRanges = side => branches.filter(c => c.side === side)
-    .flatMap(c => c.segments.map(seg =>
-      [Math.min(seg.forkX, ...seg.xs) - 24, Math.max(seg.forkX, ...seg.xs) + 24]));
-  const coveredAbove = coverRanges('above');
-  const coveredBelow = coverRanges('below');
-  const isCovered = (ranges, x) => ranges.some(([a, b]) => x >= a && x <= b);
   const selStation = trackSelected && trackSelected.kind === 'station' ? trackSelected : null;
   const forkMainIdxs = new Set(branches.flatMap(c => c.runs.map(run => run.fork.mainIdx)));
 
-  // Main label in its own band at the top: train dot labels sit
-  // by the line, so the two never overlap. Label boxes are
-  // collected so train number labels can keep clear of them.
-  const mainLabelText = r.origin + ' → ' + r.destination;
-  addEl('line-row-label main-line-label',
-    {left: PAD + 'px', top: '4px', color: '#0b2a6b'}, mainLabelText);
-  const branchLabelBoxes = [{l: PAD, r: PAD + mainLabelText.length * 7, t: 4, b: 20}];
+  const mainLab = addEl('line-row-label main-line-label', {
+    left: '2px', top: '4px', width: mainLabelWidth + 'px',
+    height: mainLabelHeight + 'px', color: '#0b2a6b',
+    whiteSpace: 'normal', overflowWrap: 'break-word'}, mainLabelText);
+  mainLab.dataset.labelKind = 'main-route';
+  const fixedLabelBoxes = [{l: 2, r: 2 + mainLabelWidth,
+    t: 4, b: 4 + mainLabelHeight}];
 
   // Branch connectors, segments, station dots and labels first
   // (under the main line's dots).
@@ -2373,37 +2631,36 @@ function renderLineView(r, others) {
             : s.cancelled || s.passed ? 'line-station-passed'
             : s.is_next ? 'line-station-next' : 'line-station-future'),
             {left: x + 'px', top: seg.y + 'px'});
-          dot.title = s.name + ' — scheduled ' + s.scheduled + ', expected ' + s.expected;
+          dot.title = s.name + ' — scheduled ' + s.scheduled
+            + ', expected ' + expectedTime(s);
           dot.dataset.name = s.name;
           dot.addEventListener('click', () => showStationDetails(c.route.country, s));
           trackLineStationDots.push({el: dot,
             expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
             isSel: !!isSel, isHub: false, isJoin: false});
-          // Branch station labels alternate outer/inner side.
-          const outer = j % 2 === 0;
-          const labAbove = outer ? c.side === 'above' : c.side === 'below';
-          const lab = addEl('line-label',
-            {left: x + 'px', top: (labAbove ? seg.y - 52 : seg.y + 18) + 'px'},
-            s.name + ' ' + s.scheduled);
-          setLabelClamp(lab, x, width);
         }
+        seg.plan.labels.forEach(plan => {
+          drawPlannedLabel(inner, plan, seg.y, 'line-label',
+            {name: plan.station.name, labelKind: 'branch-station'});
+        });
       }
     });
-    // Branch label along the inner band, starting where the
-    // branch segment starts (the fork station's own label flips
-    // to the other side of the main line). Its box is remembered
-    // so train number labels can keep clear of it.
     const first = c.segments[0];
-    const text = c.label + ' → ' + c.route.destination;
-    const textW = text.length * 6.5;
     let labLeft = first.run.dir === 'after'
-      ? first.xs[0] : first.xs[first.xs.length - 1] - textW;
-    labLeft = Math.max(0, Math.min(labLeft, Math.max(0, width - textW)));
-    const labTop = c.side === 'above' ? mainY - 16 : mainY + 4;
+      ? first.xs[0] : first.xs[first.xs.length - 1] - c.labelWidth;
+    labLeft = Math.max(2, Math.min(labLeft,
+      Math.max(2, width - c.labelWidth - 2)));
+    const labTop = c.side === 'above'
+      ? c.y - c.stationExtent - 6 - c.labelHeight
+      : c.y + c.stationExtent + 6;
     const lab = addEl('branch-label', {
-      left: labLeft + 'px', top: labTop + 'px', color: c.color}, text);
+      left: labLeft + 'px', top: labTop + 'px',
+      width: c.labelWidth + 'px', height: c.labelHeight + 'px',
+      color: c.color}, c.labelText);
     lab.dataset.serviceId = c.route.service_id;
-    branchLabelBoxes.push({l: labLeft, r: labLeft + textW, t: labTop, b: labTop + 14});
+    lab.dataset.labelKind = 'branch-route';
+    fixedLabelBoxes.push({l: labLeft, r: labLeft + c.labelWidth,
+      t: labTop, b: labTop + c.labelHeight});
   });
 
   // The main line itself.
@@ -2412,8 +2669,7 @@ function renderLineView(r, others) {
     top: (mainY - 2) + 'px', height: '5px', background: '#0b2a6b', right: 'auto'});
   lineEl.dataset.y = String(mainY);
 
-  // Main station dots and labels (alternating above/below,
-  // flipping away from a branch segment at that x).
+  // Main station dots and their planned labels.
   if (showStations) {
     main.forEach((s, i) => {
       const x = mainX(i);
@@ -2424,27 +2680,27 @@ function renderLineView(r, others) {
         : s.is_next ? 'line-station-next' : 'line-station-future')
         + (isJoin ? ' line-station-join' : ''),
         {left: x + 'px', top: mainY + 'px'});
-      dot.title = s.name + ' — scheduled ' + s.scheduled + ', expected ' + s.expected
+      dot.title = s.name + ' — scheduled ' + s.scheduled
+        + ', expected ' + expectedTime(s)
         + (isJoin ? ' (branch joins here)' : '');
       dot.dataset.name = s.name;
       dot.addEventListener('click', () => showStationDetails(r.country, s));
       trackLineStationDots.push({el: dot,
         expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
         isSel: !!isSel, isHub: false, isJoin: isJoin});
-      let above = i % 2 === 0;
-      if (above && isCovered(coveredAbove, x) && !isCovered(coveredBelow, x)) above = false;
-      else if (!above && isCovered(coveredBelow, x) && !isCovered(coveredAbove, x)) above = true;
-      const lab = addEl('line-label',
-        {left: x + 'px', top: (above ? mainY - 52 : mainY + 18) + 'px'},
-        s.name + ' ' + s.scheduled);
-      setLabelClamp(lab, x, width);
+    });
+    mainPlan.labels.forEach(plan => {
+      drawPlannedLabel(inner, plan, mainY, 'line-label',
+        {name: plan.station.name, labelKind: 'main-station'});
     });
   }
 
-  // Train dots. Each train gets a placer: clock -> {x, y, labelDy}
-  // via anchors (shared stations on the main line, branch stations
-  // on their segment), so replay ticks and refreshes move dots
-  // along the same geometry they were drawn with.
+  // Train dots. Each train gets a placer: clock -> {x, y,
+  // labelDy, labelDx} via anchors (shared stations on the main
+  // line, branch stations on their segment), so replay ticks
+  // and refreshes move dots along the same geometry they were
+  // drawn with. Dots are clamped inside the diagram so a spread
+  // group at the origin can never clip the tracked dot.
   const anchorsFor = c => {
     const anchors = c.cls.shared.map(x =>
       ({at: x.otherIdx, x: mainX(x.mainIdx), y: mainY}));
@@ -2461,23 +2717,32 @@ function renderLineView(r, others) {
     route: c.route, label: c.label, isTracked: false, kind: c.cls.kind,
     anchors: anchorsFor(c)}));
   trains.forEach(t => {
+    t.labelWidth = Math.max(52, Math.min(110,
+      Math.ceil(String(t.label).length * 6.7) + 12));
     t.place = clockMs => {
       const idx = posIndexAt(t.route, clockMs);
       if (idx == null) return null;
       const p = interpAnchors(t.anchors, idx);
       if (!p) return null;
+      // Train-number labels sit in the inner band next to the
+      // line (station labels start 24px away): above the dot on
+      // the main line / a branch below, below the dot on a
+      // branch above — always on the side away from that line's
+      // station labels.
       let labelDy;
-      if (p.y < mainY - 4) labelDy = -16;       // on a branch above
-      else if (p.y > mainY + 4) labelDy = 4;    // on a branch below
-      else labelDy = isCovered(coveredAbove, p.x)
-        && !isCovered(coveredBelow, p.x) ? 4 : -16;
+      if (p.y < mainY - 4) labelDy = 6;         // branch above: inward
+      else labelDy = -18;                        // main / branch below
       if (t.labelDyOverride != null) labelDy = t.labelDyOverride;
-      return {x: p.x + (t.spreadDx || 0), y: p.y, labelDy: labelDy};
+      const x = Math.max(13, Math.min(p.x + (t.spreadDx || 0), width - 13));
+      return {x: x, y: p.y, labelDy: labelDy,
+              labelDx: t.labelDxOverride || 0};
     };
   });
   // Trains at the same place (e.g. two not yet departed from the
   // origin) spread horizontally so each stays visible and
-  // clickable without leaving the line.
+  // clickable without leaving the line — the whole group shifts
+  // to stay inside the diagram instead of pushing the leftmost
+  // (often the tracked) dot off the edge.
   const renderClock = othersClockMs();
   const groups = {};
   trains.forEach((t, i) => {
@@ -2491,34 +2756,58 @@ function renderLineView(r, others) {
   Object.values(groups).forEach(idx => {
     if (idx.length < 2) return;
     spread = true;
+    const dxs = idx.map((trainIdx, k) => (k - (idx.length - 1) / 2) * 16);
+    const xs = idx.map((trainIdx, k) => trains[trainIdx].initial.x + dxs[k]);
+    let shift = 0;
+    if (Math.min(...xs) < 13) shift = 13 - Math.min(...xs);
+    if (Math.max(...xs) + shift > width - 13) {
+      shift = width - 13 - Math.max(...xs);
+    }
     idx.forEach((trainIdx, k) => {
-      trains[trainIdx].spreadDx = (k - (idx.length - 1) / 2) * 16;
+      trains[trainIdx].spreadDx = dxs[k] + shift;
     });
   });
   document.getElementById('trackSpreadNote').style.display = spread ? 'block' : 'none';
-  // Train number labels must not overlap each other or the
-  // main/branch labels: if the preferred side collides, flip the
-  // label to the other side of its dot.
-  const labelBoxFor = (p, dy) => {
-    const centre = p.x < 40 ? p.x + 24 : p.x > width - 40 ? p.x - 24 : p.x;
-    return {l: centre - 24, r: centre + 24, t: p.y + dy, b: p.y + dy + 14};
-  };
+  // Train-number labels must not overlap each other or the
+  // fixed route labels: try the preferred side, then (on the
+  // main line) the other side, then sideways offsets. Station
+  // labels need no check — they are in a different band.
   const boxesOverlap = (a, b) => a.l < b.r - 2 && b.l < a.r - 2
     && a.t < b.b - 2 && b.t < a.b - 2;
-  const placedBoxes = branchLabelBoxes.slice();
+  const placedBoxes = fixedLabelBoxes.slice();
   trains.filter(t => t.initial)
     .map(t => ({t: t, p: t.place(t.isTracked ? replayClockMs() : renderClock)}))
     .sort((a, b) => a.p.x - b.p.x)
     .forEach(({t, p}) => {
-      const preferred = p.labelDy;
-      const flipped = preferred < 0 ? 4 : -16;
-      let dy = preferred;
-      if (placedBoxes.some(b => boxesOverlap(labelBoxFor(p, dy), b))
-          && !placedBoxes.some(b => boxesOverlap(labelBoxFor(p, flipped), b))) {
-        dy = flipped;
+      const onBranch = Math.abs(p.y - mainY) > 4;
+      const dyOptions = onBranch ? [p.labelDy]
+        : [p.labelDy, p.labelDy < 0 ? 6 : -18];
+      // Sideways search wide enough for long labels (demo ids):
+      // step outward until a clear slot is found.
+      const dxOptions = [0];
+      for (let d = 28; d <= 224; d += 28) dxOptions.push(-d, d);
+      let chosen = null;
+      for (const dy of dyOptions) {
+        for (const dx of dxOptions) {
+          const left = clampLabelLeft(p.x + dx, t.labelWidth, width);
+          const box = {l: left, r: left + t.labelWidth,
+            t: p.y + dy, b: p.y + dy + 15};
+          if (!placedBoxes.some(b => boxesOverlap(box, b))) {
+            chosen = {dy: dy, dx: left + t.labelWidth / 2 - p.x, box: box};
+            break;
+          }
+        }
+        if (chosen) break;
       }
-      t.labelDyOverride = dy;
-      placedBoxes.push(labelBoxFor(p, dy));
+      if (!chosen) {
+        const left = clampLabelLeft(p.x, t.labelWidth, width);
+        chosen = {dy: p.labelDy, dx: left + t.labelWidth / 2 - p.x,
+          box: {l: left, r: left + t.labelWidth,
+            t: p.y + p.labelDy, b: p.y + p.labelDy + 15}};
+      }
+      t.labelDyOverride = chosen.dy;
+      t.labelDxOverride = chosen.dx;
+      placedBoxes.push(chosen.box);
     });
   trains.forEach(t => {
     if (!t.initial) return;
@@ -2529,13 +2818,17 @@ function renderLineView(r, others) {
     dot.dataset.serviceId = t.route.service_id;
     dot.dataset.kind = t.kind;
     dot.addEventListener('click', () => trackTrain(t.route.service_id));
-    const lab = addEl('line-train-label',
-      {left: p.x + 'px', top: (p.y + p.labelDy) + 'px',
-       color: t.isTracked ? '#0b2a6b' : '#e67e22'}, t.label);
+    const lab = addEl('line-train-label', {
+      left: clampLabelLeft(p.x + p.labelDx, t.labelWidth, width) + 'px',
+      top: (p.y + p.labelDy) + 'px',
+      width: t.labelWidth + 'px', height: '15px',
+      transform: 'none',
+      color: t.isTracked ? '#0b2a6b' : '#e67e22'}, t.label);
     lab.dataset.serviceId = t.route.service_id;
-    setLabelClamp(lab, p.x, width);
+    lab.dataset.labelKind = 'train';
     trackLineTrainDots.push({el: dot, labelEl: lab, route: t.route,
-      place: t.place, isTracked: t.isTracked, width: width});
+      place: t.place, isTracked: t.isTracked, width: width,
+      labelWidth: t.labelWidth});
   });
 }
 // Station-hub lines as schematic rows: one row per line through the
@@ -2570,13 +2863,13 @@ function trackDetailsBox() {
 }
 function boardRowHtml(country, s, kind) {
   const other = kind === 'arrival' ? s.origin : s.destination;
-  const cls = s.cancelled ? 'cancelled' : (s.delay_minutes ? 'late' : 'ontime');
-  const status = s.cancelled ? 'Cancelled' : (s.delay_minutes ? s.delay_minutes + ' min late' : 'On time');
+  const cls = delayClass(s);
+  const status = s.cancelled ? 'Cancelled' : delayLabel(s.delay_minutes);
   // Belgium only: iRail occupancy, shown only when reported.
   const occ = country === 'be' ? occupancyLabel(s.occupancy) : '';
   return '<tr class="detail-row" onclick="trackTrain(\\'' + s.service_id + '\\')">'
     + '<td><strong>' + (s.uid || '—') + '</strong></td>'
-    + '<td>' + s.scheduled + '</td><td class="' + cls + '">' + (s.cancelled ? 'Cancelled' : s.expected) + '</td>'
+    + '<td>' + s.scheduled + '</td><td class="' + cls + '">' + (s.cancelled ? 'Cancelled' : expectedTime(s)) + '</td>'
     + '<td>' + other + '</td><td>' + (s.operator || '') + '</td>'
     + '<td>' + (s.platform || '—') + '</td><td class="' + cls + '">' + status + occ + '</td></tr>';
 }

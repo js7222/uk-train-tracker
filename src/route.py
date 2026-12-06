@@ -137,6 +137,50 @@ def _norm_name(name: str) -> str:
     return re.sub(r"\s+", " ", text).strip()
 
 
+_CLOCK_RE = re.compile(r"^\d{1,2}:\d{2}$")
+
+
+def _expected_clock(expected, scheduled) -> str:
+    """An expected TIME, always: providers variously report the
+    words "On time" / "Delayed" in their expected field, and the
+    page renders "Departs <station> <expected>" — which read
+    "Departs Venezia S.lucia On time · On time" live. A non-clock
+    expected falls back to the scheduled time; lateness itself is
+    carried by delay_minutes/status, never by this string."""
+    expected = str(expected or "")
+    if _CLOCK_RE.match(expected):
+        return expected
+    scheduled = str(scheduled or "")
+    return scheduled if _CLOCK_RE.match(scheduled) else expected
+
+
+def _service_key(country: str, service_id) -> str:
+    """Canonical identity of a service, for dedupe and for keeping
+    the tracked train out of its own nearby list.
+
+    Italy ids are IT:{origin}:{number}:{timestampMs}, but the
+    timestamp is not stable: boards embed the service DATE at
+    midnight (ViaggiaTreno's dataPartenzaTreno), while a deep link
+    may embed the departure moment itself (the parent computed
+    22:39 for train 3447; the board's id for the same train ends
+    in that date's midnight). Exact-string comparison therefore
+    let 3447 appear as its own neighbour. Canonicalise the
+    timestamp to its Europe/Rome calendar date; origin + number +
+    date identifies the working. Other countries' ids are already
+    stable, so they key on the exact string."""
+    sid = str(service_id or "")
+    if country == "it":
+        parts = sid.split(":")
+        if len(parts) == 4 and parts[0] == "IT":
+            try:
+                ts_ms = int(parts[3])
+            except ValueError:
+                return sid
+            day = datetime.fromtimestamp(ts_ms / 1000, TZ["it"]).date()
+            return f"IT:{parts[1]}:{parts[2]}:{day.isoformat()}"
+    return sid
+
+
 def _hhmm_to_ts(hhmm: str, tz: ZoneInfo, now: datetime) -> int | None:
     """Convert a "HH:MM" time to unix seconds, assuming today, with
     midnight rollover: if the time is more than 12h from now, shift
@@ -279,7 +323,8 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
             "lat": float(lat),
             "lon": float(lon),
             "scheduled": point.get("scheduled") or "",
-            "expected": point.get("expected") or "",
+            "expected": _expected_clock(point.get("expected"),
+                                        point.get("scheduled")),
             "platform": point.get("platform") or "",
             "cancelled": bool(point.get("cancelled")),
             "passed": departed,
@@ -426,7 +471,9 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
         "origin": details.get("origin", stations[0]["name"]),
         "destination": details.get("destination", stations[-1]["name"]),
         "scheduled": details.get("scheduled", stations[0]["scheduled"]),
-        "expected": details.get("expected", stations[0]["expected"]),
+        "expected": _expected_clock(
+            details.get("expected", stations[0]["expected"]),
+            details.get("scheduled", stations[0]["scheduled"])),
         "delay_minutes": delay,
         "cancelled": bool(details.get("cancelled")),
         "generated_at": now.isoformat(timespec="seconds"),
@@ -575,7 +622,12 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     tracked = build_route(country, service_id, at=at)
     dest_norm = _norm_name(tracked["destination"])
     others: list[dict] = []
-    seen = {tracked["service_id"]}
+    # Canonical keys, not raw ids: the tracked train must never be
+    # its own neighbour even when the board's id for it differs
+    # from the id it was tracked by (Italy timestamp aliases — see
+    # _service_key). Seed with both spellings.
+    seen = {_service_key(country, tracked["service_id"]),
+            _service_key(country, service_id)}
     board_note = None
     if not boards_ok:
         board_note = ("Other trains can't be shown for that time for "
@@ -616,15 +668,23 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
         a single slow route build must not stall the response."""
         if len(others) >= MAX_OTHERS:
             return False
-        if svc.get("service_id") in seen or svc.get("cancelled"):
+        key = _service_key(country, svc.get("service_id"))
+        if not svc.get("service_id") or key in seen or svc.get("cancelled"):
             return False
         if not _has_budget(NEARBY_ROUTE_MIN_REMAINING):
             return False
-        seen.add(svc.get("service_id"))
+        seen.add(key)
         try:
             other_route = build_route(country, svc["service_id"], at=at)
         except Exception:  # noqa: BLE001 — skip this train
             return False
+        # The routed train may carry yet another spelling of an id
+        # already shown (or of the tracked train): check again
+        # before it reaches the list.
+        routed_key = _service_key(country, other_route.get("service_id"))
+        if routed_key != key and routed_key in seen:
+            return False
+        seen.add(routed_key)
         others.append(_route_summary(other_route, match=match))
         return True
 
