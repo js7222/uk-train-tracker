@@ -393,6 +393,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 .track-fallback{border:1px solid #888;border-radius:6px;padding:10px}
 .nearby-row{padding:6px 10px;border:1px solid #ccc;border-radius:4px;margin:4px 0;cursor:pointer}
 .nearby-row:hover{background:#eef}
+#trackStops{margin:10px 0}
+.stops-table{font-size:14px}
+.stops-table td,.stops-table th{padding:4px 6px}
+.stop-row{cursor:pointer}
+.stop-row:hover{background:#eef}
+.stop-passed{opacity:.45}
+.stop-next{background:#dbeafe;font-weight:bold}
+.stop-next:hover{background:#bfdbfe}
+.stop-origin .stop-name,.stop-destination .stop-name{font-weight:bold}
+.stop-name{overflow-wrap:anywhere}
+.stop-tag{display:inline-block;margin-left:6px;padding:0 6px;border-radius:8px;background:#2563eb;color:#fff;font-size:11px;font-weight:bold;vertical-align:1px;white-space:nowrap}
+.stop-passed .stop-tag{background:#94a3b8}
 button.viewbtn{padding:6px 14px;margin-right:4px;border:1px solid #888;border-radius:6px;background:#eee}
 button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-weight:bold}
 #trackLine{position:relative;border:1px solid #888;border-radius:6px;overflow-x:auto;background:#fbfdff}
@@ -612,6 +624,7 @@ small{color:#555}
 <div id="trackFallback" class="track-fallback" style="display:none"></div>
 </div>
 <div id="trackDetails" style="display:none"></div>
+<div id="trackStops" style="display:none"><h3>Stops</h3><div id="stopsList"></div></div>
 <div id="trackNearby"><h3>Other trains nearby</h3><div id="nearbyList"><p>No train selected yet.</p></div></div>
 </div>
 
@@ -1178,6 +1191,15 @@ function applyTrackModeVisibility() {
   }
   document.getElementById('trackNearby').style.display =
     trackMode === 'train' && showOthers && trackCurrent ? 'block' : 'none';
+  // The stops list belongs to Train view; it is populated (hidden)
+  // by a background route load in Station view so toggling back
+  // shows it at once, with no fetch and no Loading blank.
+  const stopsBox = document.getElementById('trackStops');
+  const stopsList = document.getElementById('stopsList');
+  if (stopsBox) {
+    stopsBox.style.display = trackMode === 'train' && trackCurrent
+      && stopsList && stopsList.children.length ? 'block' : 'none';
+  }
   document.getElementById('trackDetails').style.display =
     trackMode === 'station' && trackSelected ? 'block' : 'none';
   const hasActiveSelection = trackMode === 'train' ? !!trackCurrent : !!trackSelected;
@@ -1224,6 +1246,7 @@ function setTrackMode(mode) {
         && serviceKey(trackData.tracked.service_id)
           === serviceKey(trackCurrent.serviceId)) {
       updateTrackInfo(trackData.tracked, replayClockMs());
+      renderStopsList(trackData.tracked, replayClockMs(), false);
       renderTrackView(trackData.tracked, false, trackData.others || []);
     } else {
       document.getElementById('trackInfo').innerHTML = '<p>Loading train…</p>';
@@ -1317,6 +1340,7 @@ function startTracking(countryArg, serviceIdArg) {
   if (!sameTrain && !cacheLookup(routeCache,
       routeCacheKey(country, serviceId), ROUTE_CACHE_TTL_MS)) {
     clearTrackRender();
+    clearStopsList();
     document.getElementById('nearbyList').innerHTML =
       '<p>Loading other trains…</p>';
     document.getElementById('trackInfo').innerHTML = '<p>Loading train…</p>';
@@ -1345,6 +1369,7 @@ function stopTracking() {
   nearbyFailed = false;
   trackBranches = [];
   trackBranchKey = null;
+  clearStopsList();
   document.getElementById('nearbyList').innerHTML =
     '<p>No train selected yet.</p>';
   if (trackSelected) {
@@ -1882,7 +1907,11 @@ function refreshPositions() {
   };
   updStations(trackLineStationDots, true);
   updStations(trackMapStationMarkers, false);
-  if (trackData) updateTrackInfo(trackData.tracked, clock);
+  if (trackData) {
+    updateTrackInfo(trackData.tracked, clock);
+    // Passed/next in the stops list follow the replay clock.
+    renderStopsList(trackData.tracked, clock, false);
+  }
 }
 function setReplaySpeed() {
   if (!replay) return;
@@ -2052,6 +2081,161 @@ function updateTrackInfo(r, clockMs) {
     + (updated ? ' · Updated ' + updated : '')
     + (r.unmapped_stops ? ' · ' + r.unmapped_stops + ' stop(s) unmapped' : '') + '</small></p>';
 }
+// ---------------------------------------------------------- stops list
+// The tracked train's calling points, in Train view below the
+// diagram: every stop in order with scheduled/expected times,
+// platform where known, and the delay wording shown once (plus
+// Belgium occupancy where reported). Everything comes from the
+// route payload already on hand — no extra fetch — so a cached
+// train renders its stops instantly and a refresh replaces them
+// in place, never blanking to "Loading…" over data we have.
+// Passed stops are faded, the next stop is highlighted, and
+// clicking a row opens that station in Station view, exactly
+// like clicking its circle on the diagram.
+function clearStopsList() {
+  const list = document.getElementById('stopsList');
+  if (list) { list.innerHTML = ''; delete list.dataset.serviceKey; }
+  const box = document.getElementById('trackStops');
+  if (box) box.style.display = 'none';
+}
+// Per-stop delay in minutes: the payload's own figure when a
+// provider supplies one, else expected minus scheduled from the
+// timestamps (mirrors route.py _delay_for), else the clock
+// strings with midnight wrap.
+function stopDelayMinutes(s) {
+  if (typeof s.delay_minutes === 'number') return s.delay_minutes;
+  if (s.expected_ts != null && s.scheduled_ts != null) {
+    return Math.round((s.expected_ts - s.scheduled_ts) / 60);
+  }
+  const mins = v => {
+    if (!isClockTime(v)) return null;
+    return parseInt(v.slice(0, 2), 10) * 60 + parseInt(v.slice(3, 5), 10);
+  };
+  const sched = mins(s.scheduled);
+  const exp = mins(expectedTime(s));
+  if (sched == null || exp == null) return null;
+  let diff = exp - sched;
+  if (diff < -720) diff += 1440;
+  if (diff > 720) diff -= 1440;
+  return diff;
+}
+// Passed/next per stop at a clock (live now, or the replay
+// clock). Live merges the provider's passed flag with the
+// timestamps (a cached payload ages gracefully between
+// refreshes); replay follows the replay clock alone, so ticks
+// and seeks move the highlight with no refetch. Next is the
+// first stop not yet passed, mirroring the server and
+// positionAt's 2-minute at-station window.
+function stopStates(r, clockMs) {
+  const clockS = clockMs / 1000;
+  let nextFound = false;
+  return (r.stations || []).map(s => {
+    const e = s.expected_ts != null ? s.expected_ts : s.scheduled_ts;
+    let passed;
+    if (replay && e != null) passed = e <= clockS - 120;
+    else passed = !!s.passed || (e != null && e <= clockS - 120);
+    const isNext = !passed && !nextFound;
+    if (isNext) nextFound = true;
+    return {passed: passed, isNext: isNext};
+  });
+}
+function stopTagText(index, count, state) {
+  const parts = [];
+  if (index === 0) parts.push('Origin');
+  if (index === count - 1 && count > 1) parts.push('Destination');
+  if (state.isNext) parts.push('Next stop');
+  return parts.join(' · ');
+}
+// Passed/next classes and tags only — used on replay ticks so
+// the rows (and any click in flight on them) are never rebuilt
+// once a second.
+function updateStopRowStates(r, clockMs) {
+  const list = document.getElementById('stopsList');
+  if (!list) return;
+  const states = stopStates(r, clockMs);
+  const rows = list.querySelectorAll('.stop-row');
+  rows.forEach((row, i) => {
+    if (i >= states.length) return;
+    row.classList.toggle('stop-passed', states[i].passed);
+    row.classList.toggle('stop-next', states[i].isNext);
+    const tag = row.querySelector('.stop-tag');
+    if (tag) {
+      const text = stopTagText(i, states.length, states[i]);
+      tag.textContent = text;
+      tag.style.display = text ? '' : 'none';
+    }
+  });
+}
+function renderStopsList(r, clockMs, rebuild) {
+  const list = document.getElementById('stopsList');
+  if (!list) return;
+  if (!r || !(r.stations || []).length) { clearStopsList(); return; }
+  const key = serviceKey(r.service_id);
+  if (!rebuild && list.dataset.serviceKey === key
+      && list.querySelectorAll('.stop-row').length === r.stations.length) {
+    updateStopRowStates(r, clockMs);
+    applyTrackModeVisibility();
+    return;
+  }
+  const states = stopStates(r, clockMs);
+  const table = document.createElement('table');
+  table.className = 'stops-table';
+  const head = document.createElement('tr');
+  ['Stop', 'Scheduled', 'Expected', 'Platform', 'Status'].forEach(h => {
+    const th = document.createElement('th');
+    th.textContent = h;
+    head.appendChild(th);
+  });
+  table.appendChild(head);
+  r.stations.forEach((s, i) => {
+    const row = document.createElement('tr');
+    row.className = 'stop-row'
+      + (states[i].passed ? ' stop-passed' : '')
+      + (states[i].isNext ? ' stop-next' : '')
+      + (i === 0 ? ' stop-origin' : '')
+      + (i === r.stations.length - 1 && r.stations.length > 1
+        ? ' stop-destination' : '');
+    row.dataset.index = String(i);
+    row.dataset.name = s.name || '';
+    row.title = 'Show ' + (s.name || 'station') + ' in Station view';
+    const nameCell = document.createElement('td');
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'stop-name';
+    nameSpan.textContent = s.name || '';
+    nameCell.appendChild(nameSpan);
+    const tag = document.createElement('span');
+    tag.className = 'stop-tag';
+    const tagText = stopTagText(i, r.stations.length, states[i]);
+    tag.textContent = tagText;
+    tag.style.display = tagText ? '' : 'none';
+    nameCell.appendChild(tag);
+    row.appendChild(nameCell);
+    const schedCell = document.createElement('td');
+    schedCell.textContent = s.scheduled || '—';
+    row.appendChild(schedCell);
+    const expCell = document.createElement('td');
+    expCell.className = delayClass(
+      {cancelled: s.cancelled, delay_minutes: stopDelayMinutes(s)});
+    expCell.textContent = expectedTime(s) || '—';
+    row.appendChild(expCell);
+    const platCell = document.createElement('td');
+    platCell.textContent = s.platform || '—';
+    row.appendChild(platCell);
+    const statusCell = document.createElement('td');
+    statusCell.className = expCell.className;
+    statusCell.textContent = s.cancelled ? 'Cancelled'
+      : delayLabel(stopDelayMinutes(s)) + occupancyLabel(s.occupancy);
+    row.appendChild(statusCell);
+    // Same as clicking the station's circle: Station view for
+    // that station, train retained for the toggle back.
+    row.addEventListener('click', () => showStationDetails(r.country, s));
+    table.appendChild(row);
+  });
+  list.innerHTML = '';
+  list.appendChild(table);
+  list.dataset.serviceKey = key;
+  applyTrackModeVisibility();
+}
 // Render a route payload (from cache or fresh fetch) and kick off
 // the other-trains load. Other trains already on hand — from the
 // previous refresh of this train, or the nearby cache when
@@ -2060,6 +2244,9 @@ function updateTrackInfo(r, clockMs) {
 // over data we already have.
 function renderLoadedRoute(r, fit, myKey) {
   updateTrackInfo(r, replayClockMs());
+  // Stops come from this same payload: render them with the
+  // route, from cache or fresh fetch alike, no extra request.
+  renderStopsList(r, replayClockMs(), true);
   updateBanner();
   const sameTrain = trackData && trackData.tracked
     && serviceKey(trackData.tracked.service_id) === serviceKey(r.service_id);
@@ -2190,6 +2377,7 @@ async function loadRoute(fit) {
       return;
     }
     trackData = null;
+    clearStopsList();
     if (trackMode === 'train') {
       clearTrackRender();
       info.innerHTML = '<p style="color:#c00">Error loading route: '
