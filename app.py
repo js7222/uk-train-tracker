@@ -21,9 +21,9 @@ app runs in demo mode with clearly labelled generated data.
   GET  /api/route?country=uk|it|be|de&serviceId=...
          -> route polyline + live/estimated train position for the map
   GET  /api/nearby?country=uk|it|be|de&serviceId=...
-         -> the tracked route + up to 8 other trains: same-route
-            (max 5) plus nearby trains at stations along the route
-            (max 3 extra), each with a "match" field
+         -> the tracked route + up to 8 other trains in both
+            directions, classified by shared stations, each with
+            "match" (same-route/nearby) and "direction" fields
   GET  /api/history?station=HRH&date=YYYY-MM-DD
   GET  /api/stats?station=HRH&days=7
   GET/POST/DELETE /api/watchlist  -> stations polled every 5 minutes
@@ -1710,11 +1710,17 @@ function replaySeek() {
 function nearbyRow(o) {
   const status = o.cancelled ? 'Cancelled' : delayLabel(o.delay_minutes);
   const next = o.next_stop ? ' · Next: <strong>' + o.next_stop.name + '</strong> ' + expectedTime(o.next_stop) : '';
+  const reverse = o.direction === 'reverse';
+  const match = (o.match === 'nearby' ? 'nearby' : 'same route')
+    + (reverse ? ' · opposite direction' : '');
   return '<div class="nearby-row" onclick="trackTrain(\\'' + o.service_id + '\\')">'
-    + '<span class="nearby-train-icon train-marker train-triangle" data-marker="train" aria-hidden="true">'
+    + '<span class="nearby-train-icon train-marker train-triangle '
+    + (reverse ? 'train-direction-left' : 'train-direction-right')
+    + '" data-marker="train" data-direction="' + (reverse ? 'left' : 'right')
+    + '" aria-hidden="true">'
     + trainTriangleSvg(false) + '</span>'
     + '<strong>' + o.label + '</strong> ' + o.scheduled + ' → ' + o.destination
-    + ' · ' + status + ' · ' + (o.match === 'nearby' ? 'nearby' : 'same route') + next + '</div>';
+    + ' · ' + status + ' · ' + match + next + '</div>';
 }
 function renderNearbyList(others) {
   // Never the tracked train itself, never a duplicate — even if

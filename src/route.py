@@ -24,6 +24,7 @@ import math
 import re
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor, wait
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -39,9 +40,17 @@ TZ = {
     "de": ZoneInfo("Europe/Berlin"),
 }
 AT_STATION_WINDOW = 120  # seconds either side of a point's expected time
-MAX_SAME_ROUTE = 5  # cap on same-route trains in /api/nearby
-MAX_NEARBY_EXTRA = 3  # cap on extra "nearby" (proximity) trains
 MAX_OTHERS = 8  # total cap on other trains shown on the map / in /api/nearby
+# Nearby selection reserves room for trains coming the other way:
+# aim for 2-3 reverse-direction neighbours when they exist around
+# the anchor, without letting them (or same-direction trains) take
+# every slot. Candidates are routed in parallel from a bounded
+# pool — serial routing burned the whole budget on busy corridors
+# (8506 Napoli -> Bolzano returned one neighbour in 24s live).
+MAX_REVERSE_OTHERS = 3
+NEARBY_CANDIDATES_TO_ROUTE = 15
+NEARBY_ROUTE_WORKERS = 5
+NEARBY_BOARD_WORKERS = 4
 # Wall-clock budget for the whole /api/nearby fan-out (tracked route
 # plus boards plus routing each other train). Live, one slow upstream
 # (ViaggiaTreno from Render) used to blow the response past 100s,
@@ -451,8 +460,9 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
     }
 
 
-def _origin_board(country: str, station: dict, when: datetime | None = None) -> dict:
-    """Departure board for one station on the tracked train's route.
+def _station_board(country: str, station: dict, kind: str = "departure",
+                   when: datetime | None = None) -> dict:
+    """Board for one station on the tracked train's route.
 
     ``station`` is one of the route's station dicts (name + code).
     UK and Germany boards take the station code (CRS / numeric stop
@@ -467,12 +477,12 @@ def _origin_board(country: str, station: dict, when: datetime | None = None) -> 
     anchor time."""
     if country == "uk":
         return darwin.get_board(station.get("code") or "", rows=20,
-                                kind="departure", when=when)
+                                kind=kind, when=when)
     provider = europe.get_provider(country)
     key = station.get("name") or "" if country == "be" else station.get("code") or ""
     if country == "be":
         key = key.split("/")[0].strip()
-    return provider.get_board(key, kind="departure", rows=20, when=when)
+    return provider.get_board(key, kind=kind, rows=20, when=when)
 
 
 def _route_label(country: str, service_id: str) -> str:
@@ -486,16 +496,20 @@ def _route_label(country: str, service_id: str) -> str:
     return service_id
 
 
-def _route_summary(route: dict, match: str = "same-route") -> dict:
+def _route_summary(route: dict, match: str = "same-route",
+                   direction: str = "same", shared_stations: int = 0) -> dict:
     """Slimmed route for the other trains on the map: position and
     next stop, but no stations list and no polyline, to keep the
-    /api/nearby payload small. ``match`` is "same-route" (same
-    destination / ahead on the tracked train's route) or "nearby"
-    (a train at a station along the route, not necessarily going
-    the same way)."""
+    /api/nearby payload small. ``match`` is "same-route" only when
+    the train shares BOTH endpoints with the tracked train (either
+    direction — a reverse working is same-route), else "nearby"
+    for a partial/proximity train. ``direction`` is relative to
+    the tracked train: "same", "reverse" or "other"."""
     return {
         "service_id": route["service_id"],
         "match": match,
+        "direction": direction,
+        "shared_stations": shared_stations,
         "label": _route_label(route["country"], route["service_id"]),
         "operator": route["operator"],
         "origin": route["origin"],
@@ -511,64 +525,150 @@ def _route_summary(route: dict, match: str = "same-route") -> dict:
     }
 
 
+def _station_index_maps(stations: list[dict]) -> tuple[dict, dict]:
+    """(code -> index, normalised name -> index) for a route's
+    stations, for matching another train's calling points (and
+    board destinations/origins) against the tracked route."""
+    by_code: dict[str, int] = {}
+    by_name: dict[str, int] = {}
+    for i, s in enumerate(stations):
+        code = str(s.get("code") or "").strip().upper()
+        if code and code not in by_code:
+            by_code[code] = i
+        name = _norm_name(str(s.get("name") or "").split("/")[0])
+        if name and name not in by_name:
+            by_name[name] = i
+    return by_code, by_name
+
+
+def _endpoint_index(by_code: dict, by_name: dict, code, name) -> int | None:
+    code = str(code or "").strip().upper()
+    if code and code in by_code:
+        return by_code[code]
+    return by_name.get(_norm_name(str(name or "").split("/")[0]))
+
+
+def _classify_other(tracked: dict, other: dict, hint_direction: str,
+                    hint_score: float, anchor_ts: int,
+                    tracked_idx: float) -> dict:
+    """Classify a routed candidate against the tracked route by
+    SHARED STATIONS — not by its destination name. The old
+    destination-name gate excluded exactly the trains James
+    expects on a corridor: Roma -> Milano shares Roma, Firenze
+    and Bologna with Napoli -> Bolzano, but Milano is not a
+    calling point of the tracked train, so it was filtered out
+    before routing. Direction comes from the order the train
+    visits shared stations; "same-route" means it shares both
+    endpoints, in either direction."""
+    stations = tracked["stations"]
+    n = len(stations)
+    by_code, by_name = _station_index_maps(stations)
+    shared: list[tuple[int, int]] = []  # (other idx, tracked idx)
+    seen_main: set[int] = set()
+    for oi, s in enumerate(other.get("stations") or []):
+        mi = _endpoint_index(by_code, by_name, s.get("code"), s.get("name"))
+        if mi is not None and mi not in seen_main:
+            shared.append((oi, mi))
+            seen_main.add(mi)
+    if len(shared) >= 2:
+        score_sign = sum(
+            (shared[i][1] > shared[i - 1][1]) - (shared[i][1] < shared[i - 1][1])
+            for i in range(1, len(shared)))
+        direction = "same" if score_sign > 0 else "reverse" if score_sign < 0 \
+            else hint_direction
+    else:
+        direction = hint_direction
+    same_route = n >= 2 and 0 in seen_main and (n - 1) in seen_main
+    span = (max(seen_main) - min(seen_main)) if len(seen_main) >= 2 else 0
+
+    times = [t for t in (_ts(s.get("expected_ts")) or _ts(s.get("scheduled_ts"))
+                         for s in other.get("stations") or []) if t is not None]
+    active = bool(times) and min(times) <= anchor_ts <= max(times)
+    if active or not times:
+        outside_minutes = 0.0
+    elif anchor_ts < min(times):
+        outside_minutes = (min(times) - anchor_ts) / 60.0
+    else:
+        outside_minutes = (anchor_ts - max(times)) / 60.0
+
+    # Where the train sits along the TRACKED line (station-index
+    # space), interpolated over shared stations — so a reverse
+    # train at the far end scores below one about to pass us.
+    main_pos = tracked_idx
+    if shared:
+        other_stations = other.get("stations") or []
+        progress = (other.get("position") or {}).get("progress") or 0
+        other_pos = progress * max(0, len(other_stations) - 1)
+        if other_pos <= shared[0][0]:
+            main_pos = float(shared[0][1])
+        elif other_pos >= shared[-1][0]:
+            main_pos = float(shared[-1][1])
+        else:
+            for (o0, m0), (o1, m1) in zip(shared, shared[1:]):
+                if o0 <= other_pos <= o1:
+                    frac = (other_pos - o0) / (o1 - o0) if o1 > o0 else 0
+                    main_pos = m0 + (m1 - m0) * frac
+                    break
+
+    score = (len(shared) * 24 + span * 8
+             + (36 if same_route else 0)
+             + (34 if active else -min(36.0, outside_minutes * 0.45))
+             - min(30.0, abs(main_pos - tracked_idx) * 6)
+             + hint_score * 0.2)
+    if len(shared) == 1:
+        score -= 20  # a local touching one station, or a branch join
+    elif not shared:
+        score -= 70  # proximity only; fills a list, never leads it
+    return {
+        "direction": direction,
+        "match": "same-route" if same_route else "nearby",
+        "shared_stations": len(shared),
+        "active": active,
+        "score": score,
+    }
+
+
 def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     """The tracked train's full route plus up to ``MAX_OTHERS`` other
     trains, for the Track map. ``at`` is a unix-seconds anchor —
     the replay clock, or in live mode the tracked train's
     departure/arrival time when it is not currently running, so
     nearby trains are the ones around it rather than this
-    morning's. It is passed through to every route build: each
-    other train's position is interpolated at the same moment,
-    and its own origin timestamp makes its route date-correct.
-    Boards are only used where they can be anchored at ``at``
-    (Italy and UK demo past/future; Belgium future only) —
+    morning's. Boards are only used where they can be anchored at
+    ``at`` (Italy and UK demo past/future; Belgium future only) —
     Germany and live Darwin have no anchored boards, so their
     other-trains list is empty with a note, rather than showing
     current trains as if they ran at the anchor time.
 
-    Same-route trains first (up to ``MAX_SAME_ROUTE``): services
-    departing from the tracked train's origin station (falling back
-    to its next stop's station if that board fails) whose
-    destination is the tracked train's destination, or one of the
-    tracked train's calling points after that board station (stops
-    already passed do not count — a train to one of those is going
-    the other way).
-    Then proximity trains (up to ``MAX_NEARBY_EXTRA`` extra):
-    services departing from up to the next 2 stations along the
-    tracked train's route, any destination — trains nearby on the
-    corridor, not necessarily going the same way.
-    Each other train carries a ``match`` field, "same-route" or
-    "nearby". The tracked service itself and cancelled services are
-    excluded. Each other train is routed with ``build_route``
-    inside try/except and skipped on failure — one bad upstream
-    (e.g. iRail has no journey data for Eurostar services) never
-    breaks the whole response, and if the boards fail the tracked
-    route is still returned with ``others`` empty.
+    Selection (rebuilt 6 Dec 2026 after James found one neighbour
+    on the Napoli-Roma corridor and arrows pointing one way):
+    departure boards at the tracked train's current segment and
+    the next two stations, plus arrivals at the segment start
+    (the one extra board — it catches reverse trains approaching
+    or terminating there; Belgium's raw board carries both kinds,
+    so there it is a cache hit). Candidates from those boards are
+    taken in BOTH directions; destination/origin names are only a
+    prioritisation hint for which candidates to route first.
+    A bounded pool is routed in parallel, then classified by
+    shared stations with the tracked route (see
+    ``_classify_other``) and selected with reserved slots for
+    reverse-direction trains. The tracked service itself
+    (canonical identity) and cancelled services are excluded.
 
-    Time budget: the whole fan-out (boards plus routing each other
-    train) is capped at ``NEARBY_BUDGET_SECONDS`` wall-clock. Once
-    the budget is nearly spent, no new upstream work is started and
-    the trains found so far are returned — same-route first, so a
-    slow upstream degrades to a short list, never a hung response.
-    The tracked route itself is always built first and is not
-    subject to the budget (the client loads the route separately
-    and only asks for nearby in the background)."""
+    Time budget: the whole fan-out is capped at
+    ``NEARBY_BUDGET_SECONDS`` wall-clock; boards and candidate
+    routes run in parallel inside it, and whatever has completed
+    by the deadline is returned — a slow upstream degrades to a
+    short list, never a hung response. The tracked route itself
+    is built first (through the route cache) and is not subject
+    to the budget."""
     country = (country or "").strip().lower()
     started = time.monotonic()
     tz = TZ[country]
     when = datetime.fromtimestamp(at, tz) if at is not None else None
-    # Which boards can be anchored at ``at`` (a replay moment, or —
-    # in live mode — the tracked train's departure/arrival time
-    # when it is not currently running, so nearby trains are the
-    # ones around IT, not this morning's):
-    #   * Italy: ViaggiaTreno takes a date — past and future.
-    #   * UK demo: generated around ``when`` — past and future.
-    #   * Belgium: iRail liveboard takes date/time and serves
-    #     future boards (verified live), but a past moment returns
-    #     empty — anchor to now/future only.
-    #   * Germany and live Darwin: no anchored boards; skip the
-    #     fan-out and say so, instead of matching against current
-    #     trains as if they ran at the anchor time.
+    anchor_ts = int(at) if at is not None else int(time.time())
+    anchor_dt = datetime.fromtimestamp(anchor_ts, tz)
+    # Which boards can be anchored at ``at`` (see docstring).
     if at is None or country == "it" \
             or (country == "uk" and not darwin.darwin_configured()):
         boards_ok = True
@@ -580,21 +680,14 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     def _budget_left() -> float:
         return NEARBY_BUDGET_SECONDS - (time.monotonic() - started)
 
-    def _has_budget(min_remaining: float = NEARBY_MIN_REMAINING) -> bool:
-        return _budget_left() > min_remaining
-
     # Through the route cache: the page fetches the tracked route
     # and each other train's route (branches) separately, and
     # switching trains re-asks for all of them — sharing the cache
     # means those are hits, not fresh upstream builds, and
     # concurrent identical builds coalesce into one.
     tracked = cached_route(country, service_id, at=at)
-    dest_norm = _norm_name(tracked["destination"])
-    others: list[dict] = []
-    # Canonical keys, not raw ids: the tracked train must never be
-    # its own neighbour even when the board's id for it differs
-    # from the id it was tracked by (Italy timestamp aliases — see
-    # _service_key). Seed with both spellings.
+    stations = tracked["stations"]
+    n = len(stations)
     seen = {_service_key(country, tracked["service_id"]),
             _service_key(country, service_id)}
     board_note = None
@@ -603,111 +696,214 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                       + {"be": "Belgium", "de": "Germany", "uk": "live UK data"}[country]
                       + " — showing this train only.")
 
-    stations = tracked["stations"]
-    board_stations: list[dict] = []
-    if stations:
-        board_stations.append(stations[0])
-    nxt = tracked.get("next_stop") or {}
-    for s in stations[1:]:
-        if s["name"] == nxt.get("name"):
-            board_stations.append(s)
-            break
+    others: list[dict] = []
+    if boards_ok and n:
+        progress = (tracked.get("position") or {}).get("progress") or 0
+        tracked_idx = progress * max(0, n - 1)
+        segment_idx = max(0, min(n - 1, int(math.floor(tracked_idx + 1e-9))))
+        if tracked.get("status") == "arrived":
+            segment_idx = n - 1
+        dep_indices: list[int] = []
+        for idx in (segment_idx, segment_idx + 1, segment_idx + 2,
+                    segment_idx - 1, segment_idx - 2):
+            if 0 <= idx < n and idx not in dep_indices:
+                dep_indices.append(idx)
+            if len(dep_indices) >= 3:
+                break
+        board_specs = [(idx, "departure") for idx in dep_indices]
+        board_specs.append((segment_idx, "arrival"))
 
-    board = None
-    board_station = None
-    for station in board_stations:
-        if not boards_ok or not _has_budget():
-            break
+        # Boards in parallel, inside the budget: serial board +
+        # serial route builds are what made a corridor take 24s.
+        boards: list[tuple[int, str, dict]] = []
+        executor = ThreadPoolExecutor(max_workers=NEARBY_BOARD_WORKERS)
         try:
-            candidate = _origin_board(country, station, when=when)
-        except Exception:  # noqa: BLE001 — try the next station
-            continue
-        if candidate and candidate.get("services"):
-            board = candidate
-            board_station = station
-            break
-
-    def _is_same_route(svc_dest_norm: str) -> bool:
-        return svc_dest_norm == dest_norm or svc_dest_norm in later_names
-
-    def _try_add(svc: dict, match: str) -> bool:
-        """Route one candidate train and append its summary.
-        Returns True if it was added. Failures are skipped, and
-        nothing is started once the time budget is nearly spent —
-        a single slow route build must not stall the response."""
-        if len(others) >= MAX_OTHERS:
-            return False
-        key = _service_key(country, svc.get("service_id"))
-        if not svc.get("service_id") or key in seen or svc.get("cancelled"):
-            return False
-        if not _has_budget(NEARBY_ROUTE_MIN_REMAINING):
-            return False
-        seen.add(key)
-        try:
-            other_route = cached_route(country, svc["service_id"], at=at)
-        except Exception:  # noqa: BLE001 — skip this train
-            return False
-        # The routed train may carry yet another spelling of an id
-        # already shown (or of the tracked train): check again
-        # before it reaches the list.
-        routed_key = _service_key(country, other_route.get("service_id"))
-        if routed_key != key and routed_key in seen:
-            return False
-        seen.add(routed_key)
-        others.append(_route_summary(other_route, match=match))
-        return True
-
-    later_names: set[str] = set()
-    board_idx = 0
-    if board:
-        # Only stops AHEAD of the board station count as "later calling
-        # points": a destination the tracked train already passed (e.g.
-        # Napoli Centrale on a northbound train boarded at Milano) is
-        # the opposite direction, not a similar route.
-        board_idx = next(
-            (i for i, s in enumerate(stations)
-             if s["name"] == board_station["name"]
-             and s.get("code") == board_station.get("code")),
-            0)
-        later_names = {_norm_name(s["name"]) for s in stations[board_idx + 1:]}
-        for svc in board.get("services") or []:
-            if len(others) >= MAX_SAME_ROUTE:
-                break
-            if not _has_budget(NEARBY_ROUTE_MIN_REMAINING):
-                break
-            svc_dest = _norm_name(svc.get("destination") or "")
-            if not svc_dest or not _is_same_route(svc_dest):
-                continue
-            _try_add(svc, "same-route")
-        # Proximity: boards at up to the next 2 stations along the
-        # route, any destination. A train found here that still
-        # matches the same-route rule is labelled "same-route";
-        # the rest are "nearby". Boards that fail are skipped —
-        # the same-route others above are unaffected. The time
-        # budget applies here too: once it is nearly spent, the
-        # remaining proximity boards are skipped and what was found
-        # so far is returned.
-        nearby_added = 0
-        for station in stations[board_idx + 1: board_idx + 3]:
-            if nearby_added >= MAX_NEARBY_EXTRA or len(others) >= MAX_OTHERS:
-                break
-            if not _has_budget():
-                break
-            try:
-                prox_board = _origin_board(country, station, when=when)
-            except Exception:  # noqa: BLE001 — try the next station
-                continue
-            for svc in (prox_board or {}).get("services") or []:
-                if nearby_added >= MAX_NEARBY_EXTRA or len(others) >= MAX_OTHERS:
-                    break
-                if not _has_budget(NEARBY_ROUTE_MIN_REMAINING):
-                    break
-                svc_dest = _norm_name(svc.get("destination") or "")
-                if not svc_dest:
+            futures = {executor.submit(_station_board, country,
+                                       stations[idx], kind, when): (idx, kind)
+                       for idx, kind in board_specs}
+            done, _pending = wait(futures, timeout=max(0.1, _budget_left() - 1.0))
+            for fut in done:
+                idx, kind = futures[fut]
+                try:
+                    board = fut.result()
+                except Exception:  # noqa: BLE001 — one board failing is fine
                     continue
-                match = "same-route" if _is_same_route(svc_dest) else "nearby"
-                if _try_add(svc, match) and match == "nearby":
-                    nearby_added += 1
+                if board and board.get("services"):
+                    boards.append((idx, kind, board))
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
+        by_code, by_name = _station_index_maps(stations)
+        candidates: dict[str, dict] = {}
+        for board_idx, kind, board in boards:
+            for svc in board.get("services") or []:
+                sid = svc.get("service_id")
+                if not sid or svc.get("cancelled"):
+                    continue
+                key = _service_key(country, sid)
+                if key in seen:
+                    continue
+                if kind == "departure":
+                    endpoint_idx = _endpoint_index(
+                        by_code, by_name, svc.get("destination_crs"),
+                        svc.get("destination"))
+                    delta = None if endpoint_idx is None \
+                        else endpoint_idx - board_idx
+                else:
+                    endpoint_idx = _endpoint_index(
+                        by_code, by_name, svc.get("origin_crs"),
+                        svc.get("origin"))
+                    delta = None if endpoint_idx is None \
+                        else board_idx - endpoint_idx
+                board_ts = _hhmm_to_ts(svc.get("scheduled") or "", tz, anchor_dt)
+                hint = 10.0 - min(12.0, abs(board_idx - tracked_idx) * 3)
+                if board_ts is not None:
+                    hint -= min(30.0, abs(board_ts - anchor_ts) / 360.0)
+                if delta is None:
+                    # Destination/origin off the tracked route: a
+                    # possible partial-corridor train (Roma ->
+                    # Milano) or a local. Routing decides.
+                    hint += 16
+                    hint_direction = "other"
+                elif delta > 0:
+                    hint_direction = "same"
+                    hint += 42 + min(18, delta * 4)
+                    if endpoint_idx in (0, n - 1):
+                        hint += 14
+                elif delta < 0:
+                    hint_direction = "reverse"
+                    hint += 42 + min(18, -delta * 4)
+                    if endpoint_idx in (0, n - 1):
+                        hint += 14
+                else:
+                    hint_direction = "other"
+                    hint -= 20
+                cand = {"svc": svc, "key": key, "hint": hint,
+                        "hint_direction": hint_direction,
+                        "board_idx": board_idx, "board_ts": board_ts}
+                existing = candidates.get(key)
+                if existing is None or hint > existing["hint"]:
+                    candidates[key] = cand
+
+        # Routing pool: quotas by hint direction so reverse and
+        # unknown-destination (partial corridor) candidates are
+        # routed even when same-direction hints score higher.
+        ranked = sorted(candidates.values(), key=lambda c: -c["hint"])
+        pool: list[dict] = []
+        pool_keys: set[str] = set()
+
+        def _take(direction: str, cap: int) -> None:
+            taken = 0
+            for cand in ranked:
+                if taken >= cap or len(pool) >= NEARBY_CANDIDATES_TO_ROUTE:
+                    return
+                if cand["hint_direction"] != direction \
+                        or cand["key"] in pool_keys:
+                    continue
+                pool.append(cand)
+                pool_keys.add(cand["key"])
+                taken += 1
+
+        _take("reverse", 5)
+        _take("same", 7)
+        _take("other", 6)
+        for cand in ranked:
+            if len(pool) >= NEARBY_CANDIDATES_TO_ROUTE:
+                break
+            if cand["key"] not in pool_keys:
+                pool.append(cand)
+                pool_keys.add(cand["key"])
+        pool.sort(key=lambda c: -c["hint"])
+        remaining = [c for c in ranked if c["key"] not in pool_keys]
+
+        routed: list[dict] = []
+        routed_keys: set[str] = set(seen)
+
+        def _route_wave(wave: list[dict]) -> None:
+            if not wave:
+                return
+            executor = ThreadPoolExecutor(max_workers=NEARBY_ROUTE_WORKERS)
+            try:
+                futures = {executor.submit(
+                    cached_route, country, c["svc"]["service_id"], at): c
+                    for c in wave}
+                done, _pending = wait(
+                    futures, timeout=max(0.1, _budget_left() - 0.75))
+                for fut in done:
+                    cand = futures[fut]
+                    try:
+                        other_route = fut.result()
+                    except Exception:  # noqa: BLE001 — skip this train
+                        continue
+                    # The routed train may carry another spelling
+                    # of an id already shown (or of the tracked
+                    # train): canonical check before it is listed.
+                    routed_key = _service_key(
+                        country, other_route.get("service_id"))
+                    if routed_key in routed_keys or other_route.get("cancelled"):
+                        continue
+                    routed_keys.add(routed_key)
+                    cls = _classify_other(
+                        tracked, other_route, cand["hint_direction"],
+                        cand["hint"], anchor_ts, tracked_idx)
+                    routed.append({"cand": cand, "route": other_route, **cls})
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
+
+        _route_wave(pool)
+        # Second wave only when the first yielded too little
+        # (failures, locals) and budget remains — bounded, so a
+        # corridor cannot fan out without limit.
+        eligible = [r for r in routed if r["shared_stations"] >= 1]
+        if len(eligible) < 6 and remaining and _budget_left() > 6:
+            _route_wave(remaining[:10])
+
+        # Selection: reserve reverse slots first, then fill by
+        # score under direction caps, then any remaining by score.
+        by_score = sorted(routed, key=lambda r: -r["score"])
+        selected: list[dict] = []
+        selected_ids: set[int] = set()
+
+        def _accept(item: dict) -> None:
+            selected.append(item)
+            selected_ids.add(id(item))
+
+        reverse_eligible = [r for r in by_score
+                            if r["direction"] == "reverse"
+                            and (r["shared_stations"] >= 2
+                                 or r["match"] == "same-route"
+                                 or (r["shared_stations"] == 1 and r["active"]))]
+        for item in reverse_eligible[:2]:
+            if len(selected) < MAX_OTHERS:
+                _accept(item)
+        caps = {"reverse": MAX_REVERSE_OTHERS, "same": 6, "other": 3}
+        counts = {d: sum(1 for r in selected if r["direction"] == d)
+                  for d in caps}
+        for item in by_score:
+            if len(selected) >= MAX_OTHERS:
+                break
+            if id(item) in selected_ids:
+                continue
+            if counts.get(item["direction"], 0) >= caps.get(item["direction"], 3):
+                continue
+            _accept(item)
+            counts[item["direction"]] = counts.get(item["direction"], 0) + 1
+        for item in by_score:
+            if len(selected) >= MAX_OTHERS:
+                break
+            if id(item) not in selected_ids:
+                _accept(item)
+
+        # List order reads by the time the train is at a station
+        # on the tracked route (its board time), then relevance.
+        selected.sort(key=lambda r: (
+            r["cand"]["board_ts"] is None,
+            r["cand"]["board_ts"] or 0,
+            -r["score"]))
+        others = [_route_summary(r["route"], match=r["match"],
+                                 direction=r["direction"],
+                                 shared_stations=r["shared_stations"])
+                  for r in selected]
 
     result = {
         "tracked": tracked,
