@@ -35,7 +35,9 @@ a provider's own "expected" string.
 from __future__ import annotations
 
 import json
+import re
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -94,6 +96,79 @@ def canonical_service_key(country: str, service_id) -> str:
                 ts_ms / 1000, ZoneInfo("Europe/Rome")).date()
             return f"IT:{parts[1]}:{parts[2]}:{day.isoformat()}"
     return sid
+
+
+def _search_rank(name: str, needle: str) -> int:
+    """Exact, then prefix, then word-prefix, then substring."""
+    n = (name or "").strip().lower()
+    if n == needle:
+        return 0
+    if n.startswith(needle):
+        return 1
+    if any(word.startswith(needle) for word in n.replace("-", " ").split()):
+        return 2
+    return 3
+
+
+def _in_bbox(lat, lon, lat_lo, lat_hi, lon_lo, lon_hi) -> bool:
+    try:
+        lat, lon = float(lat), float(lon)
+    except (TypeError, ValueError):
+        return False
+    return lat_lo <= lat <= lat_hi and lon_lo <= lon <= lon_hi
+
+
+def _is_belgian_station(s: dict) -> bool:
+    """iRail's station list is international (NMBS sells tickets to
+    Venezia Santa Lucia, Paris Nord, ...), so substring search
+    returned foreign stations tagged "(Belgium)" in unified
+    search. The BE.NMBS.* id prefix does NOT separate them: NMBS
+    assigns its own ids to foreign stations too (Venezia Santa
+    Lucia is BE.NMBS.008302593, Paris Nord BE.NMBS.008727100 —
+    verified against the live list 6 Dec 2026). Coordinates are
+    therefore the primary signal: a Belgium bounding box on the
+    coordinates iRail reports (locationX = lon, locationY = lat).
+    The numeric part of the id embeds the UIC country code
+    (00 + country + station: Belgium 88, France 87, Italy 83,
+    Netherlands 84, Germany 80, Luxembourg 82), so a parseable
+    foreign code vetoes the border cities a rectangle cannot
+    exclude (Lille, Maastricht, Aachen, Roosendaal, Luxembourg).
+    Genuinely Belgian border stations (Eupen, Welkenraedt, Arlon,
+    De Panne, Essen...) sit inside the box with 0088 codes and
+    are kept. Only when coordinates are missing/unparseable does
+    the id decide alone, and then it must carry the Belgian 0088
+    code.
+    """
+    sid = str(s.get("id") or "")
+    m = re.fullmatch(r"BE\.NMBS\.00(\d{2})\d{5}", sid)
+    uic_country = m.group(1) if m else None
+    try:
+        lat, lon = float(s.get("locationY")), float(s.get("locationX"))
+    except (TypeError, ValueError):
+        return uic_country == "88"
+    if not (49.45 <= lat <= 51.55 and 2.50 <= lon <= 6.45):
+        return False
+    return uic_country in (None, "88")
+
+
+def _is_german_station(d: dict) -> bool:
+    """db.transport.rest locations search is likewise cross-border
+    (DB sells to Venezia, Salzburg, Amsterdam...). German stops
+    carry an 80xxxxx EVA id; foreign UIC ids start with their
+    country code (83 Italy, 81 Austria, 84 Netherlands...). When
+    the id is missing/unrecognised, fall back to a Germany
+    bounding box. Non-stop results (addresses, POIs) are dropped.
+    """
+    if d.get("type") not in (None, "stop", "station"):
+        return False
+    sid = str(d.get("id") or "")
+    if sid.startswith("80"):
+        return True
+    if sid[:2].isdigit():
+        return False
+    loc = d.get("location") or {}
+    return _in_bbox(loc.get("latitude"), loc.get("longitude"),
+                    47.25, 55.10, 5.85, 15.05)
 
 
 # ------------------------------------------------------------ common model
@@ -237,6 +312,86 @@ IT_FALLBACK = [
     {"stationName": "Bari Centrale", "stationId": "S01111"},
 ]
 
+_SAN_TOKENS = {"san", "santa", "santo", "sant", "s"}
+
+
+def _norm_tokens(text: str) -> list[str]:
+    """Lowercase word tokens, diacritics stripped and every
+    apostrophe/backtick/dot treated as a space:
+    "S.dona` Di Piave-jesolo" -> [s, dona, di, piave, jesolo]."""
+    decomposed = unicodedata.normalize("NFD", text or "")
+    plain = "".join(c for c in decomposed if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", plain.lower()).split()
+
+
+def _canon_tokens(text: str) -> list[str]:
+    """Normalised tokens with San/Santa/Santo/Sant/S. all folded to
+    "s", so a user's "San Dona di Piave" compares equal to
+    ViaggiaTreno's abbreviated "S.dona` Di Piave"."""
+    return ["s" if t in _SAN_TOKENS else t for t in _norm_tokens(text)]
+
+
+def _italy_search_variants(q: str) -> list[str]:
+    """cercaStazione is a PREFIX search over abbreviated names
+    (San -> S. glued to the next word, accents written as
+    backticks): live, "San Dona di Piave", "San Dona", "Dona" and
+    "Piave" all return [], while "S.dona" finds S.dona` Di Piave.
+    So search the query as typed plus normalised variants —
+    bounded, deduped, each cached/coalesced by the caller — and
+    rank the merged results against the user's own words."""
+    raw = q.strip()
+    tokens = _norm_tokens(raw)
+    variants = [raw.upper()] if raw else []
+    if len(tokens) >= 2 and tokens[0] in _SAN_TOKENS:
+        # Leading San/Santa/...: the stored name contracts it and
+        # glues it on ("S.DONA` ..."); a longer prefix would
+        # diverge at the backtick/space, so keep this one short.
+        variants.append("S." + tokens[1].upper())
+    for i in range(1, len(tokens) - 1):
+        if tokens[i] in _SAN_TOKENS:
+            # Mid-name contraction: "Firenze Santa Maria Novella"
+            # is stored "FIRENZE S.MARIA NOVELLA", "Castel San
+            # Pietro" as "CASTEL S.PIETRO ...".
+            contracted = tokens[:i] + ["s." + tokens[i + 1]] + tokens[i + 2:]
+            variants.append(" ".join(contracted).upper())
+            break
+    if tokens and tokens[0] not in _SAN_TOKENS and (
+            len(tokens) >= 2 or tokens[0].upper() != raw.upper()):
+        # First word alone: catches names abbreviated later on
+        # ("Firenze ..." for Firenze S.Maria Novella) and strips
+        # diacritics the stored name writes as backticks
+        # ("Forlì" -> "FORLI" prefix-matches "FORLI`").
+        variants.append(tokens[0].upper())
+    seen: set[str] = set()
+    out = []
+    for v in variants:
+        if v and v not in seen:
+            seen.add(v)
+            out.append(v)
+    return out[:4]
+
+
+def _italy_search_score(query_tokens: list[str], name: str) -> tuple:
+    """Similarity of a station name to the user's query, best
+    first: exact (after San/S. folding), then name starting with
+    the query, then every query word present, then partial word
+    overlap. Ties keep upstream order (caller adds the index)."""
+    name_tokens = _canon_tokens(name)
+    cq, cn = " ".join(query_tokens), " ".join(name_tokens)
+    matched = sum(
+        1 for t in query_tokens
+        if any(nt == t or (len(t) >= 3 and nt.startswith(t))
+               for nt in name_tokens))
+    if cn == cq:
+        rank = 0
+    elif cn.startswith(cq):
+        rank = 1
+    elif query_tokens and matched == len(query_tokens):
+        rank = 2
+    else:
+        rank = 3
+    return (rank, -matched)
+
 
 class ItalyProvider:
     country = "it"
@@ -248,18 +403,55 @@ class ItalyProvider:
     base = "http://www.viaggiatreno.it/infomobilita/resteasy/viaggiatreno"
 
     def search_stations(self, q: str) -> list[dict]:
-        try:
-            data = _upstream_cache.get_or_fetch(
-                ("it-search", q.strip().upper()), SEARCH_CACHE_TTL_SECONDS,
-                lambda: _get_json(
-                    f"{self.base}/cercaStazione/{urllib.parse.quote(q.strip().upper())}",
-                    self.label, headers={"User-Agent": UA_IT}))
-        except Exception:  # noqa: BLE001 — fall back to the known stations
-            needle = q.strip().lower()
-            return [s for s in IT_FALLBACK if needle in s["stationName"].lower()]
-        return [{"stationName": _title(d.get("nomeBreve") or d.get("nomeLungo") or ""),
-                 "stationId": d.get("id", "")}
-                for d in (data or []) if isinstance(d, dict) and d.get("id")][:20]
+        # cercaStazione only prefix-matches abbreviated names, so
+        # one call with the query as typed misses "San Dona di
+        # Piave" entirely. Try the bounded variant set (each call
+        # cached/coalesced), merge, dedupe by station id, and rank
+        # against the user's words with San/S. folding.
+        variants = _italy_search_variants(q)
+        if not variants:
+            return []
+        merged: dict[str, dict] = {}
+        order: list[str] = []
+        failures = 0
+        for variant in variants:
+            try:
+                data = _upstream_cache.get_or_fetch(
+                    ("it-search", variant), SEARCH_CACHE_TTL_SECONDS,
+                    lambda variant=variant: _get_json(
+                        f"{self.base}/cercaStazione/"
+                        f"{urllib.parse.quote(variant)}",
+                        self.label, headers={"User-Agent": UA_IT}))
+            except Exception:  # noqa: BLE001 — other variants may work
+                failures += 1
+                continue
+            for d in data or []:
+                if not isinstance(d, dict) or not d.get("id"):
+                    continue
+                sid = d["id"]
+                if sid not in merged:
+                    merged[sid] = {
+                        "stationName": _title(d.get("nomeBreve")
+                                              or d.get("nomeLungo") or ""),
+                        "stationId": sid}
+                    order.append(sid)
+        query_tokens = _canon_tokens(q)
+        if failures == len(variants):
+            # Upstream unreachable: fall back to the known
+            # stations, ranked the same way ("Venezia Santa
+            # Lucia" still finds Venezia S. Lucia).
+            scored = [(_italy_search_score(query_tokens, s["stationName"]),
+                       i, s) for i, s in enumerate(IT_FALLBACK)]
+            # Rank <= 2 only: a lone shared "s"/"di" token must not
+            # surface unrelated fallback stations.
+            return [s for score, _, s in
+                    sorted(scored, key=lambda x: (x[0], x[1]))
+                    if score[0] <= 2][:10]
+        ranked = sorted(
+            enumerate(order),
+            key=lambda p: (_italy_search_score(
+                query_tokens, merged[p[1]]["stationName"]), p[0]))
+        return [merged[sid] for _, sid in ranked[:20]]
 
     def _date_str(self, dt: datetime | None = None) -> str:
         dt = dt or datetime.now(self.tz)
@@ -547,14 +739,20 @@ class BelgiumProvider:
             all_stations = []
         needle = q.strip().lower()
         if all_stations:
-            out = []
+            matches = []
             for s in all_stations:
+                if not _is_belgian_station(s):
+                    continue
                 name = s.get("name") or ""
-                if needle in name.lower() or needle in (s.get("standardname") or "").lower():
-                    out.append({"stationName": name, "stationId": name})
-                if len(out) >= 10:
-                    break
-            return out
+                standard = s.get("standardname") or ""
+                if needle in name.lower() or needle in standard.lower():
+                    matches.append((min(_search_rank(name, needle),
+                                        _search_rank(standard, needle)),
+                                    len(name),
+                                    {"stationName": name,
+                                     "stationId": name}))
+            matches.sort(key=lambda m: (m[0], m[1]))
+            return [m[2] for m in matches[:10]]
         return [s for s in BE_FALLBACK if needle in s["stationName"].lower()]
 
     def get_board(self, station: str, kind: str = "departure",
@@ -805,10 +1003,18 @@ class GermanyProvider:
             data = _upstream_cache.get_or_fetch(
                 ("de-search", q.strip().lower()), SEARCH_CACHE_TTL_SECONDS,
                 lambda: _get_json(
-                    f"{self.base}/locations?query={urllib.parse.quote(q.strip())}&results=10",
+                    f"{self.base}/locations?query={urllib.parse.quote(q.strip())}&results=20",
                     self.label))
-            return [{"stationName": d.get("name", ""), "stationId": str(d.get("id", ""))}
-                    for d in (data or []) if isinstance(d, dict) and d.get("id")][:10]
+            needle = q.strip().lower()
+            matches = [{"stationName": d.get("name", ""),
+                        "stationId": str(d.get("id", ""))}
+                       for d in (data or [])
+                       if isinstance(d, dict) and d.get("id")
+                       and _is_german_station(d)]
+            matches.sort(key=lambda m: (
+                _search_rank(m["stationName"], needle),
+                len(m["stationName"])))
+            return matches[:10]
         except Exception:  # noqa: BLE001 — v6 is flaky from here; fall back
             needle = q.strip().lower()
             return [s for s in DE_FALLBACK if needle in s["stationName"].lower()]

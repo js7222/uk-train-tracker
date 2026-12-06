@@ -442,6 +442,12 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .branch-line{position:absolute;height:3px;border-radius:2px}
 .branch-connector{position:absolute;height:3px;border-radius:2px;transform-origin:0 50%}
 .branch-label{position:absolute;font-size:11px;line-height:13px;font-weight:bold;overflow-wrap:break-word}
+/* Station-view graph: shared segments are single edges between
+   station nodes; branches fork/merge at shared stations. */
+.station-graph-edge{position:absolute;border-radius:2px;transform-origin:0 50%;z-index:0}
+.station-graph-node{z-index:2}
+.station-graph-label{position:absolute;font-size:11px;line-height:13px;text-align:center;overflow-wrap:break-word;color:#333;pointer-events:none;z-index:1}
+.station-graph-label-hub{font-weight:bold;color:#0b2a6b}
 
 .line-label{position:absolute;transform:translateX(-50%);font-size:11px;line-height:13px;text-align:center;width:72px;overflow-wrap:break-word;color:#333}
 .line-train-label{position:absolute;transform:translateX(-50%);font-size:11px;line-height:13px;font-weight:bold;text-align:center;width:72px;white-space:nowrap;color:#b45309}
@@ -620,10 +626,10 @@ small{color:#555}
 <div id="trackMap"></div>
 <div id="trackLine" style="display:none"><div id="trackLineInner"></div></div>
 <p id="trackSpreadNote" style="display:none"><small>Overlapping trains spread apart.</small></p>
-<p class="legend"><span class="sw legend-line" style="background:#0b2a6b"></span>tracked route
-<span class="sw legend-line" style="background:#60a5fa"></span>other route
-<span class="sw legend-train legend-train-tracked"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="4,3 21,12 4,21" fill="#f97316" stroke="#0b2a6b" stroke-width="2.5" stroke-linejoin="round"/></svg></span>your train
-<span class="sw legend-train"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="4,3 21,12 4,21" fill="#f97316" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg></span>other train
+<p class="legend"><span class="sw legend-line" style="background:#0b2a6b"></span><span id="legendRoute1">tracked route</span>
+<span class="sw legend-line" style="background:#60a5fa"></span><span id="legendRoute2">other route</span>
+<span id="legendYourTrain"><span class="sw legend-train legend-train-tracked"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="4,3 21,12 4,21" fill="#f97316" stroke="#0b2a6b" stroke-width="2.5" stroke-linejoin="round"/></svg></span>your train</span>
+<span class="sw legend-train"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="4,3 21,12 4,21" fill="#f97316" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg></span><span id="legendOtherTrain">other train</span>
 <span class="sw legend-station"></span>station</p>
 <div id="trackFallback" class="track-fallback" style="display:none"></div>
 </div>
@@ -1115,12 +1121,17 @@ let trackBranches = [];
 let trackBranchKey = null;
 let trackBranchSourceKey = null;  // branchKey + other-train ids drawn
 let trackBranchPendingKey = null; // source seen while others were off
-// Station-hub lines for Station view: routes through the selected
-// station, ranked by traffic (count of departures on that line).
-// Retained while Train view is shown so toggling back is instant.
-// {hub: {country, key, name}, lines: [{route, count, color}]}.
+// Station graph for Station view: representative routes through
+// the selected station merged into one network (shared stations
+// and segments drawn once, branches forking where routes
+// diverge), plus board trains shown on that network. Retained
+// while Train view is shown so toggling back is instant.
+// {hub, lines: [{route, count}], trains: [{route, label, kind}],
+//  graph: buildStationGraph(...) output}.
 let stationLines = null;
 let stationLinesKey = null;
+let stationLinesSignature = null;
+let stationLinesSeq = 0;
 // Replay state (item 6): null = live. Otherwise {atMs (epoch ms),
 // speed (1/5/15/60), playing, timer}. Positions are recomputed
 // client-side from the route's station timestamps + this clock,
@@ -1185,6 +1196,8 @@ function clearTrackSelection() {
   stationBoardState = null;
   stationLines = null;
   stationLinesKey = null;
+  stationLinesSignature = null;
+  stationLinesSeq++;
   stationToFilter = '';
   stationFromFilter = '';
   const d = document.getElementById('trackDetails');
@@ -1234,7 +1247,7 @@ function renderStationHeading() {
 // The two explicit views share one diagram. Train and station
 // selections are retained independently, so this toggle never
 // throws away the train, its nearby list, the station boards, or
-// the hub lines; cached data renders immediately on the way back.
+// the station graph; cached data renders immediately on the way back.
 function setTrackMode(mode) {
   if (mode !== 'train' && mode !== 'station') return;
   trackMode = mode;
@@ -1350,7 +1363,7 @@ function startTracking(countryArg, serviceIdArg) {
     trackBranchPendingKey = null;
     trackData = null;
   }
-  // The station selection, boards and hub lines are deliberately
+  // The station selection, boards and station graph are deliberately
   // retained: Station view is one toggle away, exactly as left.
   document.getElementById('trackSearchResults').innerHTML = '';
   applyTrackModeVisibility();
@@ -1463,13 +1476,40 @@ async function fetchStationSearchResults(q) {
     one('/api/europe/stations?country=de&q=' + encodeURIComponent(q), 'de',
         s => ({name: s.stationName, code: s.stationId})),
   ]);
-  // Round-robin across countries so no one country crowds out the
-  // rest, then cap at 8.
-  const list = [];
-  for (let i = 0; i < 3; i++) {
-    for (const arr of perCountry) if (arr[i]) list.push(arr[i]);
-  }
-  return list.slice(0, 8);
+  // Exact/prefix name matches first across the merged list, so
+  // searching "Venezia" puts Venezia S.lucia and Venezia Mestre
+  // at the top; identical normalised names from different
+  // sources dedupe to one result. (Providers filter their own
+  // international station lists to domestic stations, so the
+  // country tag says where the station actually is.)
+  // Diacritic/apostrophe-insensitive, with San/Santa/Santo/Sant
+  // folded to "s" so "San Dona di Piave" ranks ViaggiaTreno's
+  // abbreviated "S.dona` Di Piave-jesolo" as a prefix match.
+  const norm = v => String(v || '').toLowerCase()
+    .normalize('NFD').replace(/[\\u0300-\\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ').trim().split(' ')
+    .map(w => ['san', 'santa', 'santo', 'sant'].includes(w) ? 's' : w)
+    .join(' ');
+  const needle = norm(q);
+  const rank = name => {
+    const n = norm(name);
+    if (n === needle) return 0;
+    if (n.indexOf(needle) === 0) return 1;
+    if (n.split(' ').some(w => w.indexOf(needle) === 0)) return 2;
+    return 3;
+  };
+  const seen = new Set();
+  return perCountry.flat()
+    .map((s, i) => ({s: s, i: i, rank: rank(s.name)}))
+    .sort((a, b) => a.rank - b.rank || a.i - b.i)
+    .filter(({s}) => {
+      const k = norm(s.name);
+      if (!k || seen.has(k)) return false;
+      seen.add(k);
+      return true;
+    })
+    .map(({s}) => s)
+    .slice(0, 8);
 }
 function renderSearchMessage(text) {
   const box = document.getElementById('trackSearchResults');
@@ -1504,7 +1544,9 @@ async function trackUnifiedSearch() {
   if (seq !== trackSearchSeq) return;
   trackStationSearchResults = results;
   if (!results.length) {
-    renderSearchMessage('No stations matching “' + parsed.stationQuery + '”.');
+    renderSearchMessage('No stations matching “' + parsed.stationQuery
+      + '”. Try the start of the station name, e.g. “Venezia” '
+      + 'or “S.dona”.');
     return;
   }
   box.innerHTML = '';
@@ -1633,6 +1675,16 @@ function setTrackToggles() {
   // Re-draw from the data already loaded — no need to re-track.
   // If the others toggle was switched back on, reload the branches.
   renderTrackView(trackData ? trackData.tracked : null, false, trackData ? trackData.others || [] : []);
+  if (trackMode === 'station' && showOthers && stationBoardState
+      && trackSelected && (!stationLines || !stationLines.trains)) {
+    // Station view: the toggle controls trains on the graph only;
+    // the route network itself always stays. Board trains are
+    // normally loaded with the graph, so this only fires when
+    // they are missing (e.g. an earlier compute failed).
+    computeStationLines(stationBoardState.country,
+      stationBoardState.key, stationBoardState.titleName,
+      stationBoardState.deps, stationBoardState.arrs);
+  }
   if (trackMode === 'train' && showOthers && trackData && trackCurrent) {
     // No-op when the preserved branches are already this exact
     // set; otherwise assembles from the route cache first.
@@ -2629,39 +2681,395 @@ async function loadBranches(tracked, others, force) {
   trackBranchPendingKey = null;
   if (trackData) renderTrackView(trackData.tracked, false, trackData.others || []);
 }
-// Station-hub lines (item 4): group the station's departures by
-// line (same destination), rank by traffic, take the top 6, fetch
-// one representative route per line, and draw each line through the
-// hub, shaded by importance (darkest = busiest). A line whose route
-// cannot be fetched is skipped, never breaking the view.
-async function computeStationLines(country, key, name, depsBoard) {
-  const services = (depsBoard && depsBoard.services) || [];
+// ------------------------------------------------- station graph
+// James's model for Station view, the same as Train view: ONE
+// network graph, not a stack of parallel route rows. Routes
+// through the hub share stations and segments — those are drawn
+// once — and branch/fork where they diverge, merging where they
+// join. Trains from the station's boards sit on the graph as
+// orange triangles.
+//
+// Layout (line view): layered by graph distance from the hub.
+// Each first-step neighbour subtree is placed left or right of
+// the hub by geography (west/east), so a terminus like Trieste
+// fans one way with the hub at the edge, while a through hub
+// like Milano Centrale spreads both ways and through routes pass
+// through the hub node. Within a layer, vertical order comes
+// from a depth-first leaf ordering of the BFS tree (children
+// sorted by bearing), which keeps each branch in its own lane
+// and minimises crossings; internal nodes sit at the average of
+// their descendant leaves. Minor intermediate stops on long
+// chains are pruned (branching stations, endpoints and stops
+// near the hub always stay) so the graph fits a phone; a pruned
+// stop's trains still interpolate along the compressed edge.
+const STATION_GRAPH_MAX_NODES = 32;
+const STATION_BOARD_TRAINS = 12;
+function buildStationGraph(hub, lines, trains) {
+  const nodes = [];
+  const alias = new Map();  // stationMatchKeys -> node id
+  const nodeFor = station => {
+    let node = null;
+    for (const k of stationMatchKeys(station)) {
+      if (alias.has(k)) { node = nodes[alias.get(k)]; break; }
+    }
+    if (!node) {
+      node = {id: nodes.length, name: station.name || '',
+        code: station.code || '', lat: station.lat, lon: station.lon,
+        endpoint: false, isHub: false, degree: 0, traffic: 0,
+        dist: Infinity, side: 0, layer: 0, ySlot: 0};
+      nodes.push(node);
+    }
+    stationMatchKeys(station).forEach(k => alias.set(k, node.id));
+    if (!node.code && station.code) node.code = station.code;
+    if (node.lat == null && station.lat != null) {
+      node.lat = station.lat; node.lon = station.lon;
+    }
+    if ((station.name || '').length > (node.name || '').length) {
+      node.name = station.name;
+    }
+    return node;
+  };
+  const routeInputs = [];
+  (lines || []).forEach(line => routeInputs.push(
+    {route: line.route, count: line.count || 1, rep: true}));
+  (trains || []).forEach(t => routeInputs.push(
+    {route: t.route, count: 0, rep: false}));
+  const seqFor = route => {
+    const seq = [];
+    (route.stations || []).forEach(s => {
+      const node = nodeFor(s);
+      if (!seq.length || seq[seq.length - 1].node.id !== node.id) {
+        seq.push({node: node, station: s});
+      }
+    });
+    return seq;
+  };
+  const seqs = routeInputs.map(input => ({...input, seq: seqFor(input.route)}));
+  seqs.forEach(({seq, rep}) => {
+    if (rep && seq.length) {
+      seq[0].node.endpoint = true;
+      seq[seq.length - 1].node.endpoint = true;
+    }
+  });
+  // The hub node: match by code/name exactly as the old hub rows
+  // did, else by board key (Belgium boards take the name).
+  let hubNode = null;
+  for (const k of stationMatchKeys({name: hub.name, code: hub.key})) {
+    if (alias.has(k)) { hubNode = nodes[alias.get(k)]; break; }
+  }
+  if (!hubNode) {
+    hubNode = nodes.find(n =>
+      stationKeyFor(hub.country, n) === hub.key) || null;
+  }
+  if (!hubNode) {
+    hubNode = nodeFor({name: hub.name, code: hub.key});
+  }
+  hubNode.isHub = true;
+  hubNode.name = hub.name || hubNode.name;
+  if (!hubNode.code && hub.key) hubNode.code = hub.key;
+
+  // Full graph edges (for degree / distance / pruning decisions).
+  const fullEdges = new Map();
+  const edgeKey = (a, b) => a < b ? a + '-' + b : b + '-' + a;
+  seqs.forEach(({route, seq, count, rep}) => {
+    const seen = new Set();
+    for (let i = 1; i < seq.length; i++) {
+      const a = seq[i - 1].node.id, b = seq[i].node.id;
+      const k = edgeKey(a, b);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      let e = fullEdges.get(k);
+      if (!e) {
+        e = {a: Math.min(a, b), b: Math.max(a, b),
+             repCount: 0, trainCount: 0, routes: new Set()};
+        fullEdges.set(k, e);
+      }
+      if (rep) e.repCount += count; else e.trainCount += 1;
+      e.routes.add(route.origin + ' → ' + route.destination);
+    }
+  });
+  const adjacency = new Map(nodes.map(n => [n.id, []]));
+  fullEdges.forEach(e => {
+    adjacency.get(e.a).push(e.b);
+    adjacency.get(e.b).push(e.a);
+    const traffic = e.repCount || 1;
+    nodes[e.a].traffic += traffic;
+    nodes[e.b].traffic += traffic;
+  });
+  nodes.forEach(n => { n.degree = adjacency.get(n.id).length; });
+  // BFS distances from the hub over the full graph.
+  const bfs = adj => {
+    const dist = new Map([[hubNode.id, 0]]);
+    const parent = new Map();
+    const queue = [hubNode.id];
+    while (queue.length) {
+      const id = queue.shift();
+      (adj.get(id) || []).forEach(next => {
+        if (dist.has(next)) return;
+        dist.set(next, dist.get(id) + 1);
+        parent.set(next, id);
+        queue.push(next);
+      });
+    }
+    return {dist: dist, parent: parent};
+  };
+  const full = bfs(adjacency);
+  nodes.forEach(n => {
+    n.dist = full.dist.has(n.id) ? full.dist.get(n.id) : Infinity;
+  });
+
+  // Prune minor intermediate stops: hub, branching stations
+  // (degree != 2), representative-route endpoints and stops
+  // within two hops of the hub always stay; the rest fill the
+  // cap by traffic and closeness.
+  const kept = new Set();
+  nodes.forEach(n => {
+    if (n.isHub || n.endpoint || n.degree !== 2 || n.dist <= 2) {
+      kept.add(n.id);
+    }
+  });
+  nodes.filter(n => !kept.has(n.id) && isFinite(n.dist))
+    .sort((a, b) => (b.traffic - a.traffic) || (a.dist - b.dist))
+    .forEach(n => {
+      if (kept.size < STATION_GRAPH_MAX_NODES) kept.add(n.id);
+    });
+
+  // Compressed edges between kept stations, remembering the
+  // pruned stops in between (for the map polyline and for train
+  // interpolation). Traffic is the representative-line count
+  // through the segment; a segment only a board train uses
+  // counts as 1.
+  const edges = new Map();
+  seqs.forEach(({route, seq, count, rep}) => {
+    const keptSeq = seq.map((item, i) => ({...item, idx: i}))
+      .filter(item => kept.has(item.node.id));
+    const seen = new Set();
+    for (let i = 1; i < keptSeq.length; i++) {
+      const from = keptSeq[i - 1], to = keptSeq[i];
+      const k = edgeKey(from.node.id, to.node.id);
+      if (seen.has(k)) continue;
+      seen.add(k);
+      let e = edges.get(k);
+      if (!e) {
+        e = {a: Math.min(from.node.id, to.node.id),
+             b: Math.max(from.node.id, to.node.id),
+             repCount: 0, trainCount: 0, routes: new Set(),
+             via: []};
+        edges.set(k, e);
+      }
+      if (rep) e.repCount += count; else e.trainCount += 1;
+      e.routes.add(route.origin + ' → ' + route.destination);
+      const via = seq.slice(from.idx + 1, to.idx).map(x => x.station);
+      if (via.length > e.via.length) {
+        e.via = e.a === from.node.id ? via : via.slice().reverse();
+      }
+    }
+  });
+  const keptNodes = nodes.filter(n => kept.has(n.id));
+  const keptAdj = new Map(keptNodes.map(n => [n.id, []]));
+  const edgeList = [...edges.values()];
+  edgeList.forEach(e => {
+    e.count = e.repCount || 1;
+    keptAdj.get(e.a).push(e.b);
+    keptAdj.get(e.b).push(e.a);
+  });
+  const maxCount = Math.max(1, ...edgeList.map(e => e.count));
+  edgeList.forEach(e => {
+    // Darkest = busiest, on a log scale so a 1-train branch is
+    // still visible next to a 10-train trunk.
+    const idx = maxCount <= 1 ? 2
+      : Math.round((1 - Math.log(e.count) / Math.log(maxCount))
+          * (HUB_COLORS.length - 1));
+    e.color = HUB_COLORS[Math.max(0, Math.min(HUB_COLORS.length - 1, idx))];
+    e.width = 2.5 + 2.5 * (maxCount <= 1 ? 0.5
+      : Math.log(e.count) / Math.log(maxCount));
+    e.routeLabels = [...e.routes];
+  });
+
+  // Layered layout on the kept graph.
+  const tree = bfs(keptAdj);
+  const children = new Map(keptNodes.map(n => [n.id, []]));
+  tree.parent.forEach((p, id) => children.get(p).push(id));
+  const bearing = n => Math.atan2(
+    (n.lat || 0) - (hubNode.lat || 0),
+    ((n.lon || 0) - (hubNode.lon || 0))
+      * Math.cos((hubNode.lat || 0) * Math.PI / 180));
+  children.forEach(list => list.sort((a, b) =>
+    bearing(nodes[a]) - bearing(nodes[b])));
+  // Side per first-step subtree, by geography; a neighbour due
+  // north/south of the hub alternates so the graph still spreads.
+  let altSide = -1;
+  const sideOf = new Map([[hubNode.id, 0]]);
+  (children.get(hubNode.id) || []).forEach(id => {
+    const n = nodes[id];
+    const dLon = (n.lon || 0) - (hubNode.lon || 0);
+    let side;
+    if (Math.abs(dLon) > 0.03) side = dLon < 0 ? -1 : 1;
+    else { side = altSide; altSide = -altSide; }
+    const stack = [id];
+    while (stack.length) {
+      const cur = stack.pop();
+      sideOf.set(cur, side);
+      (children.get(cur) || []).forEach(c => stack.push(c));
+    }
+  });
+  keptNodes.forEach(n => {
+    n.dist = tree.dist.has(n.id) ? tree.dist.get(n.id) : 0;
+    n.side = sideOf.get(n.id) || 0;
+    n.layer = n.side * n.dist;
+    n.degree = keptAdj.get(n.id).length;
+  });
+  // Leaf ordering: depth-first, leaves take sequential slots,
+  // internal nodes average their children.
+  let leafSlots = 0;
+  const assignY = id => {
+    const kids = children.get(id) || [];
+    if (!kids.length) {
+      nodes[id].ySlot = leafSlots++;
+      return nodes[id].ySlot;
+    }
+    const ys = kids.map(assignY);
+    nodes[id].ySlot = ys.reduce((a, b) => a + b, 0) / ys.length;
+    return nodes[id].ySlot;
+  };
+  assignY(hubNode.id);
+  keptNodes.forEach(n => {
+    if (!tree.dist.has(n.id)) n.ySlot = Math.max(0, (leafSlots - 1) / 2);
+  });
+  const keptAlias = new Map();
+  alias.forEach((id, k) => { if (kept.has(id)) keptAlias.set(k, id); });
+  return {
+    hubId: hubNode.id,
+    nodes: keptNodes,
+    nodeById: new Map(keptNodes.map(n => [n.id, n])),
+    alias: keptAlias,
+    edges: edgeList,
+    maxLeft: Math.max(0, ...keptNodes.map(n => -n.layer)),
+    maxRight: Math.max(0, ...keptNodes.map(n => n.layer)),
+    leafSlots: Math.max(1, leafSlots),
+    fullNodeCount: nodes.length,
+  };
+}
+function stationGraphNodeFor(graph, station) {
+  for (const k of stationMatchKeys(station)) {
+    if (graph.alias.has(k)) return graph.nodeById.get(graph.alias.get(k));
+  }
+  return null;
+}
+// Board trains to show on the graph: departures + arrivals,
+// deduplicated, soonest first around the current/replay clock.
+function selectStationBoardTrains(depsBoard, arrsBoard) {
+  const clock = new Date(replayClockMs());
+  const clockMins = clock.getHours() * 60 + clock.getMinutes();
+  const score = s => {
+    const t = isClockTime(s.expected) ? s.expected : s.scheduled;
+    if (!isClockTime(t)) return 9999;
+    let diff = (parseInt(t.slice(0, 2), 10) * 60
+      + parseInt(t.slice(3, 5), 10)) - clockMins;
+    if (diff < -720) diff += 1440;
+    if (diff > 720) diff -= 1440;
+    // Slight preference for upcoming over just-gone.
+    return Math.abs(diff) - (diff >= 0 ? 2 : 0);
+  };
+  const seen = new Set();
+  const candidates = [];
+  const add = (board, kind) => {
+    ((board && board.services) || []).forEach(s => {
+      if (!s.service_id || s.cancelled) return;
+      const k = serviceKey(s.service_id);
+      if (seen.has(k)) return;
+      seen.add(k);
+      candidates.push({service: s, kind: kind, score: score(s)});
+    });
+  };
+  add(depsBoard, 'departure');
+  add(arrsBoard, 'arrival');
+  candidates.sort((a, b) => a.score - b.score);
+  return candidates.slice(0, STATION_BOARD_TRAINS);
+}
+// Station graph data: representative routes (departures grouped
+// by destination, ranked by traffic, top 6 — arrivals grouped by
+// origin when there are no departures) merged with the routes of
+// up to 12 board trains. Every route goes through the client
+// route cache/coalescing, and representative reps are usually
+// board trains themselves, so the union is what is fetched.
+// A refresh with the same board services re-renders the retained
+// graph (trains move with the clock) and fetches nothing; a
+// changed board computes in the background while the old graph
+// stays on screen — never a Loading blank.
+async function computeStationLines(country, key, name, depsBoard, arrsBoard) {
+  const depServices = (depsBoard && depsBoard.services) || [];
+  const arrServices = (arrsBoard && arrsBoard.services) || [];
+  const signature = country + ':' + key + '@'
+    + (replay ? 'r' + Math.floor(replay.atMs / 60000) : 'live') + '|'
+    + depServices.map(s => serviceKey(s.service_id)).join(',') + '|'
+    + arrServices.map(s => serviceKey(s.service_id)).join(',');
+  if (stationLines && stationLinesSignature === signature
+      && stationLines.hub.key === key
+      && stationLines.hub.country === country) {
+    renderTrackView(null, false, []);
+    return;
+  }
+  const groupServices = depServices.length ? depServices : arrServices;
   const groups = {};
-  services.forEach(s => {
-    const gk = s.destination_crs || s.destination || '';
+  groupServices.forEach(s => {
+    const gk = depServices.length
+      ? (s.destination_crs || s.destination || '')
+      : (s.origin_crs || s.origin || '');
     if (!gk) return;
     (groups[gk] = groups[gk] || []).push(s);
   });
   const ranked = Object.entries(groups).map(([g, list]) => (
-    {dest: list[0].destination, count: list.length, rep: list[0]})).sort((a, b) => b.count - a.count).slice(0, 6);
-  if (!ranked.length) return;
+    {dest: depServices.length ? list[0].destination : list[0].origin,
+     count: list.length, rep: list[0]}))
+    .sort((a, b) => b.count - a.count).slice(0, 6);
+  const boardTrains = selectStationBoardTrains(depsBoard, arrsBoard);
   const myKey = country + ':' + key;
-  // Representative routes through the route cache: reopening the
-  // hub, or clicking one of these trains, reuses them.
-  const results = await Promise.allSettled(ranked.map(g =>
-    routeCachedOrFetch(country, g.rep.service_id, replayAtParam())));
-  // The user may have picked another station while these loaded.
-  // Toggling to Train does not discard the result: it is retained
-  // for Station view, but renderTrackView will not draw it there.
+  const seq = ++stationLinesSeq;
+  // Union of representative reps + board trains, by canonical id.
+  const wanted = new Map();
+  ranked.forEach((g, i) => {
+    const k = serviceKey(g.rep.service_id);
+    if (!wanted.has(k)) wanted.set(k, {serviceId: g.rep.service_id});
+    wanted.get(k).repIndex = i;
+  });
+  boardTrains.forEach((t, i) => {
+    const k = serviceKey(t.service.service_id);
+    if (!wanted.has(k)) wanted.set(k, {serviceId: t.service.service_id});
+    wanted.get(k).trainIndex = i;
+  });
+  const wantedList = [...wanted.values()];
+  const results = await Promise.allSettled(wantedList.map(w =>
+    routeCachedOrFetch(country, w.serviceId, replayAtParam())));
+  // The user may have picked another station, or a newer compute
+  // may have started, while these loaded. Toggling to Train does
+  // not discard the result: it is retained for Station view.
+  if (seq !== stationLinesSeq) return;
   if (!trackSelected || trackSelected.kind !== 'station'
       || trackSelected.key !== key || trackSelected.country !== country) return;
-  stationLines = {hub: {country: country, key: key, name: name}, lines: []};
+  const routeByTrainIndex = {};
+  const lines = [];
   results.forEach((res, i) => {
     if (res.status !== 'fulfilled' || !res.value || !res.value.stations) return;
-    stationLines.lines.push({route: res.value, count: ranked[i].count,
-      color: HUB_COLORS[stationLines.lines.length % HUB_COLORS.length]});
+    const w = wantedList[i];
+    if (w.repIndex != null) {
+      lines[w.repIndex] = {route: res.value,
+        count: ranked[w.repIndex].count};
+    }
+    if (w.trainIndex != null) routeByTrainIndex[w.trainIndex] = res.value;
   });
+  const trains = boardTrains.map((t, i) => {
+    const route = routeByTrainIndex[i];
+    if (!route) return null;
+    return {route: route, kind: t.kind, service: t.service,
+      label: t.service.uid || trackLabel(country, route.service_id)};
+  }).filter(Boolean);
+  const hub = {country: country, key: key, name: name};
+  stationLines = {hub: hub, lines: lines.filter(Boolean),
+    trains: trains,
+    graph: buildStationGraph(hub, lines.filter(Boolean), trains)};
   stationLinesKey = myKey;
+  stationLinesSignature = signature;
   renderTrackView(null, false, []);
 }
 // ------------------------------------------------- other-train model
@@ -3068,10 +3476,30 @@ function drawPlannedLabel(inner, plan, lineY, cls, dataset) {
   inner.appendChild(el);
   return el;
 }
+function setDiagramLegend(stationMode) {
+  const r1 = document.getElementById('legendRoute1');
+  const r2 = document.getElementById('legendRoute2');
+  const yours = document.getElementById('legendYourTrain');
+  const other = document.getElementById('legendOtherTrain');
+  if (!r1 || !r2 || !yours || !other) return;
+  if (stationMode) {
+    // Edge shading is traffic: darkest = busiest segment.
+    r1.textContent = 'busiest route';
+    r2.textContent = 'quieter route';
+    yours.style.display = 'none';
+    other.textContent = 'train';
+  } else {
+    r1.textContent = 'tracked route';
+    r2.textContent = 'other route';
+    yours.style.display = '';
+    other.textContent = 'other train';
+  }
+}
 function renderTrackView(r, fit, others) {
   // One shared diagram, two explicit views. Background train
-  // refreshes must not draw over Station view, and retained hub
-  // lines must not draw over Train view.
+  // refreshes must not draw over Station view, and retained
+  // station graph must not draw over Train view.
+  setDiagramLegend(trackMode === 'station');
   if (trackMode === 'station') {
     if (stationLines && trackSelected
         && stationLines.hub.key === trackSelected.key
@@ -3133,7 +3561,7 @@ function trackLabel(country, serviceId) {
   return serviceId;
 }
 // Create the Leaflet map once; shared by the tracked-train view
-// and the station-hub view.
+// and the station graph.
 function ensureTrackMap() {
   if (trackMap) return trackMap;
   trackMap = L.map('trackMap');
@@ -3250,9 +3678,12 @@ function renderTrackMap(r, fit, others) {
   // have measured a zero size: recalculate now so tiles load.
   if (fresh) trackMap.invalidateSize();
 }
-// Station-hub lines on the map: the same lines as the line view,
-// drawn geographically through their stations' real coordinates,
-// shaded by importance, with a halo ring on the hub station.
+// Station graph on the map: the same merged network as the line
+// view, drawn geographically — each shared segment is ONE
+// polyline (through any pruned intermediate stops), shaded by
+// traffic, with board trains as rotated triangles at their
+// interpolated positions. The Other-trains toggle hides the
+// trains only; the route network is the station view itself.
 function renderStationLinesMap(fit) {
   const fb = document.getElementById('trackFallback');
   fb.style.display = 'none';
@@ -3263,166 +3694,71 @@ function renderStationLinesMap(fit) {
   trackMapTrainMarkers = [];
   trackMapStationMarkers = [];
   const hub = stationLines.hub;
+  const graph = stationLines.graph
+    || buildStationGraph(hub, stationLines.lines, stationLines.trains);
+  stationLines.graph = graph;
   const allPts = [];
-  if (!showOthers) {
-    // Station view has no other-train triangles; its hub route
-    // lines are the "other routes" the toggle controls. Off
-    // leaves the hub station itself (boards below are unaffected),
-    // on redraws the retained lines with no fetch.
-    let hubStation = null;
-    stationLines.lines.forEach(line => {
-      if (!hubStation) hubStation = (line.route.stations || []).find(s =>
-        s.code === hub.key || s.name === hub.name) || null;
-    });
-    if (hubStation && hubStation.lat != null && hubStation.lon != null) {
-      const marker = L.marker([hubStation.lat, hubStation.lon],
-        {icon: mapStationIcon(hubStation, false, true, false)})
-        .bindPopup('<strong>' + hubStation.name + '</strong>')
-        .on('click', () => showStationDetails(hub.country, hubStation))
-        .addTo(trackLayerGroup);
-      trackMapStationMarkers.push({marker: marker,
-        expectedTs: hubStation.expected_ts != null
-          ? hubStation.expected_ts : hubStation.scheduled_ts,
-        isSel: false, isHub: true, small: false,
-        passedShown: !!hubStation.passed});
-      allPts.push([hubStation.lat, hubStation.lon]);
-    }
-    const routeKey = 'station:' + hub.country + ':' + hub.key;
-    if ((fit || fresh || trackRouteKey !== routeKey) && allPts.length) {
-      trackMap.fitBounds(L.latLngBounds(
-        allPts.map(p => L.latLng(p[0], p[1]))).pad(0.15));
-      trackRouteKey = routeKey;
-    }
-    if (fresh) trackMap.invalidateSize();
-    return;
-  }
-  stationLines.lines.forEach(line => {
-    const poly = line.route.polyline || [];
-    if (poly.length >= 2) {
-      L.polyline(poly, {color: line.color, weight: 4}).addTo(trackLayerGroup);
-      allPts.push(...poly);
-    }
-    (showStations ? (line.route.stations || []) : []).forEach(s => {
-      const isHub = s.code === hub.key || s.name === hub.name;
-      const marker = L.marker([s.lat, s.lon],
-        {icon: mapStationIcon(s, false, isHub, !isHub)})
-        .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled + ' · Expected ' + expectedTime(s))
-        .on('click', () => showStationDetails(line.route.country, s))
-        .addTo(trackLayerGroup);
-      trackMapStationMarkers.push({marker: marker,
-        expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
-        isSel: false, isHub: isHub, small: !isHub,
-        passedShown: !!s.passed});
-    });
+  graph.edges.forEach(e => {
+    const a = graph.nodeById.get(e.a);
+    const b = graph.nodeById.get(e.b);
+    const pts = [[a.lat, a.lon]]
+      .concat((e.via || []).map(s => [s.lat, s.lon]))
+      .concat([[b.lat, b.lon]])
+      .filter(p => p[0] != null && p[1] != null);
+    if (pts.length < 2) return;
+    L.polyline(pts, {color: e.color, weight: e.width, opacity: 0.95,
+      className: 'station-graph-edge'})
+      .bindTooltip(a.name + ' — ' + b.name + ' · ' + e.count
+        + (e.count === 1 ? ' train' : ' trains'))
+      .addTo(trackLayerGroup);
+    allPts.push(...pts);
   });
+  graph.nodes.forEach(n => {
+    if (n.lat == null || n.lon == null) return;
+    if (!showStations && !n.isHub) return;
+    const marker = L.marker([n.lat, n.lon],
+      {icon: mapStationIcon(n, false, n.isHub, !n.isHub)})
+      .bindPopup('<strong>' + n.name + '</strong>'
+        + (n.isHub ? '<br>Routes in and out' : ''))
+      .on('click', () => showStationDetails(hub.country, n))
+      .addTo(trackLayerGroup);
+    trackMapStationMarkers.push({marker: marker, expectedTs: null,
+      isSel: false, isHub: n.isHub, small: !n.isHub,
+      passedShown: false});
+    allPts.push([n.lat, n.lon]);
+  });
+  if (showOthers) {
+    const trains = stationLines.trains || [];
+    const displayPos = trains.map(t => displayPosition(t.route));
+    const spread = spreadTrainPositions(displayPos.map(
+      p => ({position: p || {lat: 0, lon: 0}})));
+    document.getElementById('trackSpreadNote').style.display =
+      spread.spread ? 'block' : 'none';
+    trains.forEach((t, i) => {
+      const pos = displayPos[i];
+      if (!pos) return;
+      const display = spread.positions[i];
+      const marker = L.marker(display,
+        {icon: mapTrainIcon(t.route, pos.progress, false)})
+        .bindTooltip(t.label + ' → ' + t.route.destination)
+        .on('click', () => trackTrain(t.route.service_id))
+        .addTo(trackLayerGroup);
+      trackMapTrainMarkers.push({marker: marker, route: t.route,
+        isTracked: false,
+        spread: [display[0] - pos.lat, display[1] - pos.lon]});
+    });
+  } else {
+    document.getElementById('trackSpreadNote').style.display = 'none';
+  }
   const routeKey = 'station:' + hub.country + ':' + hub.key;
   if ((fit || fresh || trackRouteKey !== routeKey) && allPts.length) {
-    trackMap.fitBounds(L.latLngBounds(allPts.map(p => L.latLng(p[0], p[1]))).pad(0.15));
+    trackMap.fitBounds(L.latLngBounds(
+      allPts.map(p => L.latLng(p[0], p[1]))).pad(0.15));
     trackRouteKey = routeKey;
   }
   if (fresh) trackMap.invalidateSize();
 }
 // ------------------------------------------------------------- line view
-// One schematic row: a coloured line, hollow station circles,
-// labels, orange train triangles. Used by the station-hub view
-// (one row per line through the hub). Returns true
-// when trains on this row were spread apart vertically.
-function drawLineRow(inner, row, top, width, mainNames) {
-  const stations = row.route.stations || [];
-  const w = Math.max(600, stations.length * 80);
-  const xAt = f => 20 + f * (w - 40);
-  const label = document.createElement('div');
-  label.className = 'line-row-label';
-  label.style.left = '20px';
-  label.style.top = (top + 6) + 'px';
-  label.style.color = row.color;
-  label.textContent = row.label;
-  inner.appendChild(label);
-  const line = document.createElement('div');
-  line.className = 'track-line';
-  line.style.left = '20px';
-  line.style.width = (w - 40) + 'px';
-  line.style.top = (top + 40) + 'px';
-  line.style.height = (row.weight || 4) + 'px';
-  line.style.background = row.color;
-  line.style.right = 'auto';
-  inner.appendChild(line);
-  const selStation = trackSelected && trackSelected.kind === 'station' ? trackSelected : null;
-  (showStations ? stations : []).forEach((s, i) => {
-    const x = stations.length > 1 ? xAt(i / (stations.length - 1)) : w / 2;
-    const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
-    const isHub = row.hubKey && (s.code === row.hubKey || s.name === row.hubName);
-    const joins = !row.main && mainNames && mainNames.has((s.code || '') + '|' + (s.name || '').toLowerCase());
-    const dot = document.createElement('div');
-    dot.className = 'line-dot ' + stationMarkerClass(s, !!isSel, !!isHub);
-    dot.dataset.marker = 'station';
-    dot.dataset.name = s.name;
-    dot.style.left = x + 'px';
-    dot.style.top = (top + 40) + 'px';
-    dot.title = s.name + ' — scheduled ' + s.scheduled + ', expected ' + expectedTime(s)
-      + (joins ? ' (joins the main line here)' : '');
-    dot.addEventListener('click', () => showStationDetails(row.route.country, s));
-    inner.appendChild(dot);
-    trackLineStationDots.push({el: dot,
-      expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
-      isSel: !!isSel, isHub: !!isHub, passedShown: !!s.passed});
-    const lab = document.createElement('div');
-    lab.className = 'line-label';
-    lab.style.left = x + 'px';
-    // Alternate labels between two rows so long names do not overlap,
-    // and clamp the first/last labels inside the container so the
-    // end labels (e.g. Bognor Regis) are not clipped at the edge.
-    lab.style.top = (top + 56 + (i % 2) * 26) + 'px';
-    lab.style.transform = i === 0 ? 'none' : i === stations.length - 1 ? 'translateX(-100%)' : 'translateX(-50%)';
-    lab.style.textAlign = i === 0 ? 'left' : i === stations.length - 1 ? 'right' : 'center';
-    lab.textContent = s.name + ' ' + s.scheduled;
-    inner.appendChild(lab);
-  });
-  // Trains on this row, positioned by progress along the row's own
-  // route. Trains at (nearly) the same progress are offset
-  // vertically so each stays clickable.
-  const trains = row.trains || [];
-  const groups = {};
-  trains.forEach((t, i) => {
-    const p = displayPosition(t.route);
-    const key = Math.round(((p && p.progress) || 0) * 50);
-    (groups[key] = groups[key] || []).push(i);
-  });
-  const dy = trains.map(() => 0);
-  let spread = false;
-  Object.values(groups).forEach(idx => {
-    if (idx.length < 2) return;
-    spread = true;
-    idx.forEach((trainIdx, k) => { dy[trainIdx] = (k - (idx.length - 1) / 2) * 18; });
-  });
-  trains.forEach((t, i) => {
-    const pos = displayPosition(t.route);
-    if (!pos) return;
-    const progress = pos.progress || 0;
-    const dot = document.createElement('div');
-    dot.className = 'line-dot ' + (t.isTracked ? 'line-train-tracked' : 'line-train');
-    // A hub row is drawn in its route's order, left -> right.
-    decorateTrainMarker(dot, !!t.isTracked, t.dirSign || 1);
-    dot.dataset.serviceId = t.route.service_id;
-    dot.style.left = xAt(progress) + 'px';
-    dot.style.top = (top + 40 + dy[i]) + 'px';
-    dot.title = t.label + ' → ' + t.route.destination;
-    dot.addEventListener('click', () => trackTrain(t.route.service_id));
-    inner.appendChild(dot);
-    const lab = document.createElement('div');
-    lab.className = 'line-train-label';
-    lab.style.left = xAt(progress) + 'px';
-    lab.style.top = (top + 40 + dy[i] - 26) + 'px';
-    // Clamp the label inside the container at the ends of the line.
-    lab.style.transform = progress <= 0.01 ? 'none' : progress >= 0.99 ? 'translateX(-100%)' : 'translateX(-50%)';
-    lab.style.textAlign = progress <= 0.01 ? 'left' : progress >= 0.99 ? 'right' : 'center';
-    lab.style.color = '#c2410c';
-    lab.textContent = t.label;
-    inner.appendChild(lab);
-    trackLineTrainDots.push({el: dot, labelEl: lab, route: t.route, xAt: xAt});
-  });
-  return spread;
-}
 // One straight main line with branches forking where other
 // services join it: the tracked route in dark blue, same-route
 // trains as orange triangles ON the main line one after another,
@@ -3907,58 +4243,278 @@ function renderLineView(r, others) {
       width: width, labelWidth: t.labelWidth});
   });
 }
-// Station-hub lines as schematic rows: one row per line through the
-// hub, shaded by importance (darkest = busiest), hub station
-// halo-ringed on each row.
+// Station graph, line view: one network diagram. Shared
+// segments are single edges, branches fork at shared stations,
+// the hub is halo-ringed, edge shading is traffic (darkest =
+// busiest), and board trains are orange triangles interpolated
+// along their route through the graph, rotated along the
+// segment they are on. Clicking a station node opens its
+// Station view; clicking a triangle tracks that train. The
+// Other-trains toggle hides the triangles only — the route
+// network is the station view itself and stays.
 function renderStationLinesLine() {
   const inner = document.getElementById('trackLineInner');
   inner.innerHTML = '';
   trackLineTrainDots = [];
   trackLineStationDots = [];
   const hub = stationLines.hub;
-  if (!showOthers) {
-    // As on the map: hide hub route lines/labels, leave the hub
-    // station and the boards. Lines are retained for toggle-on.
-    const container = document.getElementById('trackLine');
-    const width = (container && container.clientWidth) || 390;
-    inner.style.width = width + 'px';
-    inner.style.height = '120px';
-    const dot = document.createElement('div');
-    dot.className = 'line-dot station-marker station-hollow line-station-hub';
+  const graph = stationLines.graph
+    || buildStationGraph(hub, stationLines.lines, stationLines.trains);
+  stationLines.graph = graph;
+  const container = document.getElementById('trackLine');
+  const W = (container && container.clientWidth) || 390;
+  const PAD_X = 30;
+  const layers = graph.maxLeft + graph.maxRight;
+  const spacing = layers > 0 ? (W - 2 * PAD_X) / layers : 0;
+  const hubX = PAD_X + graph.maxLeft * spacing;
+  const rowH = graph.leafSlots > 1
+    ? Math.max(38, Math.min(58, 380 / (graph.leafSlots - 1))) : 0;
+  const height = Math.max(250, 116 + (graph.leafSlots - 1) * rowH);
+  const pos = new Map();
+  graph.nodes.forEach(n => {
+    pos.set(n.id, {
+      x: layers > 0 ? hubX + n.layer * spacing : W / 2,
+      y: graph.leafSlots > 1 ? 58 + n.ySlot * rowH : height / 2,
+    });
+  });
+  inner.style.width = W + 'px';
+  inner.style.height = height + 'px';
+  const addEl = (cls, styles, text) => {
+    const el = document.createElement('div');
+    el.className = cls;
+    Object.assign(el.style, styles);
+    if (text != null) el.textContent = text;
+    inner.appendChild(el);
+    return el;
+  };
+
+  // Edges first (under nodes, labels and trains): one element
+  // per shared segment, however many routes use it.
+  graph.edges.forEach(e => {
+    const a = graph.nodeById.get(e.a);
+    const b = graph.nodeById.get(e.b);
+    const pa = pos.get(e.a), pb = pos.get(e.b);
+    const dx = pb.x - pa.x, dy = pb.y - pa.y;
+    const el = addEl('station-graph-edge', {
+      left: pa.x + 'px', top: (pa.y - e.width / 2) + 'px',
+      width: Math.hypot(dx, dy) + 'px', height: e.width + 'px',
+      background: e.color,
+      transform: 'rotate(' + Math.atan2(dy, dx) + 'rad)'});
+    el.dataset.from = a.name;
+    el.dataset.to = b.name;
+    el.dataset.count = String(e.count);
+    el.title = a.name + ' — ' + b.name + ' · ' + e.count
+      + (e.count === 1 ? ' train' : ' trains')
+      + (e.routeLabels.length ? ' · ' + e.routeLabels.join(', ') : '');
+  });
+
+  // Station labels as planned boxes: priority to the hub,
+  // branching stations and endpoints; a minor label that cannot
+  // be placed without overlapping is omitted (its dot title
+  // still names it), so labels never overlap.
+  const boxesOverlap = (a, b) => a.l < b.r + 1 && b.l < a.r + 1
+    && a.t < b.b + 1 && b.t < a.b + 1;
+  const placedBoxes = [];
+  const labelPriority = n => n.isHub ? 0
+    : (n.degree !== 2 || n.endpoint) ? 1 : 2;
+  const labelNodes = graph.nodes
+    .filter(n => showStations || n.isHub)
+    .sort((a, b) => labelPriority(a) - labelPriority(b)
+      || a.dist - b.dist || b.traffic - a.traffic);
+  labelNodes.forEach(n => {
+    const p = pos.get(n.id);
+    const width = Math.max(52, Math.min(96,
+      Math.ceil(n.name.length * 6.3) + 10));
+    const h = labelBoxHeight(n.name, width, n.isHub);
+    const aboveFirst = Math.abs(n.layer) % 2 === 0;
+    const candidates = [
+      {dx: -width / 2, dy: aboveFirst ? -h - 10 : 10},
+      {dx: -width / 2, dy: aboveFirst ? 10 : -h - 10},
+      {dx: 10, dy: -h / 2},
+      {dx: -width - 10, dy: -h / 2},
+      {dx: -width / 2, dy: -h - 24},
+      {dx: -width / 2, dy: 24},
+    ];
+    let chosen = null;
+    for (const c of candidates) {
+      const box = {
+        l: Math.max(2, Math.min(p.x + c.dx, W - width - 2)),
+        t: Math.max(2, Math.min(p.y + c.dy, height - h - 2)),
+      };
+      box.r = box.l + width;
+      box.b = box.t + h;
+      if (!placedBoxes.some(b => boxesOverlap(box, b))) {
+        chosen = box;
+        break;
+      }
+    }
+    if (!chosen && labelPriority(n) < 2) {
+      // Hub/branch/endpoint labels always show: take the
+      // candidate with the least overlap.
+      let bestArea = Infinity;
+      candidates.forEach(c => {
+        const box = {
+          l: Math.max(2, Math.min(p.x + c.dx, W - width - 2)),
+          t: Math.max(2, Math.min(p.y + c.dy, height - h - 2)),
+        };
+        box.r = box.l + width;
+        box.b = box.t + h;
+        let area = 0;
+        placedBoxes.forEach(b => {
+          const ox = Math.max(0, Math.min(box.r, b.r) - Math.max(box.l, b.l));
+          const oy = Math.max(0, Math.min(box.b, b.b) - Math.max(box.t, b.t));
+          area += ox * oy;
+        });
+        if (area < bestArea) { bestArea = area; chosen = box; }
+      });
+    }
+    if (!chosen) return;
+    placedBoxes.push(chosen);
+    const el = addEl('station-graph-label'
+      + (n.isHub ? ' station-graph-label-hub' : ''), {
+      left: chosen.l + 'px', top: chosen.t + 'px',
+      width: width + 'px', height: h + 'px'}, n.name);
+    el.dataset.name = n.name;
+    el.dataset.labelKind = 'station-graph';
+  });
+
+  // Station nodes (hollow circles; hub halo-ringed).
+  graph.nodes.forEach(n => {
+    if (!showStations && !n.isHub) return;
+    const p = pos.get(n.id);
+    const dot = addEl('line-dot station-graph-node '
+      + stationMarkerClass(n, false, n.isHub),
+      {left: p.x + 'px', top: p.y + 'px'});
     dot.dataset.marker = 'station';
-    dot.dataset.name = hub.name;
-    dot.style.left = (width / 2) + 'px';
-    dot.style.top = '52px';
-    dot.title = hub.name;
-    dot.addEventListener('click', () => showStationDetails(
-      hub.country, {name: hub.name, code: hub.key}));
-    inner.appendChild(dot);
+    dot.dataset.name = n.name;
+    if (n.code) dot.dataset.code = n.code;
+    dot.title = n.name + (n.isHub ? ' — routes in and out' : '');
+    dot.addEventListener('click', () => showStationDetails(hub.country, n));
     trackLineStationDots.push({el: dot, expectedTs: null,
-      isSel: false, isHub: true, passedShown: false});
-    const lab = document.createElement('div');
-    lab.className = 'line-label';
-    lab.style.left = (width / 2) + 'px';
-    lab.style.top = '66px';
-    lab.textContent = hub.name;
-    inner.appendChild(lab);
-    document.getElementById('trackSpreadNote').style.display = 'none';
-    return;
-  }
-  const rows = stationLines.lines.map(line => ({
-    label: '→ ' + line.route.destination + ' · ' + line.count + ' trains',
-    color: line.color, weight: 4, route: line.route,
-    hubKey: hub.key, hubName: hub.name, trains: [],
-  }));
-  const width = Math.max(600, ...rows.map(row => (row.route.stations || []).length * 80));
-  inner.style.width = width + 'px';
-  const ROW_H = 120;
-  inner.style.height = (rows.length * ROW_H + 10) + 'px';
-  rows.forEach((row, ri) => drawLineRow(inner, row, ri * ROW_H, width, null));
-  document.getElementById('trackSpreadNote').style.display = 'none';
+      isSel: false, isHub: n.isHub, passedShown: false});
+  });
+
+  // Board trains on the graph. Anchors are the train's calling
+  // points that are graph nodes; pruned/unmapped stops
+  // interpolate between the neighbouring anchors by station
+  // index, so a triangle travels along the compressed edge.
+  const trains = showOthers ? (stationLines.trains || []) : [];
+  const clock = replayClockMs();
+  const trainObjs = trains.map(t => {
+    const anchors = [];
+    (t.route.stations || []).forEach((s, i) => {
+      const node = stationGraphNodeFor(graph, s);
+      if (node && pos.has(node.id)) {
+        anchors.push({at: i, x: pos.get(node.id).x,
+                      y: pos.get(node.id).y});
+      }
+    });
+    const obj = {train: t, route: t.route, label: t.label,
+      anchors: anchors, spreadX: 0, spreadY: 0,
+      labelWidth: Math.max(52, Math.min(110,
+        Math.ceil(String(t.label).length * 6.7) + 12))};
+    obj.place = clockMs => {
+      const idx = posIndexAt(obj.route, clockMs);
+      if (idx == null || !anchors.length) return null;
+      const p = interpAnchors(anchors, idx);
+      if (!p) return null;
+      const angleDeg = anchors.length > 1 ? p.angleDeg
+        : trainBearingDeg(obj.route,
+            (displayPosition(obj.route) || {}).progress || 0);
+      return {
+        x: Math.max(13, Math.min(p.x + obj.spreadX, W - 13)),
+        y: Math.max(13, Math.min(p.y + obj.spreadY, height - 13)),
+        labelDy: obj.labelDyOverride != null ? obj.labelDyOverride : -18,
+        labelDx: obj.labelDxOverride || 0,
+        angleDeg: angleDeg,
+      };
+    };
+    obj.initial = obj.place(clock);
+    return obj;
+  }).filter(o => o.initial);
+  // Spread coincident triangles perpendicular to their segment
+  // so each stays visible and clickable.
+  const groups = {};
+  trainObjs.forEach((o, i) => {
+    const key = Math.round(o.initial.x / 12) + ','
+      + Math.round(o.initial.y / 12);
+    (groups[key] = groups[key] || []).push(i);
+  });
+  let spread = false;
+  Object.values(groups).forEach(idx => {
+    if (idx.length < 2) return;
+    spread = true;
+    idx.forEach((trainIdx, k) => {
+      const o = trainObjs[trainIdx];
+      const rad = (o.initial.angleDeg || 0) * Math.PI / 180;
+      const off = (k - (idx.length - 1) / 2) * 16;
+      o.spreadX = -Math.sin(rad) * off;
+      o.spreadY = Math.cos(rad) * off;
+    });
+  });
+  document.getElementById('trackSpreadNote').style.display =
+    spread ? 'block' : 'none';
+  // Number labels planned against station labels and each other.
+  trainObjs.slice()
+    .sort((a, b) => a.place(clock).x - b.place(clock).x)
+    .forEach(o => {
+      const p = o.place(clock);
+      const candidates = [
+        {dx: 0, dy: -18}, {dx: 0, dy: 8},
+        {dx: -34, dy: -18}, {dx: 34, dy: -18},
+        {dx: -34, dy: 8}, {dx: 34, dy: 8},
+        {dx: 0, dy: -34}, {dx: 0, dy: 24},
+      ];
+      let chosen = null;
+      for (const c of candidates) {
+        const left = clampLabelLeft(p.x + c.dx, o.labelWidth, W);
+        const box = {l: left, r: left + o.labelWidth,
+          t: Math.max(2, Math.min(p.y + c.dy, height - 17)),
+          b: 0};
+        box.b = box.t + 15;
+        if (!placedBoxes.some(b => boxesOverlap(box, b))) {
+          chosen = {dx: left + o.labelWidth / 2 - p.x,
+                    dy: box.t - p.y, box: box};
+          break;
+        }
+      }
+      if (!chosen) {
+        const left = clampLabelLeft(p.x, o.labelWidth, W);
+        chosen = {dx: left + o.labelWidth / 2 - p.x, dy: -18,
+          box: {l: left, r: left + o.labelWidth,
+                t: p.y - 18, b: p.y - 3}};
+      }
+      o.labelDxOverride = chosen.dx;
+      o.labelDyOverride = chosen.dy;
+      placedBoxes.push(chosen.box);
+    });
+  trainObjs.forEach(o => {
+    const p = o.place(clock);
+    const dot = addEl('line-dot line-train',
+      {left: p.x + 'px', top: p.y + 'px'});
+    decorateTrainMarker(dot, false,
+      Math.cos((p.angleDeg || 0) * Math.PI / 180) < 0 ? -1 : 1,
+      p.angleDeg);
+    dot.title = o.label + ' → ' + o.route.destination;
+    dot.dataset.serviceId = o.route.service_id;
+    dot.dataset.kind = o.train.kind;
+    dot.addEventListener('click', () => trackTrain(o.route.service_id));
+    const lab = addEl('line-train-label', {
+      left: clampLabelLeft(p.x + p.labelDx, o.labelWidth, W) + 'px',
+      top: (p.y + p.labelDy) + 'px',
+      width: o.labelWidth + 'px', height: '15px',
+      transform: 'none', color: '#c2410c'}, o.label);
+    lab.dataset.serviceId = o.route.service_id;
+    lab.dataset.labelKind = 'train';
+    trackLineTrainDots.push({el: dot, labelEl: lab, route: o.route,
+      place: o.place, isTracked: false,
+      dirSign: Math.cos((p.angleDeg || 0) * Math.PI / 180) < 0 ? -1 : 1,
+      width: W, labelWidth: o.labelWidth});
+  });
 }
 // ---------------------------------------------------------- Station view
 // Station view is the old station panel promoted to a first-class
-// view: hub lines in the shared diagram above, then departures and
+// view: station graph in the shared diagram above, then departures and
 // arrivals with To / From filters. Clicking a board row switches
 // to Train view; the station selection and boards stay retained.
 function trackDetailsBox() {
@@ -4115,9 +4671,9 @@ function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
       input.setSelectionRange(activeSelection, activeSelection);
     }
   }
-  // Hub lines are part of Station view whether or not a train is
-  // retained in Train view.
-  if (deps) computeStationLines(country, key, titleName, deps);
+  // The station graph is part of Station view whether or not a
+  // train is retained in Train view.
+  if (deps || arrs) computeStationLines(country, key, titleName, deps, arrs);
 }
 async function showStationDetails(country, station, nameArg, force) {
   // station may be a route station object {name, code} or a bare key.
@@ -4134,6 +4690,8 @@ async function showStationDetails(country, station, nameArg, force) {
     stationFromFilter = '';
     stationLines = null;
     stationLinesKey = null;
+    stationLinesSignature = null;
+    stationLinesSeq++;
     stationBoardState = null;
   }
   trackMode = 'station';
@@ -4296,6 +4854,8 @@ function setRetainedStation(country, key) {
     stationFromFilter = '';
     stationLines = null;
     stationLinesKey = null;
+    stationLinesSignature = null;
+    stationLinesSeq++;
     stationBoardState = null;
   }
   trackSelected = {kind: 'station', key: key, name: name,
