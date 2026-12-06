@@ -321,7 +321,14 @@ Client caches (route/nearby/board/search) persist their newest
 entries to `sessionStorage` with original timestamps, so a
 reload renders stale-while-revalidate like a revisit instead of
 starting cold; station graphs are retained per station (last 6)
-so switching back redraws instantly. Prefetching fills those
+so switching back redraws instantly. Station line diagrams draw
+board-derived corridor spines (hub to board destinations, coords
+from the station-dots dataset) as soon as the board lands, then
+real routes replace/enrich them; if routes fail the spines stay
+with an explanatory status, never an empty hub-only diagram.
+Default tier is spines only (hub, endpoints, junctions, corridor
+waypoints); local stops appear on zoom. Line zoom steps 1.25x
+with text/shapes counter-scaled to constant screen size. Prefetching fills those
 caches before the click: hover/touchstart on search results,
 board rows, nearby rows and stop rows fetches the route/boards
 (and warms the server nearby cache); at idle the first search

@@ -301,14 +301,26 @@ def cached_station_routes(country: str, service_ids: list[str],
             except Exception:  # noqa: BLE001 — train just doesn't draw
                 return None
 
-        with ThreadPoolExecutor(max_workers=min(6, len(ids) or 1)) as pool:
-            routes = list(pool.map(one, ids))
+        # Per-route cap: one slow upstream route must not block
+        # the chunk (Roma graph ~62s to first routes live).
+        # Pending routes return None for now; their background
+        # fetch still warms the route cache for the refresh.
+        pool = ThreadPoolExecutor(max_workers=min(6, len(ids) or 1))
+        futures = {pool.submit(one, sid): sid for sid in ids}
+        done, _pending = wait(futures, timeout=6.0)
+        routes = []
+        for sid in ids:
+            fut = next(f for f, s in futures.items() if s == sid)
+            routes.append(fut.result() if fut in done else None)
+        pool.shutdown(wait=False)
         return {"routes": dict(zip(ids, routes)),
                 "generated_at": datetime.now(
                     TZ.get(country, ZoneInfo("UTC"))).isoformat()}
 
+    # Longer SWR for graph chunks: stale graph instantly,
+    # refresh behind (positions a few minutes old at worst).
     return _response_cache.get_or_fetch(
-        key, ROUTE_CACHE_TTL_SECONDS, build)
+        key, 180.0, build, stale_ttl=900.0)
 
 
 def _norm_name(name: str) -> str:

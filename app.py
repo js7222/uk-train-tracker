@@ -575,15 +575,24 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
    travel. No blue shade coding — the only station variation is
    a subtle fade once the tracked train has passed, plus a halo
    ring on the selected/hub station. */
-.station-marker,.station-hollow{box-sizing:border-box;width:12px;height:12px;border-radius:50%;background:#fff;border:2px solid #2563eb}
-.station-marker.line-station-small{width:9px;height:9px}
+/* Counter-scale: --lzc = fitScale/scale, set by
+   applyLineTransform, so text/shapes stay the same SCREEN size
+   at any zoom (James 12:55) — only positions spread. */
+#trackLineInner .station-marker,#trackLineInner .station-hollow{width:calc(9px*var(--lzc,1));height:calc(9px*var(--lzc,1));border-width:calc(2px*var(--lzc,1))}
+#trackLineInner .station-marker.line-station-small{width:calc(7px*var(--lzc,1));height:calc(7px*var(--lzc,1))}
+#trackLineInner .line-station-hub{width:calc(11px*var(--lzc,1));height:calc(11px*var(--lzc,1));box-shadow:0 0 0 calc(2px*var(--lzc,1)) #fff,0 0 0 calc(4px*var(--lzc,1)) #0b2a6b}
+#trackLineInner .line-train{width:calc(15px*var(--lzc,1));height:calc(15px*var(--lzc,1))}
+#trackLineInner .line-train-tracked{width:calc(20px*var(--lzc,1));height:calc(20px*var(--lzc,1))}
+#trackLineInner .station-graph-label,#trackLineInner .line-train-label,#trackLineInner .line-label,#trackLineInner .branch-label,#trackLineInner .line-row-label{font-size:calc(11px*var(--lzc,1));line-height:calc(13px*var(--lzc,1))}
+.station-marker,.station-hollow{box-sizing:border-box;width:9px;height:9px;border-radius:50%;background:#fff;border:2px solid #2563eb}
+.station-marker.line-station-small{width:7px;height:7px}
 .line-station-passed{opacity:.42;border-color:#94a3b8;background:#f8fafc}
 .line-station-selected,.line-station-hub{box-shadow:0 0 0 3px #fff,0 0 0 5px #0b2a6b}
 .train-marker{background:transparent;border:none;box-shadow:none;line-height:0}
 .train-marker svg{display:block;width:100%;height:100%;overflow:visible;pointer-events:none}
 .nearby-train-icon.train-direction-left svg{transform:rotate(180deg)}
-.line-train{width:18px;height:18px;z-index:3}
-.line-train-tracked{width:24px;height:24px;z-index:4}
+.line-train{width:15px;height:15px;z-index:3}
+.line-train-tracked{width:20px;height:20px;z-index:4}
 /* Not yet departed: shown at its origin terminus, faded so it
    reads as waiting to leave rather than running. */
 .train-not-departed{opacity:.6}
@@ -1797,8 +1806,8 @@ let showStations = true;  // "Other stations" toggle (never the
 const LOD_TIERS = [
   {others: 2,  branches: 1, stationTrains: 4,  repRoutes: 3, graphNodes: 18, scale: 0.72},
   {others: 4,  branches: 3, stationTrains: 6,  repRoutes: 4, graphNodes: 24, scale: 0.86},
-  {others: 8,  branches: 5, stationTrains: 10, repRoutes: 6, graphNodes: 28, scale: 1},
-  {others: 12, branches: 6, stationTrains: 18, repRoutes: 8, graphNodes: 34, scale: 1.35},
+  {others: 8,  branches: 5, stationTrains: 8,  repRoutes: 6, graphNodes: 24, scale: 1},
+  {others: 12, branches: 6, stationTrains: 14, repRoutes: 6, graphNodes: 34, scale: 1.35},
   {others: 12, branches: 8, stationTrains: 18, repRoutes: 8, graphNodes: 42, scale: 1.8},
 ];
 const LOD_DEFAULT_TIER = 2;
@@ -1996,6 +2005,9 @@ function applyLineTransform() {
   inner.style.transform = 'translate(' + lineZoom.tx + 'px,'
     + lineZoom.ty + 'px) scale(' + lineZoom.scale + ')';
   inner.dataset.zoomScale = lineZoom.scale.toFixed(3);
+  // Counter-scale text/shapes to constant screen size.
+  inner.style.setProperty('--lzc',
+    String((lineZoom.fitScale || 1) / lineZoom.scale));
   container.classList.toggle('line-zoomed',
     lineZoom.scale > lineZoom.fitScale * 1.05);
   updateZoomButtons();
@@ -2070,7 +2082,8 @@ function diagramZoomStep(delta) {
     else trackMap.zoomOut();
     return;
   }
-  zoomLineTo(lineZoom.scale * (delta > 0 ? 1.4 : 1 / 1.4));
+  // Finer steps (James 12:55: 1.4x jumps too much).
+  zoomLineTo(lineZoom.scale * (delta > 0 ? 1.25 : 1 / 1.25));
 }
 // Pan (drag) + pinch + ctrl-wheel on the line diagram. Plain
 // wheel / one-finger vertical scroll still scrolls the page at
@@ -2125,7 +2138,7 @@ function initLineZoomGestures() {
     if (!e.ctrlKey && !e.metaKey) return;
     e.preventDefault();
     const rect = container.getBoundingClientRect();
-    zoomLineTo(lineZoom.scale * (e.deltaY < 0 ? 1.15 : 1 / 1.15),
+    zoomLineTo(lineZoom.scale * (e.deltaY < 0 ? 1.08 : 1 / 1.08),
       e.clientX - rect.left, e.clientY - rect.top);
   }, {passive: false});
 }
@@ -4857,7 +4870,7 @@ const STATION_GRAPH_MAX_NODES = 28;
 // pre-LOD appearance); zooming in reveals the rest from cache.
 const STATION_BOARD_TRAINS = 18;
 const STATION_REP_ROUTES = 8;
-function buildStationGraph(hub, lines, trains, maxNodes) {
+function buildStationGraph(hub, lines, trains, maxNodes, tier) {
   const nodes = [];
   const alias = new Map();  // stationMatchKeys -> node id
   const nodeFor = station => {
@@ -4898,7 +4911,12 @@ function buildStationGraph(hub, lines, trains, maxNodes) {
     return seq;
   };
   const seqs = routeInputs.map(input => ({...input, seq: seqFor(input.route)}));
-  seqs.forEach(({seq, rep}) => {
+  seqs.forEach(({route, seq, rep}) => {
+    seq.forEach(x => {
+      x.node.dests = x.node.dests || new Set();
+      x.node.dests.add(route.destination);
+      x.node.dests.add(route.origin);
+    });
     if (rep && seq.length) {
       seq[0].node.endpoint = true;
       seq[seq.length - 1].node.endpoint = true;
@@ -4999,10 +5017,32 @@ function buildStationGraph(hub, lines, trains, maxNodes) {
     + (n.degree !== 2 ? 30 : 0) + (n.dist <= 2 ? 20 : 0)
     + Math.min(20, n.traffic || 0) + (n.lat != null ? 5 : 0)
     - (isFinite(n.dist) ? n.dist * 2 : 40);
+  // Corridor spines only at default tier (Venezia Mestre
+  // 12:58 "this is a mess": every local stop drawn, zigzag
+  // branches): hub + endpoints + junctions + immediate
+  // neighbours; intermediate degree-2 stops appear on zoom.
+  const t = tier == null ? LOD_DEFAULT_TIER : tier;
+  const eligible = n => {
+    if (!isFinite(n.dist)) return false;
+    if (n.endpoint || n.degree !== 2) return true;
+    if (t >= 4) return true;
+    if (t === 3) return n.dist <= 3 || (n.traffic || 0) >= 4;
+    // Spines only, plus corridor waypoints many destinations
+    // pass through (Firenze/Bologna on Roma north spine).
+    return n.dests && n.dests.size >= 4;
+  };
   const kept = new Set([hubNode.id]);
-  nodes.filter(n => !n.isHub && isFinite(n.dist))
+  nodes.filter(n => !n.isHub && eligible(n))
     .sort((a, b) => keepScore(b) - keepScore(a) || a.id - b.id)
     .forEach(n => { if (kept.size < cap) kept.add(n.id); });
+  // Hub isolated (name/code mismatch with route stations —
+  // Ancona hub-only): never prune everything; keep the
+  // network by importance so routes still draw.
+  if (kept.size <= 1 && nodes.length > 1) {
+    nodes.filter(n => !n.isHub)
+      .sort((a, b) => keepScore(b) - keepScore(a) || a.id - b.id)
+      .forEach(n => { if (kept.size < cap) kept.add(n.id); });
+  }
 
   // Compressed edges between kept stations, remembering the
   // pruned stops in between (for the map polyline and for train
@@ -5205,7 +5245,7 @@ function stationGraphForTierOn(obj, tier) {
     const trains = rankStationTrains(obj.trains)
       .slice(0, cfg.stationTrains);
     obj.graphCache[tier] = {
-      graph: buildStationGraph(obj.hub, lines, trains, cfg.graphNodes),
+      graph: buildStationGraph(obj.hub, lines, trains, cfg.graphNodes, tier),
       trains: trains};
   }
   return obj.graphCache[tier];
@@ -5245,7 +5285,7 @@ function fetchStationRouteChunk(country, serviceIds, atParam) {
   return coalescedFetch(key, async () => {
     const r = await api('/api/station-routes?country=' + country
       + '&ids=' + serviceIds.map(encodeURIComponent).join(',')
-      + (atParam || ''), 25000);
+      + (atParam || ''), 10000);
     const routes = (r && r.routes) || {};
     Object.values(routes).forEach(route => {
       if (!route || !route.stations) return;
@@ -5269,6 +5309,67 @@ function fetchStationRouteChunk(country, serviceIds, atParam) {
 // jump, nothing renders properly". Same board signature while
 // in flight = same promise, no restart.
 const stationComputeInFlight = new Map();
+// Board-derived corridor spines: hub -> each board destination
+// (and origin -> hub), coords from the station-dots dataset.
+// Drawn instantly when the board lands — first meaningful
+// diagram in <1s instead of waiting ~60s for upstream routes
+// (Roma live check) — and the fallback when routes fail
+// (Ancona hub-only, James 12:55). Real routes replace them
+// as chunks land; never an empty hub-only diagram.
+function boardSpineLines(country, key, name, depsBoard, arrsBoard) {
+  if (!stationDotsData || !stationDotsData.length) return [];
+  const norm = v => String(v || '').toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+  const byNorm = new Map();
+  stationDotsData.forEach(d => {
+    if (d.country !== country) return;
+    if (!byNorm.has(norm(d.name))) byNorm.set(norm(d.name), d);
+    // "Pescara" board vs "Pescara Centrale" dot and vice versa.
+    const bare = norm(d.name.replace(/\s+(centrale|central|hbf)$/i, ''));
+    if (!byNorm.has(bare)) byNorm.set(bare, d);
+  });
+  const find = n => byNorm.get(norm(n))
+    || byNorm.get(norm(String(n || '')
+      .replace(/\s+(centrale|central|hbf)$/i, ''))) || null;
+  const hubDot = stationDotsData.find(d => d.country === country
+    && d.code && d.code === key) || find(name);
+  const hubPt = (trackSelected && trackSelected.key === key
+      && validLatLon([trackSelected.lat, trackSelected.lon]))
+    ? {lat: trackSelected.lat, lon: trackSelected.lon}
+    : hubDot ? {lat: hubDot.lat, lon: hubDot.lon} : null;
+  if (!hubPt) return [];
+  const counts = new Map();
+  const add = (place, inbound) => {
+    if (!place || norm(place) === norm(name)) return;
+    const k = norm(place);
+    const cur = counts.get(k) || {place: place, count: 0,
+      inbound: inbound};
+    cur.count++;
+    counts.set(k, cur);
+  };
+  ((depsBoard && depsBoard.services) || [])
+    .forEach(s => add(s.destination, false));
+  ((arrsBoard && arrsBoard.services) || [])
+    .forEach(s => add(s.origin, true));
+  const hubStation = {name: name, code: key,
+    lat: hubPt.lat, lon: hubPt.lon, mapped: true};
+  return [...counts.values()]
+    .sort((a, b) => b.count - a.count).slice(0, 8)
+    .map(g => {
+      const dot = find(g.place);
+      if (!dot) return null;
+      const end = {name: g.place, code: dot.code || '',
+        lat: dot.lat, lon: dot.lon, mapped: true};
+      const stations = g.inbound ? [end, hubStation]
+        : [hubStation, end];
+      return {count: g.count, route: {
+        service_id: 'stub:' + country + ':' + key + ':'
+          + norm(g.place), uid: '', country: country,
+        origin: stations[0].name,
+        destination: stations[1].name, operator: '',
+        status: 'scheduled', stations: stations, _stub: true}};
+    }).filter(Boolean);
+}
 function computeStationLines(country, key, name, depsBoard, arrsBoard,
                              opts) {
   const sig = country + ':' + key + '@'
@@ -5305,6 +5406,15 @@ async function computeStationLinesInner(country, key, name, depsBoard,
   const selectedHere = () => trackMode === 'station' && trackSelected
     && trackSelected.kind === 'station'
     && trackSelected.key === key && trackSelected.country === country;
+  if (retainedCurrent && retained.lines.stubFallback
+      && Date.now() - (retained.at || 0) < 60000) {
+    if (!prefetch && selectedHere()) {
+      stationLines = retained.lines;
+      stationLinesKey = myKey;
+      renderTrackView(null, false, []);
+    }
+    return;
+  }
   if (retainedCurrent && retained.complete) {
     if (!prefetch && selectedHere()) {
       stationLines = retained.lines;
@@ -5384,7 +5494,13 @@ async function computeStationLinesInner(country, key, name, depsBoard,
     }
   });
   const hub = {country: country, key: key,
-    name: knownStationName(country, key, name)};
+    name: knownStationName(country, key, name),
+    lat: trackSelected && trackSelected.key === key
+      ? trackSelected.lat : null,
+    lon: trackSelected && trackSelected.key === key
+      ? trackSelected.lon : null};
+  let spineLines = boardSpineLines(country, key, hub.name,
+    depsBoard, arrsBoard);
   const startedAt = Date.now();
   let wave1Done = wantedList.filter(w => w.wave === 1
     && routeByKey.has(serviceKey(w.serviceId))).length;
@@ -5409,8 +5525,26 @@ async function computeStationLinesInner(country, key, name, depsBoard,
         traffic: t.traffic, soonMins: t.soonMins,
         label: t.service.uid || trackLabel(country, route.service_id)};
     }).filter(Boolean);
-    const obj = {hub: hub, lines: lines.filter(Boolean),
-      trains: trains, graphCache: {}, complete: !!complete};
+    const realLines = lines.filter(Boolean);
+    const useSpines = !realLines.length && spineLines.length;
+    // Spine endpoints not yet covered by a real route stay as
+    // spokes (Reggio from Roma board while its route is in
+    // wave 2 / failed) — board geography is never lost.
+    const covered = new Set(realLines.flatMap(l =>
+      [l.route.origin, l.route.destination]));
+    const extraSpines = useSpines ? []
+      : spineLines.filter(l => !covered.has(l.route.destination)
+          && !covered.has(l.route.origin)
+          || (l.route.origin === hub.name
+            && !covered.has(l.route.destination))
+          || (l.route.destination === hub.name
+            && !covered.has(l.route.origin)));
+    const obj = {hub: hub,
+      lines: useSpines ? spineLines
+        : realLines.concat(extraSpines).slice(0, 8),
+      trains: trains, graphCache: {},
+      complete: !!complete && !useSpines,
+      stubFallback: !!useSpines && !!complete};
     // Lazy: building the graph on every chunk (even when the
     // redraw is coalesced away) was pure waste; render builds
     // it once via stationGraphForTier, dots check via getter.
@@ -5434,8 +5568,9 @@ async function computeStationLinesInner(country, key, name, depsBoard,
     if (complete || !prevFuller) {
       stationLinesByStation.delete(myKey);
       stationLinesByStation.set(myKey,
-        {lines: obj, signature: signature,
-         bucket: stationLinesBucket(), complete: !!complete});
+        {lines: obj, signature: signature, at: Date.now(),
+         bucket: stationLinesBucket(),
+         complete: obj.complete});
     }
     while (stationLinesByStation.size > 6) {
       stationLinesByStation.delete(
@@ -5463,6 +5598,12 @@ async function computeStationLinesInner(country, key, name, depsBoard,
       }
     }
     if (selectedHere()) {
+      if (!obj.lines.length && !obj.trains.length
+          && !(stationLines && stationLines.hub.key === key
+            && ((stationLines.lines || []).length
+              || (stationLines.trains || []).length))) {
+        return obj;  // keep placeholder skeleton, status explains
+      }
       const displayedFuller = stationLines
         && stationLines.hub.key === key
         && (holdPartial
@@ -5512,8 +5653,16 @@ async function computeStationLinesInner(country, key, name, depsBoard,
       ? 'Drawing routes… ' + wave1Done + ' of ' + wave1Total
       : 'Drawing the routes…');
   };
-  // First frame from whatever is already on hand.
-  if (routeByKey.size) applyPartial(false);
+  // First frame from whatever is already on hand, else board
+  // spines instantly (dots load is session-cached ~18KB).
+  if (routeByKey.size || spineLines.length) applyPartial(false);
+  else loadStationDots().then(() => {
+    if (!routeByKey.size && selectedHere()) {
+      spineLines = boardSpineLines(country, key, hub.name,
+        depsBoard, arrsBoard);
+      if (spineLines.length) applyPartial(false);
+    }
+  }).catch(() => {});
   updateStatus();
   const statusTimer = setInterval(updateStatus, 500);
   const fetchWave = async wave => {
@@ -5566,8 +5715,13 @@ async function computeStationLinesInner(country, key, name, depsBoard,
     clearInterval(statusTimer);
   }
   if (!prefetch && seq !== stationLinesSeq) return;
-  applyPartial(true);
-  if (selectedHere()) setDiagramStatus('');
+  const finalObj = applyPartial(true);
+  if (selectedHere()) {
+    setDiagramStatus(finalObj && finalObj.stubFallback
+      ? 'Route details unavailable just now — showing '
+        + 'destinations from the board.'
+      : '');
+  }
 }
 // Hover/touch/idle prefetch of a station's whole graph: boards
 // first (the click needs them anyway), then the wave-1 routes
@@ -6264,7 +6418,7 @@ function renderStationPlaceholder() {
       const ey = cy + Math.sin(ang) * len * 0.78;
       addEl('station-graph-edge', {
         left: cx + 'px', top: (cy - 2) + 'px',
-        width: Math.hypot(ex - cx, ey - cy) + 'px', height: '4px',
+        width: Math.hypot(ex - cx, ey - cy) + 'px', height: 'calc(4px*var(--lzc,1))',
         background: '#93c5fd', opacity: '0.55',
         transform: 'rotate(' + Math.atan2(ey - cy, ex - cx) + 'rad)'});
       addEl('line-dot station-graph-node station-marker station-hollow',
@@ -7484,7 +7638,7 @@ function renderLineView(r, others) {
       // join station itself.
       const conn = addEl('branch-connector branch-connector-vertical', {
         left: (seg.forkX - 1) + 'px',
-        top: Math.min(mainY, seg.y) + 'px', width: '3px',
+        top: Math.min(mainY, seg.y) + 'px', width: 'calc(3px*var(--lzc,1))',
         height: Math.abs(seg.y - mainY) + 'px', background: c.color});
       conn.dataset.serviceId = c.route.service_id;
       conn.dataset.forkX = String(seg.forkX);
@@ -7493,7 +7647,7 @@ function renderLineView(r, others) {
       conn.dataset.y2 = String(seg.y);
       const elbow = addEl('branch-connector branch-connector-horizontal', {
         left: Math.min(seg.forkX, endX) + 'px', top: (seg.y - 1) + 'px',
-        width: Math.abs(endX - seg.forkX) + 'px', height: '3px',
+        width: Math.abs(endX - seg.forkX) + 'px', height: 'calc(3px*var(--lzc,1))',
         background: c.color});
       elbow.dataset.serviceId = c.route.service_id;
       elbow.dataset.forkX = String(seg.forkX);
@@ -7562,7 +7716,7 @@ function renderLineView(r, others) {
   // The main line itself.
   const lineEl = addEl('track-line main-line', {
     left: mainLeft + 'px', width: Math.max(0, mainRight - mainLeft) + 'px',
-    top: (mainY - 2) + 'px', height: '5px', background: '#0b2a6b', right: 'auto'});
+    top: (mainY - 2) + 'px', height: 'calc(5px*var(--lzc,1))', background: '#0b2a6b', right: 'auto'});
   lineEl.dataset.y = String(mainY);
 
   // Main station circles: ALWAYS all of them, every tier and
@@ -7760,7 +7914,7 @@ function renderLineView(r, others) {
     const lab = addEl('line-train-label', {
       left: clampLabelLeft(p.x + p.labelDx, t.labelWidth, width) + 'px',
       top: (p.y + p.labelDy) + 'px',
-      width: t.labelWidth + 'px', height: '15px',
+      width: 'calc(' + t.labelWidth + 'px*var(--lzc,1))', height: 'calc(15px*var(--lzc,1))',
       transform: 'none',
       color: '#c2410c'}, t.label);
     lab.dataset.serviceId = t.route.service_id;
@@ -7861,10 +8015,13 @@ function renderStationLinesLine() {
       y: Math.max(34, hubY + n.sy * ky),
     });
   });
-  // De-overlap: deterministic relaxation, hub + pinned nodes
-  // never move, new nodes yield. Keeps rough geography (moves
-  // are a few px) while clustered hub dots stay tappable.
-  const minSep = 30;
+  // De-overlap: gentle only. 30px separation shoved clustered
+  // local stops into W/M zigzags (Venezia Mestre 12:58);
+  // smaller circles need less, and displacement from the
+  // geographic position is capped so corridors stay monotonic.
+  const minSep = tier >= 4 ? 20 : 16;
+  const geoPos = new Map([...pos].map(([id, p]) =>
+    [id, {x: p.x, y: p.y}]));
   const ordered = graph.nodes.slice().sort((a, b) => a.id - b.id);
   for (let iter = 0; iter < 70; iter++) {
     let movedAny = false;
@@ -7884,7 +8041,12 @@ function renderStationLinesLine() {
         const bShare = aFree && bFree ? 0.5 : (bFree ? 1 : 0);
         pa.x -= dx * push * aShare; pa.y -= dy * push * aShare;
         pb.x += dx * push * bShare; pb.y += dy * push * bShare;
-        [pa, pb].forEach(q => {
+        [[a, pa], [b, pb]].forEach(([n, q]) => {
+          const g = geoPos.get(n.id);
+          if (g && !pinned.has(n.id)) {
+            q.x = Math.max(g.x - 13, Math.min(g.x + 13, q.x));
+            q.y = Math.max(g.y - 13, Math.min(g.y + 13, q.y));
+          }
           q.x = Math.max(24, Math.min(W - 24, q.x));
           q.y = Math.max(32, q.y);
         });
@@ -7940,7 +8102,7 @@ function renderStationLinesLine() {
     const el = addEl('station-graph-edge', {
       left: pa.x + 'px', top: (pa.y - e.width / 2) + 'px',
       width: Math.hypot(dx, dy) + 'px',
-      height: (e.width * (quiet ? 0.55 : 1)) + 'px',
+      height: 'calc(' + (e.width * (quiet ? 0.55 : 1)) + 'px*var(--lzc,1))',
       background: e.color,
       opacity: quiet ? '0.38' : mid ? '0.72' : '1',
       transform: 'rotate(' + Math.atan2(dy, dx) + 'rad)'});
@@ -8104,7 +8266,7 @@ function renderStationLinesLine() {
     const el = addEl('station-graph-label'
       + (n.isHub ? ' station-graph-label-hub' : ''), {
       left: chosen.l + 'px', top: chosen.t + 'px',
-      width: width + 'px', height: h + 'px'}, n.name);
+      width: 'calc(' + width + 'px*var(--lzc,1))', height: 'calc(' + h + 'px*var(--lzc,1))'}, n.name);
     el.dataset.name = n.name;
     el.dataset.labelKind = 'station-graph';
   });
@@ -8179,7 +8341,7 @@ function renderStationLinesLine() {
       lab = addEl('line-train-label', {
         left: clampLabelLeft(p.x + p.labelDx, o.labelWidth, W) + 'px',
         top: (p.y + p.labelDy) + 'px',
-        width: o.labelWidth + 'px', height: '15px',
+        width: 'calc(' + o.labelWidth + 'px*var(--lzc,1))', height: 'calc(15px*var(--lzc,1))',
         transform: 'none', color: '#c2410c'}, o.label);
       lab.dataset.serviceId = o.route.service_id;
       lab.dataset.labelKind = 'train';
