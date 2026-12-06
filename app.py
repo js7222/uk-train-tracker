@@ -304,9 +304,10 @@ def route_endpoint(country: str = Query("uk"),
         return JSONResponse({"error": str(exc)}, status_code=400)
     try:
         # Short server-side cache (see src/route.py): a refresh or a
-        # retry within ~30s returns the last good route instantly
-        # instead of re-doing the upstream fetch. A replay ``at``
-        # bypasses the cache — positions depend on the replay clock.
+        # retry within ~60s returns the last good route instantly
+        # instead of re-doing the upstream fetch. The anchor ``at``
+        # is part of the key, so anchored/replay positions are
+        # cached per moment, never mixed with live ones.
         return route.cached_route(country, serviceId, at=at_ts)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -338,7 +339,7 @@ def nearby_endpoint(country: str = Query("uk"),
         # Short server-side cache (see src/route.py): a refresh or a
         # retry within ~90s returns the last good nearby list
         # instantly instead of re-doing the whole upstream fan-out.
-        # A replay ``at`` bypasses the cache.
+        # The anchor ``at`` is part of the key.
         return route.cached_nearby(country, serviceId, at=at_ts)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
@@ -697,6 +698,107 @@ function sanitizeOthers(others, trackedId) {
     if (seen.has(k)) return false;
     seen.add(k);
     return true;
+  });
+}
+// ------------------------------------------------------- client caches
+// James: "It keeps fetching the other trains data when there must
+// already be some data that can be utilised." He was right: the
+// branch routes on screen were refetched when clicked, switching
+// back to a train refetched route + nearby + every branch, the
+// station panel refetched both boards on every click, and the 30s
+// refresh fired up to 10 fetches. These in-memory caches hold what
+// is already on screen, keyed by canonical service identity
+// (serviceKey — Italy id aliases share an entry):
+//   routeCache   train -> full route payload (tracked or branch)
+//   nearbyCache  train@anchor-bucket -> other-trains list
+//   boardCache   station/kind/rows@bucket -> board payload
+// Fresh entries render instantly with NO fetch. Stale entries
+// still render instantly (never a "Loading…" blank over data we
+// already have) and refresh in the background, updating in place.
+// Only a first load with nothing cached shows "Loading…". TTLs
+// match the server caches; the route payload's generated_at keeps
+// the Updated line honest. Concurrent identical fetches coalesce
+// into one request. Caps prune oldest-first.
+const ROUTE_CACHE_TTL_MS = 60000;
+const NEARBY_CACHE_TTL_MS = 90000;
+const BOARD_CACHE_TTL_MS = 60000;
+const routeCache = new Map();
+const nearbyCache = new Map();
+const boardCache = new Map();
+const inflightFetches = new Map();
+function cacheLookup(map, key, ttlMs) {
+  const entry = map.get(key);
+  if (!entry) return null;
+  return {value: entry.value, fresh: Date.now() - entry.at < ttlMs};
+}
+function cacheStore(map, key, value, cap) {
+  map.delete(key);  // refresh insertion order (oldest first)
+  map.set(key, {value: value, at: Date.now()});
+  while (map.size > cap) map.delete(map.keys().next().value);
+}
+function coalescedFetch(key, doFetch) {
+  const existing = inflightFetches.get(key);
+  if (existing) return existing;
+  const p = (async () => {
+    try { return await doFetch(); }
+    finally { inflightFetches.delete(key); }
+  })();
+  inflightFetches.set(key, p);
+  return p;
+}
+function routeCacheKey(country, serviceId) {
+  return country + ':' + serviceKey(serviceId);
+}
+// Fetch a train's route (tracked, branch, or hub representative)
+// and remember it under the train's canonical identity, so
+// clicking that train later renders from here with no fetch.
+function fetchRoute(country, serviceId, atParam) {
+  const key = routeCacheKey(country, serviceId);
+  return coalescedFetch('route:' + key + (atParam || ''), async () => {
+    const r = await api('/api/route?country=' + country
+      + '&serviceId=' + encodeURIComponent(serviceId) + (atParam || ''), 25000);
+    if (r && r.stations) cacheStore(routeCache, key, r, 48);
+    return r;
+  });
+}
+// Route from cache when fresh, else fetch (and cache). Returns a
+// promise either way; callers that need instant render read
+// routeCache synchronously themselves.
+function routeCachedOrFetch(country, serviceId, atParam) {
+  const hit = cacheLookup(routeCache, routeCacheKey(country, serviceId),
+    ROUTE_CACHE_TTL_MS);
+  if (hit && hit.fresh) return Promise.resolve(hit.value);
+  return fetchRoute(country, serviceId, atParam);
+}
+function nearbyCacheKey(country, serviceId) {
+  // The anchor bucket: nearby trains are as of the tracked train's
+  // time, so the same train at a different anchor (replay seek,
+  // departure reached) is a different list. Live-running is one
+  // bucket, refreshed by TTL. nearbyAnchorMs reads the tracked
+  // route, so call this only once that route is loaded.
+  const anchor = nearbyAnchorMs();
+  const bucket = replay ? 'r' + Math.floor(replay.atMs / 60000)
+    : anchor ? 'a' + Math.round(anchor / 1000) : 'live';
+  return country + ':' + serviceKey(serviceId) + '@' + bucket;
+}
+function boardPath(country, key, kind, rows) {
+  return (country === 'uk'
+    ? '/api/' + (kind === 'arrival' ? 'arrivals' : 'departures')
+      + '?station=' + encodeURIComponent(key)
+    : '/api/europe/' + (kind === 'arrival' ? 'arrivals' : 'departures')
+      + '?country=' + country + '&station=' + encodeURIComponent(key))
+    + '&rows=' + rows + replayAtParam();
+}
+function boardCacheKey(country, key, kind, rows) {
+  const bucket = replay ? 'r' + Math.floor(replay.atMs / 60000) : 'live';
+  return country + ':' + key + ':' + kind + ':' + rows + '@' + bucket;
+}
+function fetchBoard(country, key, kind, rows) {
+  const cacheKey = boardCacheKey(country, key, kind, rows);
+  return coalescedFetch('board:' + cacheKey, async () => {
+    const b = await api(boardPath(country, key, kind, rows));
+    cacheStore(boardCache, cacheKey, b, 48);
+    return b;
   });
 }
 function showPane(name, btn) {
@@ -1103,11 +1205,18 @@ function startTracking(countryArg) {
   clearTrackSelection();
   // Show immediately that something is happening, and drop the old
   // train at once — a slow or failing fetch must not leave the
-  // previous train on the map, and must not look like nothing happened.
+  // previous train on the map, and must not look like nothing
+  // happened. Unless this train is already cached (it was just on
+  // screen as a branch, or tracked a moment ago): then loadRoute
+  // renders it instantly from cache and blanking to "Loading…"
+  // would throw away data we already have.
   trackData = null;
-  clearTrackRender();
-  document.getElementById('nearbyList').innerHTML = '<p>Loading other trains…</p>';
-  document.getElementById('trackInfo').innerHTML = '<p>Loading train…</p>';
+  if (!cacheLookup(routeCache, routeCacheKey(country, serviceId),
+      ROUTE_CACHE_TTL_MS)) {
+    clearTrackRender();
+    document.getElementById('nearbyList').innerHTML = '<p>Loading other trains…</p>';
+    document.getElementById('trackInfo').innerHTML = '<p>Loading train…</p>';
+  }
   updateHash();
   updateBanner();
   maybeLoadBeDisturbances(country);
@@ -1202,12 +1311,14 @@ async function trackSearchTrain() {
   }
   const country = station.country;
   box.innerHTML = '<p>Searching departures from ' + station.name + '…</p>';
-  const path = (country === 'uk'
-    ? '/api/departures?station=' + encodeURIComponent(station.key)
-    : '/api/europe/departures?country=' + country + '&station=' + encodeURIComponent(station.key))
-    + '&rows=20' + replayAtParam();
   try {
-    const b = await api(path);
+    // Through the board cache: the panel/nearby may have just
+    // fetched this station's departures.
+    const hit = cacheLookup(boardCache,
+      boardCacheKey(country, station.key, 'departure', 20),
+      BOARD_CACHE_TTL_MS);
+    const b = (hit && hit.fresh) ? hit.value
+      : await fetchBoard(country, station.key, 'departure', 20);
     const needle = num.toLowerCase();
     const matches = (b.services || []).filter(s =>
       (s.uid || '').toLowerCase().indexOf(needle) >= 0
@@ -1234,7 +1345,9 @@ function setTrackToggles() {
   // Re-draw from the data already loaded — no need to re-track.
   // If the others toggle was switched back on, reload the branches.
   renderTrackView(trackData ? trackData.tracked : null, false, trackData ? trackData.others || [] : []);
-  if (showOthers && trackData && trackBranchKey !== trackCurrent.country + ':' + trackCurrent.serviceId) {
+  if (showOthers && trackData && trackCurrent
+      && !(trackBranchKey || '').startsWith(
+        trackCurrent.country + ':' + trackCurrent.serviceId + '@')) {
     loadBranches(trackData.tracked, trackData.others || []);
   }
   updateHash();
@@ -1630,7 +1743,7 @@ function renderNearbyUnavailable() {
     if (nearbyInFlightKey) return;  // a load is already running
     nearbyFailed = false;  // manual retry clears the failure latch
     box.innerHTML = '<p>Loading other trains…</p>';
-    loadNearby(trackCurrent.country + ':' + trackCurrent.serviceId);
+    loadNearby(trackCurrent.country + ':' + trackCurrent.serviceId, true);
   });
 }
 // The train info line, from the route + a clock (live now, or the
@@ -1681,6 +1794,79 @@ function updateTrackInfo(r, clockMs) {
     + (updated ? ' · Updated ' + updated : '')
     + (r.unmapped_stops ? ' · ' + r.unmapped_stops + ' stop(s) unmapped' : '') + '</small></p>';
 }
+// Render a route payload (from cache or fresh fetch) and kick off
+// the other-trains load. Other trains already on hand — from the
+// previous refresh of this train, or the nearby cache when
+// switching back to it — are shown at once and stay up while any
+// background refresh runs: the list is never blanked to "Loading…"
+// over data we already have.
+function renderLoadedRoute(r, fit, myKey) {
+  updateTrackInfo(r, replayClockMs());
+  updateBanner();
+  const sameTrain = trackData && trackData.tracked
+    && serviceKey(trackData.tracked.service_id) === serviceKey(r.service_id);
+  trackData = {tracked: r, others: sameTrain ? (trackData.others || []) : []};
+  // Anchor is derivable now the tracked route is known.
+  const nearbyHit = cacheLookup(nearbyCache,
+    nearbyCacheKey(r.country, trackCurrent.serviceId), NEARBY_CACHE_TTL_MS);
+  if (!trackData.others.length && nearbyHit) {
+    trackData.others = nearbyHit.value.others || [];
+  }
+  const others = sanitizeOthers(trackData.others, r.service_id);
+  trackData.others = others;
+  if (others.length) renderNearbyList(others);
+  // Only write "Loading…" when a nearby fetch is about to start
+  // and nothing is on hand: a refresh while one is already in
+  // flight must leave the section alone, a refresh after a nearby
+  // FAILURE must leave the settled "unavailable" message (with its
+  // Try again button) alone — rewriting it to "Loading…" without
+  // starting a load is exactly the oscillation that made the
+  // section look stuck for ever — and a cached list (even an empty
+  // one) is applied by loadNearby without a fetch.
+  else if (!nearbyHit && nearbyInFlightKey !== myKey && !nearbyFailed) {
+    document.getElementById('nearbyList').innerHTML = '<p>Loading other trains…</p>';
+  }
+  // Fit the map bounds only the first time a route loads (when the
+  // tracked service changes). Refreshes of the same train, view
+  // switches and dot clicks never re-fit — the user's pan/zoom is
+  // respected afterwards. (trackRouteKey itself is only recorded
+  // by renderTrackMap when it actually fits, so a route first
+  // loaded in line view still counts as never fitted.)
+  const doFit = fit && trackRouteKey !== myKey;
+  renderTrackView(r, doFit, others);
+  if (replay) refreshPositions();  // fades/dots by the replay clock
+  if (others.length) loadBranches(r, others, false);
+  updateHash();
+  if (pendingRestore) {
+    const pr = pendingRestore;
+    pendingRestore = null;
+    if (pr.station) {
+      const st = (r.stations || []).find(s => s.code === pr.station || s.name === pr.station);
+      if (st) showStationDetails(r.country, st);
+    }
+  }
+  maybeLoadNearby(myKey);
+}
+// Other trains, in the background: this must never touch the
+// route, its info line, or the route error. But only start one if
+// none is already in flight for this train — a 30s refresh
+// starting a second load would bump the sequence and discard the
+// first load's reply when it lands, so with a ~22-35s Italy
+// nearby call the section never resolves — and never auto-restart
+// after a failure (nearbyFailed): the load would abort again at
+// 45s and the section would flip between "Loading…" and
+// "unavailable" for ever. A fresh cached list still applies after
+// a failure (it is a previous SUCCESS, just not this attempt's).
+function maybeLoadNearby(myKey) {
+  if (nearbyInFlightKey === myKey) return;
+  if (nearbyFailed) {
+    const hit = cacheLookup(nearbyCache,
+      nearbyCacheKey(trackCurrent.country, trackCurrent.serviceId),
+      NEARBY_CACHE_TTL_MS);
+    if (!hit || !hit.fresh) return;
+  }
+  loadNearby(myKey);
+}
 async function loadRoute(fit) {
   if (!trackCurrent) return;
   // If the user tracks a different train (or stops) while this fetch
@@ -1688,79 +1874,43 @@ async function loadRoute(fit) {
   // of letting it overwrite the current train or re-fit the map.
   const myKey = trackCurrent.country + ':' + trackCurrent.serviceId;
   const info = document.getElementById('trackInfo');
+  // Cache first: a train just seen as a branch, or tracked a
+  // moment ago, renders instantly with no fetch while fresh, and
+  // renders instantly + refreshes in the background while stale.
+  // Only a train with nothing cached waits on the network.
+  const cached = cacheLookup(routeCache,
+    routeCacheKey(trackCurrent.country, trackCurrent.serviceId),
+    ROUTE_CACHE_TTL_MS);
+  if (cached) {
+    renderLoadedRoute(cached.value, fit, myKey);
+    if (cached.fresh) return;
+  }
   try {
     // Route FIRST, on its own: /api/route is the only thing the map
-    // needs, and it must never wait for the other trains. The old
-    // code fetched /api/nearby here, whose fan-out to next-station
-    // boards and a route per other train could take 100s+ live —
-    // the whole Track flow then timed out and the route never
-    // appeared, even though /api/route itself worked. Nearby now
+    // needs, and it must never wait for the other trains. Nearby
     // loads afterwards, in the background (loadNearby below).
-    const r = await api('/api/route?country=' + trackCurrent.country
-      + '&serviceId=' + encodeURIComponent(trackCurrent.serviceId) + replayAtParam(), 25000);
+    const r = await fetchRoute(trackCurrent.country,
+      trackCurrent.serviceId, replayAtParam());
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
-    updateTrackInfo(r, replayClockMs());
-    updateBanner();
-    // Keep any other trains already loaded (from the previous
-    // refresh) until the background nearby load replaces them —
-    // a refresh must not flash the list empty every 30s.
-    const prevOthers = sanitizeOthers((trackData && trackData.others) || [], r.service_id);
-    trackData = {tracked: r, others: prevOthers};
-    if (prevOthers.length) renderNearbyList(prevOthers);
-    // Only write "Loading…" when a nearby load is about to start:
-    // a refresh while one is already in flight must leave the
-    // section alone (it already says "Loading…", and rewriting it
-    // would hide that the pending load is still the live one), and
-    // a refresh after a nearby FAILURE must leave the settled
-    // "unavailable" message (with its Try again button) alone —
-    // rewriting it to "Loading…" without starting a load is exactly
-    // the oscillation that made the section look stuck for ever.
-    else if (nearbyInFlightKey !== myKey && !nearbyFailed) document.getElementById('nearbyList').innerHTML = '<p>Loading other trains…</p>';
-    // Fit the map bounds only the first time a route loads (when the
-    // tracked service changes). Refreshes of the same train, view
-    // switches and dot clicks never re-fit — the user's pan/zoom is
-    // respected afterwards. (trackRouteKey itself is only recorded
-    // by renderTrackMap when it actually fits, so a route first
-    // loaded in line view still counts as never fitted.)
-    const doFit = fit && trackRouteKey !== myKey;
-    renderTrackView(r, doFit, prevOthers);
-    if (prevOthers.length) loadBranches(r, prevOthers, false);
-    updateHash();
-    if (pendingRestore) {
-      const pr = pendingRestore;
-      pendingRestore = null;
-      if (pr.station) {
-        const st = (r.stations || []).find(s => s.code === pr.station || s.name === pr.station);
-        if (st) showStationDetails(r.country, st);
-      }
-    }
-    // Other trains, in the background: this must never touch the
-    // route, its info line, or the route error above. But only
-    // start one if none is already in flight for this train — a
-    // 30s refresh starting a second load would bump the sequence
-    // and discard the first load's reply when it lands, so with a
-    // ~22-35s Italy nearby call the section never resolves — and
-    // never auto-restart after a failure (nearbyFailed): the load
-    // would abort again at 45s and the section would flip between
-    // "Loading…" and "unavailable" for ever. Only a previous
-    // SUCCESS (others to refresh) or a manual retry re-starts it.
-    if (nearbyInFlightKey !== myKey && !nearbyFailed) loadNearby(myKey);
+    renderLoadedRoute(r, fit, myKey);
   } catch (e) {
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     // A failed REFRESH must not wipe the train: if a route for this
-    // same service is already on screen, keep it — and the other
-    // trains and the details panel — and say so in the info line
-    // instead of clearing the whole view for one slow cycle (a
-    // single 25s timeout used to blank the map and the line diagram
-    // until the next refresh recovered). The notice is one <p>
-    // re-used across failures; the next successful load rebuilds
-    // the info line, which removes it. Only an INITIAL load failure
-    // (no previous train) wipes the render and shows the error on
-    // its own — and even then the details panel is not cleared: a
-    // station panel the user opened must survive a route-load
-    // failure, which used to make it vanish with no error.
+    // same service is already on screen (including a stale cached
+    // one just rendered), keep it — and the other trains and the
+    // details panel — and say so in the info line instead of
+    // clearing the whole view for one slow cycle (a single 25s
+    // timeout used to blank the map and the line diagram until the
+    // next refresh recovered). The notice is one <p> re-used across
+    // failures; the next successful load rebuilds the info line,
+    // which removes it. Only an INITIAL load failure (no previous
+    // train) wipes the render and shows the error on its own — and
+    // even then the details panel is not cleared: a station panel
+    // the user opened must survive a route-load failure, which used
+    // to make it vanish with no error.
     const prev = (trackData && trackData.tracked
-      && trackData.tracked.country + ':' + trackData.tracked.service_id === myKey)
+      && serviceKey(trackData.tracked.service_id)
+        === serviceKey(trackCurrent.serviceId))
       ? trackData : null;
     if (prev) {
       let notice = document.getElementById('trackRefreshError');
@@ -1780,15 +1930,60 @@ async function loadRoute(fit) {
     renderNearbyList([]);
   }
 }
-async function loadNearby(myKey) {
+// Put an other-trains list (fresh fetch or cache) on screen:
+// list first, then branches. Returns false when rendering failed
+// (the failure latch is set and "unavailable" is shown).
+function applyNearby(others, note) {
+  const box = document.getElementById('nearbyList');
+  // Drop anything unusable before rendering: a null or
+  // position-less summary would throw inside nearbyRow /
+  // renderLineView and leave the section on "Loading…" — and it
+  // must never reach trackData. sanitizeOthers also drops the
+  // tracked train itself (Italy id aliases included) and
+  // duplicates.
+  others = sanitizeOthers(others || [], trackCurrent.serviceId);
+  // Render FIRST, remember second: if rendering throws, the
+  // section shows "unavailable" instead of staying on "Loading…"
+  // with a half-remembered list that then breaks every later
+  // render (view switches, station-panel re-renders). A render
+  // failure latches nearbyFailed just like a fetch failure, so
+  // the refresh does not restart the load and re-throw for ever.
+  try {
+    renderNearbyList(others);
+  } catch (renderErr) {
+    nearbyFailed = true;
+    renderNearbyUnavailable();
+    return false;
+  }
+  nearbyFailed = false;  // this load succeeded: refreshes may re-run it
+  if (trackData) {
+    trackData.others = others;
+    // The list is already on screen; a map/line render failure
+    // must not take it down with it.
+    try { renderTrackView(trackData.tracked, false, others); } catch (e) { /* list stays */ }
+    loadBranches(trackData.tracked, others, true);
+  }
+  // Replay for a country with no historical boards: say so once,
+  // under the list, instead of pretending the list is complete.
+  if (note) box.innerHTML += '<p><small>' + note + '</small></p>';
+  return true;
+}
+async function loadNearby(myKey, force) {
   // Other trains load after the route is already on screen, and
   // independently of it. A slow or failing nearby call only affects
   // its own "Other trains nearby" section: that section shows a
   // plain message, and the tracked train, route line, station circles
   // and station panel all keep working.
+  const cacheKey = nearbyCacheKey(trackCurrent.country, trackCurrent.serviceId);
+  const cached = cacheLookup(nearbyCache, cacheKey, NEARBY_CACHE_TTL_MS);
+  if (cached && cached.fresh && !force) {
+    // Switching back to a train, or a refresh within the TTL:
+    // the list is already on hand — apply it, fetch nothing.
+    applyNearby(cached.value.others, cached.value.note);
+    return;
+  }
   const seq = ++nearbySeq;
   nearbyInFlightKey = myKey;
-  const box = document.getElementById('nearbyList');
   let myCtrl = null;
   try {
     // Anchored to the tracked train's time (replay clock, or its
@@ -1799,37 +1994,18 @@ async function loadNearby(myKey) {
       c => { myCtrl = c; nearbyCtrl = c; });
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     if (seq !== nearbySeq) return;  // superseded by a newer nearby load
-    // Drop anything unusable before rendering: a null or
-    // position-less summary would throw inside nearbyRow /
-    // renderLineView and leave the section on "Loading…" — and
-    // it must never reach trackData. sanitizeOthers also drops
-    // the tracked train itself (Italy id aliases included) and
-    // duplicates.
     const others = sanitizeOthers(data.others || [], trackCurrent.serviceId);
-    // Render FIRST, remember second: if rendering throws, the
-    // section shows "unavailable" instead of staying on "Loading…"
-    // with a half-remembered list that then breaks every later
-    // render (view switches, station-panel re-renders). A render
-    // failure latches nearbyFailed just like a fetch failure, so
-    // the refresh does not restart the load and re-throw for ever.
-    try {
-      renderNearbyList(others);
-    } catch (renderErr) {
-      nearbyFailed = true;
-      renderNearbyUnavailable();
-      return;
+    cacheStore(nearbyCache, cacheKey,
+      {others: others, note: data.note || null}, 24);
+    // The nearby payload also carries the tracked route and (via
+    // the server cache) the others' routes were built — remember
+    // the tracked route payload too, it is already paid for.
+    if (data.tracked && data.tracked.stations) {
+      cacheStore(routeCache,
+        routeCacheKey(trackCurrent.country, trackCurrent.serviceId),
+        data.tracked, 48);
     }
-    nearbyFailed = false;  // this load succeeded: refreshes may re-run it
-    if (trackData) {
-      trackData.others = others;
-      // The list is already on screen; a map/line render failure
-      // must not take it down with it.
-      try { renderTrackView(trackData.tracked, false, others); } catch (e) { /* list stays */ }
-      loadBranches(trackData.tracked, others, true);
-    }
-    // Replay for a country with no historical boards: say so once,
-    // under the list, instead of pretending the list is complete.
-    if (data.note) box.innerHTML += '<p><small>' + data.note + '</small></p>';
+    applyNearby(others, data.note);
   } catch (e) {
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     if (seq !== nearbySeq) return;
@@ -1854,22 +2030,29 @@ async function loadNearby(myKey) {
   }
 }
 // Other trains' full routes: classification (same route / branch /
-// no shared station) needs each train's calling points, so fetch
-// them (server-cached, in parallel) for up to 8 nearby trains.
-// At most 5 branch lines are DRAWN (see renderLineView); fetching
-// all 8 means same-route trains beyond the branch cap still get
-// their dot on the main line. The main line is already on screen —
-// a slow branch never blocks it, and branches arrive as they load.
-// `force` re-fetches even when routes for this train are already
-// loaded (a nearby refresh); otherwise a repeat call for the same
-// train at the same anchor is a no-op.
+// no shared station) needs each train's calling points, so they
+// are loaded for up to 8 nearby trains. At most 5 branch lines
+// are DRAWN (see renderLineView); loading all 8 means same-route
+// trains beyond the branch cap still get their dot on the main
+// line. Routes come from the client route cache when fresh —
+// they were usually just on screen as branches of the previous
+// train, or fetched a refresh ago — assembled synchronously so
+// branches appear in the same tick as the main line; only
+// missing/stale routes are fetched (in parallel, server-cached),
+// and branches arrive as they load. The main line is already on
+// screen — a slow branch never blocks it.
+// `force` re-evaluates even when branches for this train are
+// already loaded (a nearby refresh); it still respects the route
+// cache, so a refresh within the TTL fetches nothing. Otherwise a
+// repeat call for the same train at the same anchor is a no-op.
 const BRANCH_COLORS = ['#2563eb', '#3b82f6', '#60a5fa', '#93c5fd', '#bfdbfe'];
 const HUB_COLORS = ['#0b2a6b', '#1d4ed8', '#3b82f6', '#60a5fa', '#93c5fd', '#bfdbfe'];
 async function loadBranches(tracked, others, force) {
   const myKey = tracked.country + ':' + tracked.service_id;
   // The anchor is part of the key: when the tracked train starts
-  // running (anchor drops away) or a replay seeks, routes fetched
-  // for the old anchor must not be reused.
+  // running (anchor drops away) or a replay seeks, the branch SET
+  // belongs to a different moment. (The route payloads themselves
+  // are cached per train; positions are recomputed by clock.)
   const anchor = nearbyAnchorMs();
   const branchKey = myKey + '@' + (replay ? 'replay'
     : anchor ? String(Math.round(anchor / 1000)) : 'live');
@@ -1877,13 +2060,40 @@ async function loadBranches(tracked, others, force) {
   const list = sanitizeOthers(showOthers ? (others || []) : [],
     tracked.service_id).slice(0, 8);
   if (!list.length) { trackBranches = []; trackBranchKey = branchKey; return; }
-  const results = await Promise.allSettled(list.map(o =>
-    api('/api/route?country=' + tracked.country
-      + '&serviceId=' + encodeURIComponent(o.service_id) + nearbyAtParam(), 25000)));
-  if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
-  trackBranches = results.map((res, i) =>
-    (res.status === 'fulfilled' && res.value && res.value.stations)
-      ? {route: res.value, match: list[i].match, label: list[i].label} : null).filter(Boolean);
+  const stillCurrent = () => trackCurrent
+    && serviceKey(trackCurrent.serviceId) === serviceKey(tracked.service_id);
+  // Synchronous phase: every route already cached (fresh or stale)
+  // is drawn at once — switching back to a train shows its
+  // branches in the same tick, no fetch, no flicker.
+  const assembled = list.map(o => {
+    const hit = cacheLookup(routeCache,
+      routeCacheKey(tracked.country, o.service_id), ROUTE_CACHE_TTL_MS);
+    return hit ? {route: hit.value, match: o.match, label: o.label,
+                  fresh: hit.fresh} : null;
+  });
+  if (assembled.some(Boolean)) {
+    trackBranches = assembled.filter(Boolean);
+    trackBranchKey = branchKey;
+    if (trackData && stillCurrent()) {
+      renderTrackView(trackData.tracked, false, trackData.others || []);
+    }
+  }
+  const needFetch = list.filter((o, i) => !assembled[i] || !assembled[i].fresh);
+  if (!needFetch.length) return;
+  const results = await Promise.allSettled(needFetch.map(o =>
+    fetchRoute(tracked.country, o.service_id, nearbyAtParam())));
+  if (!stillCurrent()) return;
+  const fetchedByKey = {};
+  results.forEach((res, i) => {
+    if (res.status === 'fulfilled' && res.value && res.value.stations) {
+      fetchedByKey[serviceKey(needFetch[i].service_id)] = res.value;
+    }
+  });
+  trackBranches = list.map((o, i) => {
+    const route = fetchedByKey[serviceKey(o.service_id)]
+      || (assembled[i] && assembled[i].route);
+    return route ? {route: route, match: o.match, label: o.label} : null;
+  }).filter(Boolean);
   trackBranchKey = branchKey;
   if (trackData) renderTrackView(trackData.tracked, false, trackData.others || []);
 }
@@ -1904,9 +2114,10 @@ async function computeStationLines(country, key, name, depsBoard) {
     {dest: list[0].destination, count: list.length, rep: list[0]})).sort((a, b) => b.count - a.count).slice(0, 6);
   if (!ranked.length) return;
   const myKey = country + ':' + key;
+  // Representative routes through the route cache: reopening the
+  // hub, or clicking one of these trains, reuses them.
   const results = await Promise.allSettled(ranked.map(g =>
-    api('/api/route?country=' + country
-      + '&serviceId=' + encodeURIComponent(g.rep.service_id) + replayAtParam(), 25000)));
+    routeCachedOrFetch(country, g.rep.service_id, replayAtParam())));
   // The user may have tracked a train or picked another station
   // while these loaded — only draw lines for the station still open.
   if (trackCurrent) return;
@@ -3130,36 +3341,9 @@ function boardRowHtml(country, s, kind) {
     + '<td>' + other + '</td><td>' + (s.operator || '') + '</td>'
     + '<td>' + (s.platform || '—') + '</td><td class="' + cls + '">' + status + occ + '</td></tr>';
 }
-async function showStationDetails(country, station, nameArg) {
-  // station may be a route station object {name, code} or a bare key
-  // string (from a map popup link); nameArg then carries the name.
-  const name = typeof station === 'string' ? (nameArg || station) : (station.name || '');
-  const key = typeof station === 'string' ? station : stationKeyFor(country, station);
-  trackSelected = {kind: 'station', key: key, name: name, country: country};
-  trackSearchStation = {country: country, key: key, name: name};
-  const searchInput = document.getElementById('trackStationSearch');
-  if (searchInput) searchInput.value = name;
-  updateHash();
-  maybeLoadBeDisturbances(country);
+function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
+                            noPastBoards) {
   const box = trackDetailsBox();
-  box.innerHTML = '<p>Loading departures and arrivals…</p>';
-  if (box.scrollIntoView) box.scrollIntoView({behavior: 'smooth', block: 'nearest'});
-  // Re-draw with the selected station highlighted — deferred a tick
-  // so the click event on the dot fully completes before its layer
-  // is destroyed and recreated.
-  setTimeout(() => renderTrackView(trackData ? trackData.tracked : null, false, trackData ? trackData.others || [] : []), 0);
-  // In replay, Belgium and Germany have no historical boards — say
-  // so instead of showing a current board as if it were the past.
-  // Italy and the UK demo board take the replay time (?at=).
-  const noPastBoards = replay && (country === 'be' || country === 'de');
-  const path = kind => country === 'uk'
-    ? '/api/' + (kind === 'arrival' ? 'arrivals' : 'departures') + '?station=' + encodeURIComponent(key) + '&rows=10' + replayAtParam()
-    : '/api/europe/' + (kind === 'arrival' ? 'arrivals' : 'departures') + '?country=' + country + '&station=' + encodeURIComponent(key) + '&rows=' + (kind === 'departure' ? 30 : 10) + replayAtParam();
-  let deps = null, arrs = null, depErr = '', arrErr = '';
-  if (!noPastBoards) {
-    try { deps = await api(path('departure')); } catch (e) { depErr = e.message; }
-    try { arrs = await api(path('arrival')); } catch (e) { arrErr = e.message; }
-  }
   const table = (board, kind) => {
     if (noPastBoards) return '';
     if (!board) return '<p style="color:#c00">Could not load ' + kind + ': ' + (kind === 'departure' ? depErr : arrErr) + '</p>';
@@ -3192,12 +3376,77 @@ async function showStationDetails(country, station, nameArg) {
     + '<p><button onclick="closeStationPanel()">Close</button></p>';
   if (bothFailed) {
     document.getElementById('stationRetryBtn').addEventListener('click',
-      () => showStationDetails(country, key, name));
+      () => showStationDetails(country, key, name, true));
   }
   // No train tracked: draw the lines through this station, shaded
   // by traffic (item 4). With a train tracked, the panel only is
   // shown and the route stays as it is.
   if (!trackCurrent && deps) computeStationLines(country, key, titleName, deps);
+}
+async function showStationDetails(country, station, nameArg, force) {
+  // station may be a route station object {name, code} or a bare key
+  // string (from a map popup link); nameArg then carries the name.
+  // `force` (the panel's Try again) bypasses cache freshness.
+  const name = typeof station === 'string' ? (nameArg || station) : (station.name || '');
+  const key = typeof station === 'string' ? station : stationKeyFor(country, station);
+  trackSelected = {kind: 'station', key: key, name: name, country: country};
+  trackSearchStation = {country: country, key: key, name: name};
+  const searchInput = document.getElementById('trackStationSearch');
+  if (searchInput) searchInput.value = name;
+  updateHash();
+  maybeLoadBeDisturbances(country);
+  const box = trackDetailsBox();
+  if (box.scrollIntoView) box.scrollIntoView({behavior: 'smooth', block: 'nearest'});
+  // Re-draw with the selected station highlighted — deferred a tick
+  // so the click event on the dot fully completes before its layer
+  // is destroyed and recreated.
+  setTimeout(() => renderTrackView(trackData ? trackData.tracked : null, false, trackData ? trackData.others || [] : []), 0);
+  // In replay, Belgium and Germany have no historical boards — say
+  // so instead of showing a current board as if it were the past.
+  // Italy and the UK demo board take the replay time (?at=).
+  const noPastBoards = replay && (country === 'be' || country === 'de');
+  if (noPastBoards) {
+    renderStationPanel(country, key, name, null, null, '', '', true);
+    return;
+  }
+  const depRows = country === 'uk' ? 10 : 30;
+  const depsHit = cacheLookup(boardCache,
+    boardCacheKey(country, key, 'departure', depRows), BOARD_CACHE_TTL_MS);
+  const arrsHit = cacheLookup(boardCache,
+    boardCacheKey(country, key, 'arrival', 10), BOARD_CACHE_TTL_MS);
+  let deps = depsHit ? depsHit.value : null;
+  let arrs = arrsHit ? arrsHit.value : null;
+  if (deps || arrs) {
+    // Boards already on hand (this station was just open, or its
+    // boards fed the nearby fan-out): render now, refresh stale
+    // ones in the background. Never blank to "Loading…" over data
+    // we already have.
+    renderStationPanel(country, key, name, deps, arrs, '', '', false);
+    if (!force && depsHit && depsHit.fresh && arrsHit && arrsHit.fresh) return;
+  } else {
+    box.innerHTML = '<p>Loading departures and arrivals…</p>';
+  }
+  // Fetch what's missing or stale, in parallel (the old code
+  // awaited departures, then arrivals — two serial upstream
+  // waits). A board that fails keeps its cached copy if it has
+  // one; the error only shows when there is nothing to show.
+  const stillSelected = () => trackSelected
+    && trackSelected.kind === 'station' && trackSelected.key === key
+    && trackSelected.country === country;
+  let depErr = '', arrErr = '';
+  const jobs = [];
+  if (force || !depsHit || !depsHit.fresh) {
+    jobs.push(fetchBoard(country, key, 'departure', depRows)
+      .then(b => { deps = b; }, e => { depErr = e.message; }));
+  }
+  if (force || !arrsHit || !arrsHit.fresh) {
+    jobs.push(fetchBoard(country, key, 'arrival', 10)
+      .then(b => { arrs = b; }, e => { arrErr = e.message; }));
+  }
+  await Promise.all(jobs);
+  if (!stillSelected()) return;  // user moved to another station
+  renderStationPanel(country, key, name, deps, arrs,
+    deps ? '' : depErr, arrs ? '' : arrErr, false);
 }
 // ------------------------------------------------------------ shareable URL
 // The current view is encoded in the URL hash, e.g.

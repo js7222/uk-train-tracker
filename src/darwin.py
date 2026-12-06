@@ -32,6 +32,17 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 
+from src.cache import TTLCache
+
+# Live Darwin responses cached briefly (see src/cache.py): the
+# page refresh, station panel and nearby fan-out ask for the same
+# boards/services repeatedly, and each repeat was a fresh upstream
+# call. Demo data is generated locally and never cached. 60s:
+# stops are static, delays move slowly, data never more than a
+# minute old. Concurrent identical calls coalesce into one.
+_darwin_cache = TTLCache(max_entries=200)
+DARWIN_CACHE_TTL_SECONDS = 60.0
+
 DARWIN_BASE = (
     "https://api1.raildata.org.uk/1010-live-departure-board-dep1_2"
     "/LDBWS/api/20220120"
@@ -255,7 +266,10 @@ def live_board(station: str, to: str | None = None, rows: int = 10,
     if to:
         params["filterCrs"] = to.upper()
         params["filterType"] = "to" if kind == "departure" else "from"
-    raw = _darwin_get(f"/{endpoint}/{station}", params)
+    raw = _darwin_cache.get_or_fetch(
+        ("board", station, kind, rows, (to or "").upper()),
+        DARWIN_CACHE_TTL_SECONDS,
+        lambda: _darwin_get(f"/{endpoint}/{station}", params))
     services = [_service_from_darwin(s, kind) for s in raw.get("trainServices") or []]
     return {
         "source": "darwin",
@@ -287,7 +301,10 @@ def _hhmm_ts(hhmm: str, now: datetime) -> int | None:
 
 def live_service_details(service_id: str) -> dict:
     """Live Darwin GetServiceDetails for one service."""
-    raw = _darwin_get(f"/GetServiceDetails/{urllib.parse.quote(service_id, safe='')}")
+    raw = _darwin_cache.get_or_fetch(
+        ("details", service_id), DARWIN_CACHE_TTL_SECONDS,
+        lambda: _darwin_get(
+            f"/GetServiceDetails/{urllib.parse.quote(service_id, safe='')}"))
     from zoneinfo import ZoneInfo
     now = datetime.now(ZoneInfo("Europe/London"))
     calling = []
@@ -498,9 +515,14 @@ def search_stations(query: str) -> list[dict]:
         return []
     try:
         url = HUXLEY_CRS_URL.format(name=urllib.parse.quote(q))
-        req = urllib.request.Request(url, headers={"Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-            data = json.loads(resp.read().decode())
+
+        def _fetch():
+            req = urllib.request.Request(url, headers={"Accept": "application/json"})
+            with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+                return json.loads(resp.read().decode())
+
+        data = _darwin_cache.get_or_fetch(
+            ("search", q.lower()), 300.0, _fetch)
         if isinstance(data, list):
             return [{"stationName": d.get("stationName", ""), "crsCode": d.get("crsCode", "")}
                     for d in data if isinstance(d, dict) and d.get("crsCode")]

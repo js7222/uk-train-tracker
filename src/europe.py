@@ -42,9 +42,58 @@ import urllib.request
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from src.cache import TTLCache
+
 TIMEOUT = 20
 UA_IT = "Mozilla/5.0 (uk-train-tracker/0.1)"
 UA = "uk-train-tracker/0.1"
+
+# Upstream response cache (see src/cache.py). Boards and journeys
+# are asked for repeatedly — page refresh, nearby fan-out, station
+# panel, clicking between trains — and every repeat used to be a
+# fresh upstream call from Render's single IP. Raw upstream payloads
+# are cached here, at the fetch point, so every caller above
+# (panel, search, nearby) shares them; parsing/selection still runs
+# per request, so rows/filters/anchors keep their exact semantics.
+# Concurrent identical fetches coalesce into one upstream call.
+# TTLs: boards/details 60s (stops are static, delays move slowly;
+# the page refreshes every 30s, so this halves upstream traffic
+# while data is never more than a minute old). Belgium journeys
+# carry iRail's live position, so they get 30s. Station search
+# results barely change: 5-10 minutes.
+BOARD_CACHE_TTL_SECONDS = 60.0
+DETAILS_CACHE_TTL_SECONDS = 60.0
+BE_DETAILS_CACHE_TTL_SECONDS = 30.0
+SEARCH_CACHE_TTL_SECONDS = 300.0
+_upstream_cache = TTLCache(max_entries=400)
+
+
+def canonical_service_key(country: str, service_id) -> str:
+    """Canonical identity of a service, for dedupe and cache keys.
+
+    Italy ids are IT:{origin}:{number}:{timestampMs}, but the
+    timestamp is not stable: boards embed the service DATE at
+    midnight (ViaggiaTreno's dataPartenzaTreno), while a deep link
+    may embed the departure moment itself (the parent computed
+    22:39 for train 3447; the board's id for the same train ends
+    in that date's midnight). Exact-string comparison therefore
+    let 3447 appear as its own neighbour, and cache entries keyed
+    by raw id miss each other. Canonicalise the timestamp to its
+    Europe/Rome calendar date; origin + number + date identifies
+    the working. Other countries' ids are already stable, so they
+    key on the exact string."""
+    sid = str(service_id or "")
+    if country == "it":
+        parts = sid.split(":")
+        if len(parts) == 4 and parts[0] == "IT":
+            try:
+                ts_ms = int(parts[3])
+            except ValueError:
+                return sid
+            day = datetime.fromtimestamp(
+                ts_ms / 1000, ZoneInfo("Europe/Rome")).date()
+            return f"IT:{parts[1]}:{parts[2]}:{day.isoformat()}"
+    return sid
 
 
 # ------------------------------------------------------------ common model
@@ -200,8 +249,11 @@ class ItalyProvider:
 
     def search_stations(self, q: str) -> list[dict]:
         try:
-            data = _get_json(f"{self.base}/cercaStazione/{urllib.parse.quote(q.strip().upper())}",
-                             self.label, headers={"User-Agent": UA_IT})
+            data = _upstream_cache.get_or_fetch(
+                ("it-search", q.strip().upper()), SEARCH_CACHE_TTL_SECONDS,
+                lambda: _get_json(
+                    f"{self.base}/cercaStazione/{urllib.parse.quote(q.strip().upper())}",
+                    self.label, headers={"User-Agent": UA_IT}))
         except Exception:  # noqa: BLE001 — fall back to the known stations
             needle = q.strip().lower()
             return [s for s in IT_FALLBACK if needle in s["stationName"].lower()]
@@ -216,11 +268,28 @@ class ItalyProvider:
     def _fetch_slice(self, station: str, kind: str, dt: datetime) -> list:
         """One ViaggiaTreno board slice: trains from ``dt`` onwards
         on that date. Raises on upstream failure (the caller decides
-        whether that is fatal)."""
+        whether that is fatal).
+
+        Cached raw for BOARD_CACHE_TTL_SECONDS, keyed by station +
+        kind + the minute containing ``dt``, and the upstream query
+        itself is made at that minute: a board is 2-3 of these
+        slices, the nearby fan-out asks for up to 3 boards, and the
+        station panel asks for the same stations again — without
+        this, one page refresh could be ~9 ViaggiaTreno calls for
+        data already on screen. Querying up to 59s earlier than
+        ``dt`` only widens the slice slightly (trains from that
+        minute onwards); get_board's selection against the real
+        anchor is unchanged, so board semantics do not move.
+        Failures raise and are not cached."""
+        bucket = dt.replace(second=0, microsecond=0)
         endpoint = "arrivi" if kind == "arrival" else "partenze"
         url = (f"{self.base}/{endpoint}/{station}/"
-               f"{urllib.parse.quote(self._date_str(dt))}")
-        data = _get_json(url, self.label, headers={"User-Agent": UA_IT})
+               f"{urllib.parse.quote(self._date_str(bucket))}")
+        data = _upstream_cache.get_or_fetch(
+            ("it-slice", station, kind, int(bucket.timestamp())),
+            BOARD_CACHE_TTL_SECONDS,
+            lambda: _get_json(url, self.label,
+                              headers={"User-Agent": UA_IT}))
         return data or []
 
     def _parse_slice(self, data: list, station: str, kind: str,
@@ -355,6 +424,18 @@ class ItalyProvider:
         # ``when`` is accepted for a uniform provider signature and
         # ignored: the service id embeds the origin timestamp, so
         # the route is already date-correct.
+        # Cached by canonical key (origin + number + Rome date), so
+        # the board spelling (midnight timestamp) and a deep-link
+        # spelling (departure moment) of the same train share one
+        # andamentoTreno call. The nearby fan-out routes up to 8
+        # trains and the page then fetches the same routes as
+        # branches; without this each was a fresh upstream call.
+        return _upstream_cache.get_or_fetch(
+            ("it-details", canonical_service_key("it", service_id)),
+            DETAILS_CACHE_TTL_SECONDS,
+            lambda: self._fetch_service_details(service_id))
+
+    def _fetch_service_details(self, service_id: str) -> dict:
         # service_id: "IT:{originId}:{trainNumber}:{originTimestampMs}"
         parts = service_id.split(":")
         if len(parts) != 4 or parts[0] != "IT":
@@ -455,7 +536,12 @@ class BelgiumProvider:
 
     def search_stations(self, q: str) -> list[dict]:
         try:
-            data = _get_json(f"{self.base}/stations/?format=json&lang=en", self.label)
+            # The full station list, cached: search-as-you-type must
+            # not re-download it for every query.
+            data = _upstream_cache.get_or_fetch(
+                ("be-stations",), SEARCH_CACHE_TTL_SECONDS * 2,
+                lambda: _get_json(f"{self.base}/stations/?format=json&lang=en",
+                                  self.label))
             all_stations = data.get("station") or []
         except Exception:  # noqa: BLE001
             all_stations = []
@@ -483,11 +569,20 @@ class BelgiumProvider:
         station = station.strip()
         url = (f"{self.base}/liveboard/?station={urllib.parse.quote(station)}"
                f"&format=json&lang=en")
+        # Cache the raw liveboard: it carries departures AND
+        # arrivals, so the station panel's two boards are one
+        # upstream call, shared with the nearby fan-out. The anchor
+        # bucket is the minute (the URL's own precision); a live
+        # board (no anchor) is its own bucket.
+        bucket = "live"
         if when is not None:
             anchor = when.astimezone(self.tz) if when.tzinfo else when
             url += (f"&date={anchor.strftime('%d%m%y')}"
                     f"&time={anchor.strftime('%H%M')}")
-        data = _get_json(url, self.label)
+            bucket = int(anchor.replace(second=0, microsecond=0).timestamp())
+        data = _upstream_cache.get_or_fetch(
+            ("be-board", station, bucket), BOARD_CACHE_TTL_SECONDS,
+            lambda: _get_json(url, self.label))
         key = "arrivals" if kind == "arrival" else "departures"
         raw = (data.get(key) or {}).get("departure" if kind == "departure" else "arrival") or []
         if isinstance(raw, dict):
@@ -530,6 +625,19 @@ class BelgiumProvider:
     def get_service_details(self, service_id: str,
                             when: datetime | None = None) -> dict:
         vehicle = service_id[3:] if service_id.startswith("BE:") else service_id
+        # Cached per vehicle + date bucket. Shorter TTL than the
+        # other providers: the payload carries iRail's live
+        # position, the one truly live feed here.
+        bucket = "live"
+        if when is not None:
+            anchor = when.astimezone(self.tz) if when.tzinfo else when
+            bucket = anchor.strftime("%d%m%y")
+        return _upstream_cache.get_or_fetch(
+            ("be-details", vehicle, bucket), BE_DETAILS_CACHE_TTL_SECONDS,
+            lambda: self._fetch_service_details(vehicle, when))
+
+    def _fetch_service_details(self, vehicle: str,
+                               when: datetime | None = None) -> dict:
         url = f"{self.base}/vehicle/?id={urllib.parse.quote(vehicle)}&format=json"
         if when is not None:
             # Anchored nearby (tracked train departing tonight):
@@ -694,8 +802,11 @@ class GermanyProvider:
 
     def search_stations(self, q: str) -> list[dict]:
         try:
-            data = _get_json(f"{self.base}/locations?query={urllib.parse.quote(q.strip())}&results=10",
-                             self.label)
+            data = _upstream_cache.get_or_fetch(
+                ("de-search", q.strip().lower()), SEARCH_CACHE_TTL_SECONDS,
+                lambda: _get_json(
+                    f"{self.base}/locations?query={urllib.parse.quote(q.strip())}&results=10",
+                    self.label))
             return [{"stationName": d.get("name", ""), "stationId": str(d.get("id", ""))}
                     for d in (data or []) if isinstance(d, dict) and d.get("id")][:10]
         except Exception:  # noqa: BLE001 — v6 is flaky from here; fall back
@@ -706,7 +817,9 @@ class GermanyProvider:
         endpoint = "arrivals" if kind == "arrival" else "departures"
         url = (f"{self.base}/stops/{urllib.parse.quote(station)}/{endpoint}"
                f"?duration=120&results={rows}")
-        data = _get_json(url, self.label)
+        data = _upstream_cache.get_or_fetch(
+            ("de-board", station, kind, rows), BOARD_CACHE_TTL_SECONDS,
+            lambda: _get_json(url, self.label))
         if isinstance(data, dict):
             return data.get(endpoint) or data.get("departures") or data.get("arrivals") or []
         return data or []
@@ -762,6 +875,11 @@ class GermanyProvider:
                             when: datetime | None = None) -> dict:
         # ``when`` accepted for a uniform provider signature, ignored.
         trip_id = service_id[3:] if service_id.startswith("DE:") else service_id
+        return _upstream_cache.get_or_fetch(
+            ("de-details", trip_id), DETAILS_CACHE_TTL_SECONDS,
+            lambda: self._fetch_service_details(service_id, trip_id))
+
+    def _fetch_service_details(self, service_id: str, trip_id: str) -> dict:
         data = _get_json(f"{self.base}/trips/{urllib.parse.quote(trip_id)}", self.label)
         trip = data.get("trip") if isinstance(data, dict) else data
         if not isinstance(trip, dict):

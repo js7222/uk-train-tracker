@@ -28,6 +28,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from src import darwin, europe
+from src.cache import TTLCache
 from src.geo import geocode_station
 
 COUNTRIES = {"uk", "it", "be", "de"}
@@ -62,13 +63,16 @@ NEARBY_ROUTE_MIN_REMAINING = 5.0
 # Render's single IP — under the page's concurrent load that fan-out
 # slows down and starts failing, so the browser's retries each pay
 # the full ~22s+ again and the section never resolves. Caching
-# successes only (never errors) for about one refresh cycle means a
-# retry or a refresh returns instantly instead of re-hammering the
-# upstream. Positions are timetable-estimated (or iRail live, which
-# moves slowly), so a 30s-old route / 90s-old nearby list is still
-# fresh enough for the map. Single Render instance, plain dict —
-# get/set under the GIL is fine, and entries are pruned when the
-# cache grows so it stays small.
+# successes only (never errors) means a retry or a refresh returns
+# instantly instead of re-hammering the upstream. Positions are
+# timetable-estimated (or iRail live, which moves slowly), and
+# stops are static while delays move slowly, so a 60s-old route /
+# 90s-old nearby list is still fresh enough for the map — and the
+# payload's generated_at says honestly when it was built.
+# Concurrent identical requests coalesce into one build (see
+# src/cache.py), and keys use the CANONICAL service identity, so
+# the board spelling of an Italy id (midnight timestamp) and a
+# deep-link spelling (departure moment) hit the same entry.
 #
 # The anchor ``at`` is part of the cache key: nearby/branch calls
 # for a train that has not departed yet are anchored to its
@@ -76,54 +80,34 @@ NEARBY_ROUTE_MIN_REMAINING = 5.0
 # the same entry instead of re-fanning-out every 30s. A cached
 # anchored response is correct by construction — its positions
 # were computed as of that anchor. (Replay ``at`` values vary as
-# the user seeks; entries are pruned past 200, and a repeated seek
-# to the same moment hits.)
-ROUTE_CACHE_TTL_SECONDS = 30.0
+# the user seeks; entries are capped and pruned, and a repeated
+# seek to the same moment hits.)
+ROUTE_CACHE_TTL_SECONDS = 60.0
 NEARBY_CACHE_TTL_SECONDS = 90.0
-_response_cache: dict[tuple[str, str, str, int | None], tuple[float, dict]] = {}
-
-
-def _cache_get(kind: str, country: str, service_id: str,
-               at: int | None) -> dict | None:
-    entry = _response_cache.get((kind, country, service_id, at))
-    if entry and entry[0] > time.monotonic():
-        return entry[1]
-    return None
-
-
-def _cache_put(kind: str, country: str, service_id: str,
-               at: int | None, payload: dict) -> None:
-    ttl = (ROUTE_CACHE_TTL_SECONDS if kind == "route"
-           else NEARBY_CACHE_TTL_SECONDS)
-    _response_cache[(kind, country, service_id, at)] = (
-        time.monotonic() + ttl, payload)
-    if len(_response_cache) > 200:
-        now = time.monotonic()
-        for key in [k for k, v in _response_cache.items() if v[0] <= now]:
-            del _response_cache[key]
+_response_cache = TTLCache(max_entries=300)
 
 
 def cached_route(country: str, service_id: str, at: int | None = None) -> dict:
-    """build_route with a ~30s success cache (one refresh cycle),
-    keyed by the anchor ``at`` as well as the service."""
-    hit = _cache_get("route", country, service_id, at)
-    if hit is not None:
-        return hit
-    result = build_route(country, service_id, at=at)
-    _cache_put("route", country, service_id, at, result)
-    return result
+    """build_route with a ~60s success cache, keyed by the
+    canonical service identity and the anchor ``at``. Concurrent
+    identical requests share one build."""
+    key = ("route", country,
+           europe.canonical_service_key(country, service_id), at)
+    return _response_cache.get_or_fetch(
+        key, ROUTE_CACHE_TTL_SECONDS,
+        lambda: build_route(country, service_id, at=at))
 
 
 def cached_nearby(country: str, service_id: str, at: int | None = None) -> dict:
-    """build_nearby with a ~90s success cache, keyed by the anchor
-    ``at`` as well as the service. Failures are never cached — a
-    raised exception propagates and the caller returns its 502."""
-    hit = _cache_get("nearby", country, service_id, at)
-    if hit is not None:
-        return hit
-    result = build_nearby(country, service_id, at=at)
-    _cache_put("nearby", country, service_id, at, result)
-    return result
+    """build_nearby with a ~90s success cache, keyed by the
+    canonical service identity and the anchor ``at``. Failures are
+    never cached — a raised exception propagates and the caller
+    returns its 502."""
+    key = ("nearby", country,
+           europe.canonical_service_key(country, service_id), at)
+    return _response_cache.get_or_fetch(
+        key, NEARBY_CACHE_TTL_SECONDS,
+        lambda: build_nearby(country, service_id, at=at))
 
 
 def _norm_name(name: str) -> str:
@@ -155,30 +139,10 @@ def _expected_clock(expected, scheduled) -> str:
 
 
 def _service_key(country: str, service_id) -> str:
-    """Canonical identity of a service, for dedupe and for keeping
-    the tracked train out of its own nearby list.
-
-    Italy ids are IT:{origin}:{number}:{timestampMs}, but the
-    timestamp is not stable: boards embed the service DATE at
-    midnight (ViaggiaTreno's dataPartenzaTreno), while a deep link
-    may embed the departure moment itself (the parent computed
-    22:39 for train 3447; the board's id for the same train ends
-    in that date's midnight). Exact-string comparison therefore
-    let 3447 appear as its own neighbour. Canonicalise the
-    timestamp to its Europe/Rome calendar date; origin + number +
-    date identifies the working. Other countries' ids are already
-    stable, so they key on the exact string."""
-    sid = str(service_id or "")
-    if country == "it":
-        parts = sid.split(":")
-        if len(parts) == 4 and parts[0] == "IT":
-            try:
-                ts_ms = int(parts[3])
-            except ValueError:
-                return sid
-            day = datetime.fromtimestamp(ts_ms / 1000, TZ["it"]).date()
-            return f"IT:{parts[1]}:{parts[2]}:{day.isoformat()}"
-    return sid
+    """Canonical identity of a service, for dedupe, cache keys and
+    keeping the tracked train out of its own nearby list. See
+    europe.canonical_service_key for why Italy ids need this."""
+    return europe.canonical_service_key(country, service_id)
 
 
 def _hhmm_to_ts(hhmm: str, tz: ZoneInfo, now: datetime) -> int | None:
@@ -619,7 +583,12 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     def _has_budget(min_remaining: float = NEARBY_MIN_REMAINING) -> bool:
         return _budget_left() > min_remaining
 
-    tracked = build_route(country, service_id, at=at)
+    # Through the route cache: the page fetches the tracked route
+    # and each other train's route (branches) separately, and
+    # switching trains re-asks for all of them — sharing the cache
+    # means those are hits, not fresh upstream builds, and
+    # concurrent identical builds coalesce into one.
+    tracked = cached_route(country, service_id, at=at)
     dest_norm = _norm_name(tracked["destination"])
     others: list[dict] = []
     # Canonical keys, not raw ids: the tracked train must never be
@@ -675,7 +644,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
             return False
         seen.add(key)
         try:
-            other_route = build_route(country, svc["service_id"], at=at)
+            other_route = cached_route(country, svc["service_id"], at=at)
         except Exception:  # noqa: BLE001 — skip this train
             return False
         # The routed train may carry yet another spelling of an id
