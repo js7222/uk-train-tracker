@@ -57,6 +57,8 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from src.cache import TTLCache
+from src.journey_model import DEPARTURE_GRACE_SECONDS
+from src.journey_model import filter_departures as _jm_filter_departures
 from src.journey_model import journey as _jm_journey
 from src.journey_model import leg as _jm_leg
 from src.journey_model import sort_journeys as _jm_sort_journeys
@@ -747,29 +749,27 @@ class ItalyProvider:
              from_name: str | None = None,
              to_name: str | None = None) -> list[dict]:
         """Direct trains only (v1): ViaggiaTreno has no journey
-        planner, so derive them from the departure board.
+        planner, so derive them from boards.
 
-        Candidates are departures from ``from_id`` at/after
-        ``when`` within the next ~2 hours (board rows=30). A
-        candidate is confirmed only when its route (calling
-        points) actually calls at ``to_id`` — the board alone
-        cannot say whether a train for somewhere beyond stops
-        here, and even a train terminating at ``to_id`` needs
-        its route for the arrival time/platform. Route fetches
-        are therefore the cost: bounded to 15, in parallel, and
-        shared through the existing details cache/coalescing.
-
-        Candidate selection within that bound: trains whose board
-        destination IS ``to_id`` are guaranteed to call, so take
-        up to 8 of those first (8 is the journey cap — fetching
-        more routes once 8 journeys are guaranteed buys nothing);
-        fill the remaining fetch budget with the earliest other
-        departures, which may call at ``to_id`` en route to
-        somewhere beyond. Cancelled trains are included, marked
-        cancelled, when their route confirms the call. A route
-        fetch failing for one candidate skips that candidate;
-        if every fetch fails the upstream error is raised rather
-        than pretending there are no trains.
+        A single departure board at a busy station (Venezia)
+        only spans the next half hour or so, which yielded just
+        two Venezia -> Treviso trains. So merge cached board
+        slices over the next four hours: departures from
+        ``from_id`` and arrivals at ``to_id``, matched by
+        canonical service identity. A matched pair proves the
+        train calls at both stations and gives departure and
+        arrival times/platforms with no route fetch at all.
+        Unmatched candidates (arrival slice missed the train,
+        or the arrival board failed) fall back to route
+        confirmation, bounded to 15 parallel cached detail
+        fetches, terminating trains and the earliest departures
+        first. Slices are the existing cached/coalesced
+        _fetch_slice calls; later slices and the whole arrival
+        side are best-effort, only the first departure slice is
+        fatal. Candidates departing before ``when`` minus the
+        just-departing grace are dropped — the board's recent
+        slice must never leak past trains into journeys.
+        Cancelled trains are included, marked cancelled.
         """
         from_id = str(from_id or "").strip().upper()
         to_id = str(to_id or "").strip().upper()
@@ -780,96 +780,174 @@ class ItalyProvider:
             anchor = anchor.replace(tzinfo=self.tz)
         else:
             anchor = anchor.astimezone(self.tz)
-        board = self.get_board(from_id, kind="departure", rows=30,
-                               when=anchor)
-        window_end = anchor + timedelta(hours=2)
-        candidates: list[tuple[datetime, dict]] = []
-        for svc in board.get("services") or []:
-            dep = _italy_service_dep(svc, self.tz)
-            if dep is None or not (anchor <= dep <= window_end):
+        earliest = anchor - timedelta(
+            seconds=DEPARTURE_GRACE_SECONDS)
+        window_end = anchor + timedelta(hours=4)
+
+        def fetch_slices(station, kind, offsets, fatal_first=False):
+            def one(offset):
+                try:
+                    return self._parse_slice(
+                        self._fetch_slice(
+                            station, kind,
+                            anchor + timedelta(minutes=offset)),
+                        station, kind, None)
+                except Exception:  # noqa: BLE001 — best-effort slice
+                    if fatal_first and offset == offsets[0]:
+                        raise
+                    return []
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(
+                    max_workers=min(8, len(offsets))) as pool:
+                slices = list(pool.map(one, offsets))
+            return [pair for pairs in slices for pair in pairs]
+
+        dep_pairs = fetch_slices(
+            from_id, "departure", (-2, 45, 90, 135, 180),
+            fatal_first=True)
+        arr_pairs = fetch_slices(
+            to_id, "arrival", (0, 45, 90, 135, 180, 225))
+
+        candidates: dict[str, tuple[datetime, dict]] = {}
+        for dep, svc in sorted(dep_pairs, key=lambda p: p[0]):
+            if not (earliest <= dep <= window_end):
                 continue
             if not svc.get("service_id"):
                 continue
-            candidates.append((dep, svc))
-        candidates.sort(key=lambda p: p[0])
-        terminating = [p for p in candidates
-                       if str(p[1].get("destination_crs") or "").upper()
-                       == to_id]
-        selected = terminating[:8]
-        chosen = {id(svc) for _, svc in selected}
-        for dep, svc in candidates:
-            if len(selected) >= 15:
-                break
-            if len(terminating) >= 8 and dep > selected[7][0]:
-                # 8 journeys already guaranteed and this train
-                # leaves after the last of them: not worth a
-                # route fetch. Earlier others still are — they
-                # may call en route and arrive sooner.
-                break
-            if id(svc) not in chosen:
-                selected.append((dep, svc))
-                chosen.add(id(svc))
-        if not selected:
-            return []
+            key = canonical_service_key("it", svc["service_id"])
+            candidates.setdefault(key, (dep, svc))
+        arrivals: dict[str, list[tuple[datetime, dict]]] = {}
+        for arr, svc in sorted(arr_pairs, key=lambda p: p[0]):
+            if not svc.get("service_id"):
+                continue
+            key = canonical_service_key("it", svc["service_id"])
+            arrivals.setdefault(key, []).append((arr, svc))
 
-        def fetch_route(pair):
-            dep, svc = pair
-            try:
-                return dep, svc, self.get_service_details(
-                    svc["service_id"]), None
-            except Exception as exc:  # noqa: BLE001 — per-candidate
-                return dep, svc, None, exc
-
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=min(8, len(selected))) as pool:
-            results = list(pool.map(fetch_route, selected))
-        failures = [exc for _, _, details, exc in results
-                    if details is None]
-        if len(failures) == len(results):
-            raise RuntimeError(
-                f"ViaggiaTreno journey search failed: {failures[0]}")
+        fallback_name = next(
+            (s["stationName"] for s in IT_FALLBACK
+             if s["stationId"] == from_id), from_id)
         from_station = _jm_station(
-            from_name or board.get("station_name") or from_id,
-            from_id, "it")
-        journeys = []
-        for dep, svc, details, _exc in results:
-            if not details:
-                continue
-            calling = None
-            for point in details.get("calling_points") or []:
-                if str(point.get("crs") or "").upper() != to_id:
-                    continue
-                arr = _dt_from_epoch(point.get("scheduled_ts"), self.tz)
-                # The call must be after this departure (a route
-                # can in principle pass the destination before
-                # reaching the origin station on a loop working).
-                if arr is not None and arr > dep:
-                    calling = (arr, point)
-                    break
-            if calling is None:
-                continue
-            arr, point = calling
+            from_name or fallback_name, from_id, "it")
+        dest_fallback = next(
+            (s["stationName"] for s in IT_FALLBACK
+             if s["stationId"] == to_id), to_id)
+
+        def make_journey(dep, svc, arr, arr_platform,
+                         arr_cancelled=False, dest_name=None):
             dep_platform = svc.get("platform") or None
-            arr_platform = point.get("platform") or None
-            journeys.append(_jm_journey(
+            cancelled = bool(svc.get("cancelled") or arr_cancelled)
+            return _jm_journey(
                 legs=[_jm_leg(
                     uid=svc.get("uid") or "",
                     operator="Trenitalia",
                     from_station=from_station,
                     to_station=_jm_station(
-                        to_name or point.get("name") or to_id,
+                        to_name or dest_name or dest_fallback,
                         to_id, "it"),
                     dep=dep, arr=arr,
                     dep_platform=dep_platform,
-                    arr_platform=arr_platform,
+                    arr_platform=arr_platform or None,
                     platform_note=(None if dep_platform
                                    else "platform not published"),
-                    delay_minutes=svc.get("delay_minutes"),
-                    cancelled=bool(svc.get("cancelled")),
+                    delay_minutes=(None if cancelled
+                                   else svc.get("delay_minutes")),
+                    cancelled=cancelled,
                     service_id=svc.get("service_id"),
                     service_country="it")],
-                source=self.source, note="Direct trains"))
-        return _jm_sort_journeys(journeys)[:8]
+                source=self.source, note="Direct trains")
+
+        journeys: dict[str, dict] = {}
+        for key, (dep, svc) in candidates.items():
+            for arr, arr_svc in arrivals.get(key) or []:
+                # The call must be after this departure (a route
+                # can pass the destination before the origin on
+                # a loop working) and plausibly the same run.
+                if dep < arr <= dep + timedelta(hours=12):
+                    journeys[key] = make_journey(
+                        dep, svc, arr, arr_svc.get("platform"),
+                        arr_cancelled=bool(arr_svc.get("cancelled")))
+                    break
+
+        unmatched = [(dep, svc) for key, (dep, svc)
+                     in candidates.items() if key not in journeys]
+        unmatched.sort(key=lambda p: p[0])
+        selected: list[tuple[datetime, dict]] = []
+        if unmatched and len(journeys) < 8:
+            terminating = [
+                p for p in unmatched
+                if str(p[1].get("destination_crs") or "").upper()
+                == to_id]
+            selected = terminating[:8]
+            chosen = {id(svc) for _, svc in selected}
+            matched_deps = sorted(
+                j["depart_ts"] for j in journeys.values())
+            # Fill the fetch budget with the earliest others —
+            # but once six journeys are confirmed, only trains
+            # leaving before the sixth can improve the list.
+            horizon = (datetime.fromtimestamp(matched_deps[5],
+                                              self.tz)
+                       if len(matched_deps) >= 6 else window_end)
+            for dep, svc in unmatched:
+                if len(selected) >= 15:
+                    break
+                if dep > horizon:
+                    break
+                if id(svc) not in chosen:
+                    selected.append((dep, svc))
+                    chosen.add(id(svc))
+
+        if selected:
+            def fetch_route(pair):
+                dep, svc = pair
+                try:
+                    return dep, svc, self.get_service_details(
+                        svc["service_id"]), None
+                except Exception as exc:  # noqa: BLE001
+                    return dep, svc, None, exc
+
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(
+                    max_workers=min(8, len(selected))) as pool:
+                results = list(pool.map(fetch_route, selected))
+            failures = [exc for _, _, details, exc in results
+                        if details is None]
+            if len(failures) == len(results) and not journeys:
+                raise RuntimeError(
+                    "ViaggiaTreno journey search failed: "
+                    f"{failures[0]}")
+            for dep, svc, details, _exc in results:
+                if not details:
+                    continue
+                calling = None
+                for point in details.get("calling_points") or []:
+                    if str(point.get("crs") or "").upper() != to_id:
+                        continue
+                    arr = _dt_from_epoch(
+                        point.get("scheduled_ts"), self.tz)
+                    if arr is not None and dep < arr \
+                            <= dep + timedelta(hours=12):
+                        calling = (arr, point)
+                        break
+                if calling is None:
+                    continue
+                arr, point = calling
+                key = canonical_service_key(
+                    "it", svc.get("service_id"))
+                journeys.setdefault(key, make_journey(
+                    dep, svc, arr, point.get("platform"),
+                    arr_cancelled=bool(point.get("cancelled")),
+                    dest_name=point.get("name")))
+
+        result = _jm_sort_journeys(_jm_filter_departures(
+            list(journeys.values()),
+            int(anchor.timestamp())))[:8]
+        if len(result) < 4:
+            # Sparse service: say how far ahead we looked rather
+            # than implying these are all the trains there are.
+            for journey in result:
+                journey["note"] = (
+                    "Direct trains in the next 4 hours")
+        return result
 
 
 def _italy_service_dep(svc: dict, tz: ZoneInfo) -> datetime | None:
@@ -1217,7 +1295,8 @@ class BelgiumProvider:
             journey = self._connection_journey(conn, from_name, to_name)
             if journey:
                 journeys.append(journey)
-        return _jm_sort_journeys(journeys)[:8]
+        return _jm_sort_journeys(_jm_filter_departures(
+            journeys, int(anchor.timestamp())))[:8]
 
     def _connection_journey(self, conn: dict, from_name, to_name):
         departure = conn.get("departure") or {}

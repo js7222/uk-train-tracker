@@ -24,6 +24,8 @@ NOT used for boards. A small built-in list backs up the search.
 """
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import json
 import os
@@ -34,6 +36,8 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from src.cache import TTLCache
+from src.journey_model import DEPARTURE_GRACE_SECONDS
+from src.journey_model import filter_departures
 from src.journey_model import journey as _jm_journey
 from src.journey_model import leg as _jm_leg
 from src.journey_model import sort_journeys
@@ -479,7 +483,15 @@ def demo_service_details(service_id: str, when: datetime | None = None) -> dict:
     ``when`` anchors the date (replay): the HHMM in the id is placed
     on ``when``'s date instead of today, so a replayed demo train
     runs at the replay time.
+
+    Journey-planner legs use DEMO-J1 ids encoding the whole leg
+    (see _demo_journey_service_id); those decode to exactly the
+    train the journey result promised.
     """
+    journey_payload = _decode_demo_journey_service_id(service_id)
+    if journey_payload is not None:
+        return _demo_journey_details(
+            service_id, journey_payload, when=when)
     parts = service_id.split("-")
     station = parts[1] if len(parts) > 2 and parts[0] == "DEMO" else "HRH"
     routes = DEMO_ROUTES.get(station, GENERIC_ROUTES)
@@ -582,6 +594,10 @@ _STATION_NAMES = {crs: name for name, crs in FALLBACK_STATIONS}
 for _routes in list(DEMO_ROUTES.values()) + [GENERIC_ROUTES]:
     for _name, _crs, _operator in _routes:
         _STATION_NAMES.setdefault(_crs, _name)
+_STATION_NAMES.setdefault("SEV", "Sevenoaks")
+_STATION_NAMES.setdefault("BDM", "Bedford")
+_STATION_NAMES.setdefault("RDH", "Redhill")
+_STATION_NAMES.setdefault("WOK", "Woking")
 
 # Plausible demo journey times (minutes) for pairs the demo knows,
 # keyed by the sorted CRS pair so both directions agree. Anything
@@ -645,18 +661,189 @@ def _demo_delay(slot_key: str) -> int:
     return 0
 
 
-def _demo_leg(from_crs, to_crs, dep, arr, service_id, operator,
+# Demo journey legs carry their whole identity in the service
+# id (DEMO-J1-<base64url JSON>). The old format
+# (DEMO-{station}-{HHMM}-{i}) only encoded the boarding station
+# and time, so demo_service_details re-derived a hash-chosen
+# route with fixed Horsham stops: tapping "4403 Thameslink
+# 11:00 London Bridge -> Three Bridges" opened "Horsham ->
+# Sevenoaks (Southeastern)". Encoding the leg makes Train view
+# open the same train the journey result promised — operator,
+# origin/destination, uid, platforms, delay/cancellation and
+# departure/arrival times all round-trip exactly.
+_DEMO_JOURNEY_PREFIX = "DEMO-J1-"
+
+# Plausible intermediate stops for demo journey legs, as ordered
+# corridors; a leg whose endpoints share a corridor gets the
+# slice between them (either direction), anything else runs
+# endpoint-to-endpoint.
+_DEMO_CORRIDORS = [
+    ["BDM", "STP", "BFR", "LBG", "ECR", "RDH", "GTW", "TBD",
+     "HHE", "BTN"],
+    ["VIC", "CLJ", "ECR", "GTW", "TBD", "HHE", "BTN"],
+    ["VIC", "CLJ", "ECR", "GTW", "TBD", "CRW", "HRH"],
+    ["WAT", "CLJ", "ECR", "GTW", "BTN"],
+]
+
+
+def _demo_journey_service_id(*, from_crs, to_crs, from_name,
+                             to_name, dep, arr, operator, uid,
+                             delay_minutes, cancelled,
+                             dep_platform, arr_platform) -> str:
+    payload = [1, from_crs, to_crs, from_name, to_name,
+               int(dep.timestamp()), int(arr.timestamp()),
+               operator, uid, delay_minutes, bool(cancelled),
+               dep_platform, arr_platform]
+    raw = json.dumps(payload, separators=(",", ":"),
+                     ensure_ascii=False).encode()
+    return _DEMO_JOURNEY_PREFIX + base64.urlsafe_b64encode(
+        raw).decode().rstrip("=")
+
+
+def _decode_demo_journey_service_id(service_id: str):
+    """Decoded DEMO-J1 payload dict, or None when not one /
+    not parseable (caller falls back to board-style demo)."""
+    if not str(service_id).startswith(_DEMO_JOURNEY_PREFIX):
+        return None
+    token = str(service_id)[len(_DEMO_JOURNEY_PREFIX):]
+    try:
+        raw = base64.urlsafe_b64decode(
+            token + "=" * (-len(token) % 4))
+        payload = json.loads(raw.decode())
+    except (binascii.Error, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(payload, list) or len(payload) != 13 \
+            or payload[0] != 1:
+        return None
+    keys = ("version", "from_crs", "to_crs", "from_name",
+            "to_name", "dep_ts", "arr_ts", "operator", "uid",
+            "delay_minutes", "cancelled", "dep_platform",
+            "arr_platform")
+    out = dict(zip(keys, payload))
+    if not out["from_crs"] or not out["to_crs"] \
+            or not isinstance(out["dep_ts"], int) \
+            or not isinstance(out["arr_ts"], int) \
+            or out["arr_ts"] <= out["dep_ts"]:
+        return None
+    return out
+
+
+def _demo_journey_details(service_id: str, payload: dict,
+                          when: datetime | None = None) -> dict:
+    """Calling points for an encoded demo journey leg: exact
+    endpoints/times/operator from the id, plausible corridor
+    intermediates interpolated between them. ``when`` (replay
+    anchor on another date) shifts the whole leg by whole days,
+    preserving clock times and duration, mirroring how board
+    demo ids place their HHMM on the replay date."""
+    dep = datetime.fromtimestamp(payload["dep_ts"], _LONDON_TZ)
+    arr = datetime.fromtimestamp(payload["arr_ts"], _LONDON_TZ)
+    if when is not None:
+        anchor = when.astimezone(_LONDON_TZ) \
+            if when.tzinfo else when.replace(tzinfo=_LONDON_TZ)
+        shift = timedelta(days=(anchor.date() - dep.date()).days)
+        dep += shift
+        arr += shift
+    from_crs = str(payload["from_crs"]).upper()
+    to_crs = str(payload["to_crs"]).upper()
+    from_name = payload["from_name"] \
+        or _STATION_NAMES.get(from_crs, from_crs)
+    to_name = payload["to_name"] \
+        or _STATION_NAMES.get(to_crs, to_crs)
+    delay = payload["delay_minutes"]
+    cancelled = bool(payload["cancelled"])
+    if cancelled:
+        delay = None
+
+    stops = [(from_name, from_crs), (to_name, to_crs)]
+    best = None
+    for corridor in _DEMO_CORRIDORS:
+        if from_crs in corridor and to_crs in corridor:
+            i, j = corridor.index(from_crs), corridor.index(to_crs)
+            slice_ = corridor[min(i, j):max(i, j) + 1]
+            if i > j:
+                slice_ = list(reversed(slice_))
+            if best is None or len(slice_) < len(best):
+                best = slice_
+    duration_min = (arr - dep).total_seconds() / 60
+    if best and duration_min >= (len(best) - 1) * 3:
+        stops = [(from_name if crs == from_crs else
+                  to_name if crs == to_crs else
+                  _STATION_NAMES.get(crs, crs), crs)
+                 for crs in best]
+
+    points = []
+    last_minute = -1
+    for index, (name, crs) in enumerate(stops):
+        if index == 0:
+            t = dep
+        elif index == len(stops) - 1:
+            t = arr
+        else:
+            offset = round(duration_min * index
+                           / (len(stops) - 1))
+            offset = max(last_minute + 1,
+                         min(offset, int(duration_min) - 1))
+            t = dep + timedelta(minutes=offset)
+        last_minute = round((t - dep).total_seconds() / 60)
+        if index == 0:
+            platform = str(payload["dep_platform"] or "")
+        elif index == len(stops) - 1:
+            platform = str(payload["arr_platform"] or "")
+        else:
+            platform = str(
+                1 + _hash_int(service_id + "|" + crs) % 4)
+        expected = t + timedelta(minutes=delay or 0)
+        points.append({
+            "name": name, "crs": crs,
+            "scheduled": t.strftime("%H:%M"),
+            "expected": ("Cancelled" if cancelled
+                         else expected.strftime("%H:%M")),
+            "actual": "", "platform": platform,
+            "cancelled": cancelled,
+            "scheduled_ts": int(t.timestamp()),
+            "expected_ts": int(expected.timestamp()),
+            "delay_minutes": delay,
+            "arrived": False, "departed": False,
+        })
+    return {
+        "source": "demo",
+        "note": DEMO_NOTE,
+        "service_id": service_id,
+        "uid": str(payload["uid"] or ""),
+        "operator": str(payload["operator"] or ""),
+        "scheduled": dep.strftime("%H:%M"),
+        "expected": ("Cancelled" if cancelled else
+                     (dep + timedelta(minutes=delay or 0)
+                      ).strftime("%H:%M")),
+        "platform": str(payload["dep_platform"] or ""),
+        "cancelled": cancelled,
+        "origin": from_name,
+        "destination": to_name,
+        "calling_points": points,
+    }
+
+
+def _demo_leg(from_crs, to_crs, dep, arr, seed_key, operator,
               delay_minutes, cancelled, from_name=None, to_name=None):
+    from_label = from_name or _STATION_NAMES.get(from_crs, from_crs)
+    to_label = to_name or _STATION_NAMES.get(to_crs, to_crs)
+    uid = _demo_number(seed_key)
+    dep_platform = str(1 + _hash_int(seed_key + "|dep") % 6)
+    arr_platform = str(1 + _hash_int(seed_key + "|arr") % 6)
+    service_id = _demo_journey_service_id(
+        from_crs=from_crs, to_crs=to_crs,
+        from_name=from_label, to_name=to_label,
+        dep=dep, arr=arr, operator=operator, uid=uid,
+        delay_minutes=delay_minutes, cancelled=cancelled,
+        dep_platform=dep_platform, arr_platform=arr_platform)
     return _jm_leg(
-        uid=_demo_number(service_id), operator=operator,
-        from_station=_jm_station(
-            from_name or _STATION_NAMES.get(from_crs, from_crs),
-            from_crs, "uk"),
-        to_station=_jm_station(
-            to_name or _STATION_NAMES.get(to_crs, to_crs), to_crs, "uk"),
+        uid=uid, operator=operator,
+        from_station=_jm_station(from_label, from_crs, "uk"),
+        to_station=_jm_station(to_label, to_crs, "uk"),
         dep=dep, arr=arr,
-        dep_platform=str(1 + _hash_int(service_id + "|dep") % 6),
-        arr_platform=str(1 + _hash_int(service_id + "|arr") % 6),
+        dep_platform=dep_platform,
+        arr_platform=arr_platform,
         platform_note=None, delay_minutes=delay_minutes,
         cancelled=cancelled, service_id=service_id,
         service_country="uk")
@@ -667,15 +854,19 @@ def _demo_plan(from_crs, to_crs, anchor, from_name, to_name) -> list[dict]:
     from ``anchor`` (rounded up to the half hour), six direct and
     two one-change, hash-seeded durations/platforms/operators so
     repeated calls for the same anchor agree exactly. One direct
-    train is cancelled, labelled as such. Service ids follow the
-    demo-board format (DEMO-{station}-{HHMM}-{i}) so
-    demo_service_details can open every leg."""
+    train is cancelled, labelled as such. Leg service ids are
+    DEMO-J1 ids encoding the whole leg, so tapping a leg opens
+    exactly that train in Train view. A departure up to the
+    just-departing grace before ``anchor`` is included."""
     base = anchor.replace(second=0, microsecond=0)
     remainder = base.minute % 30
     if remainder or anchor.second or anchor.microsecond:
         start = base + timedelta(minutes=30 - remainder)
     else:
         start = base
+    if start - timedelta(minutes=30) >= anchor - timedelta(
+            seconds=DEPARTURE_GRACE_SECONDS):
+        start -= timedelta(minutes=30)
     journeys = []
     for i in range(8):
         dep = start + timedelta(minutes=30 * i)
@@ -706,11 +897,11 @@ def _demo_plan(from_crs, to_crs, anchor, from_name, to_name) -> list[dict]:
             arr2 = dep2 + timedelta(minutes=leg2_min)
             legs = [
                 _demo_leg(from_crs, via, dep, arr1,
-                          f"DEMO-{from_crs}-{dep.strftime('%H%M')}-{i}",
+                          slot_key + "|leg1",
                           _demo_operator(from_crs, via, slot_key),
                           delay, False, from_name=from_name),
                 _demo_leg(via, to_crs, dep2, arr2,
-                          f"DEMO-{via}-{dep2.strftime('%H%M')}-{i}b",
+                          slot_key + "|leg2",
                           _demo_operator(via, to_crs, slot_key + "|leg2"),
                           0, False, to_name=to_name),
             ]
@@ -719,13 +910,14 @@ def _demo_plan(from_crs, to_crs, anchor, from_name, to_name) -> list[dict]:
                 minutes=_demo_duration(from_crs, to_crs, slot_key))
             legs = [_demo_leg(
                 from_crs, to_crs, dep, arr,
-                f"DEMO-{from_crs}-{dep.strftime('%H%M')}-{i}",
+                slot_key + "|direct",
                 _demo_operator(from_crs, to_crs, slot_key),
                 delay, cancelled,
                 from_name=from_name, to_name=to_name)]
         journeys.append(_jm_journey(
             legs=legs, source="demo", note=_DEMO_PLAN_NOTE, demo=True))
-    return sort_journeys(journeys)[:8]
+    return sort_journeys(filter_departures(
+        journeys, int(anchor.timestamp())))[:8]
 
 
 def _live_plan(from_crs, to_crs, anchor, from_name, to_name) -> list[dict]:
@@ -753,7 +945,7 @@ def _live_plan(from_crs, to_crs, anchor, from_name, to_name) -> list[dict]:
             break
         service_id = svc.get("service_id") or ""
         dep_ts = _hhmm_ts(svc.get("scheduled") or "", now)
-        if not service_id or dep_ts is None or dep_ts < anchor_ts - 60:
+        if not service_id or dep_ts is None or dep_ts < anchor_ts - DEPARTURE_GRACE_SECONDS:
             continue
         attempts += 1
         try:
@@ -790,7 +982,8 @@ def _live_plan(from_crs, to_crs, anchor, from_name, to_name) -> list[dict]:
                 service_country="uk")],
             source="darwin",
             note="Direct trains · live National Rail Darwin"))
-    return sort_journeys(journeys)[:8]
+    return sort_journeys(filter_departures(
+        journeys, anchor_ts))[:8]
 
 
 def plan_journey(from_crs, to_crs, when=None, from_name=None,

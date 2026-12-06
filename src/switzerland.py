@@ -122,6 +122,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from src.cache import TTLCache
+from src.journey_model import filter_departures
 from src.journey_model import journey as _journey
 from src.journey_model import leg as _leg
 from src.journey_model import sort_journeys
@@ -1169,7 +1170,7 @@ class SwitzerlandProvider:
         params = [("from", from_query), ("to", to_query),
                   ("date", bucket.strftime("%Y-%m-%d")),
                   ("time", bucket.strftime("%H:%M")),
-                  ("limit", 8),
+                  ("limit", 12),  # surplus: past departures filtered before cap
                   ("transportations[]", "train")]
         url = (f"{self.opendata_base}/connections?"
                + urllib.parse.urlencode(params))
@@ -1327,7 +1328,8 @@ class SwitzerlandProvider:
             seen.add(key)
             journeys.append(_journey(legs=legs, source=self.source,
                                      note=self.note))
-        return sort_journeys(journeys)[:8]
+        return sort_journeys(filter_departures(
+            journeys, int(anchor.timestamp())))[:8]
 
     def find_journey(self, number, date_yyyymmdd, station_id,
                      approx_hhmm=None) -> dict | None:

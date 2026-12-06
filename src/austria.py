@@ -86,6 +86,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from src.cache import TTLCache
+from src.journey_model import filter_departures
 from src.journey_model import journey as _journey
 from src.journey_model import leg as _leg
 from src.journey_model import sort_journeys
@@ -997,7 +998,7 @@ class AustriaProvider:
             "arrLocL": [{"lid": lid(to_id, to_name), "type": "S"}],
             "outDate": bucket.strftime("%Y%m%d"),
             "outTime": bucket.strftime("%H%M%S"),
-            "numF": 8,
+            "numF": 12,  # surplus: past departures are filtered before the 8 cap
             # 63 = rail product classes only, as on boards.
             "jnyFltrL": [{"type": "PROD", "mode": "INC",
                           "value": "63"}],
@@ -1146,7 +1147,8 @@ class AustriaProvider:
             seen.add(key)
             journeys.append(_journey(legs=legs, source=self.source,
                                      note=self.note))
-        return sort_journeys(journeys)[:8]
+        return sort_journeys(filter_departures(
+            journeys, int(anchor.timestamp())))[:8]
 
     def find_journey(self, number, date_yyyymmdd, station_extid,
                      approx_hhmm=None) -> dict | None:

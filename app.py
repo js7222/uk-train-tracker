@@ -541,8 +541,11 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .journey-swap{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2;width:38px;height:38px;padding:0;border:1px solid #888;border-radius:50%;background:#fff;color:#2563eb;font-size:18px;line-height:1;cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,.2)}
 .journey-swap:hover{background:#eef}
 .journey-when{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-.journey-when input{font-size:16px;min-width:0}
-.journey-when-label{color:#334155}
+.journey-when input{font-size:16px;box-sizing:border-box;padding:6px 8px}
+.journey-when input[type="date"]{flex:2 1 180px;min-width:180px}
+.journey-when input[type="time"]{flex:1 1 110px;min-width:105px}
+.journey-when-label{color:#334155;white-space:nowrap}
+.journey-when-hint{color:#64748b;font-size:13px}
 .journey-action{padding:12px 18px;border:1px solid #2563eb;border-radius:8px;background:#2563eb;color:#fff;font-size:17px;font-weight:bold;cursor:pointer}
 .journey-action:hover{background:#1d4ed8}
 /* Phone: halves stack, swap circle sits on the horizontal join
@@ -555,7 +558,8 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .journey-half-from:focus-within{border-radius:8px 8px 0 0}
 .journey-half-to:focus-within{border-radius:0 0 8px 8px}
 .journey-swap{left:auto;right:10px;transform:translateY(-50%) rotate(90deg)}
-.journey-when input[type="date"]{flex:1}
+.journey-when input[type="date"]{flex:1 1 180px;min-width:180px}
+.journey-when input[type="time"]{flex:0 1 115px;min-width:105px}
 }
 .journey-results-box div{padding:6px 4px;cursor:pointer}
 .journey-results-box div:hover{background:#eef}
@@ -756,6 +760,7 @@ small{color:#555}
 <span class="journey-when-label">Departing after</span>
 <input type="time" id="journeyTime" aria-label="Departing after time" onchange="journeyWhenChanged()">
 </div>
+<div class="journey-when-hint" id="journeyWhenHint">Times are in the departure station's local time.</div>
 <button type="submit" class="journey-action">Get train times →</button>
 </form>
 <div id="journeyResults" aria-live="polite"><p>Choose departure and destination stations — e.g. Venezia to Treviso, or London Bridge to Three Bridges.</p></div>
@@ -2694,6 +2699,13 @@ let journeyDemoOnScreen = false;
 // until then the fields track today/now (replay clock if active)
 // and no `when` is written to the hash, as before.
 let journeyWhenEdited = false;
+// Mirrors DEPARTURE_GRACE_SECONDS in src/journey_model.py: a
+// train up to 2 minutes before the requested moment may still
+// be boarding; older departures are past trains, never results.
+const JOURNEY_DEPARTURE_GRACE_MS = 120000;
+const JOURNEY_TIMEZONES = {uk: 'Europe/London', it: 'Europe/Rome',
+  be: 'Europe/Brussels', de: 'Europe/Berlin', at: 'Europe/Vienna',
+  es: 'Europe/Madrid', fr: 'Europe/Paris', ch: 'Europe/Zurich'};
 function journeyInputId(which) {
   return which === 'from' ? 'journeyFromInput' : 'journeyToInput';
 }
@@ -2713,6 +2725,10 @@ function setJourneyStation(which, station) {
   if (input && station) input.value = station.name;
   document.getElementById(journeyResultsId(which)).innerHTML = '';
   syncJourneyClearButtons();
+  // Depart-after defaults to now in the departure station's
+  // timezone, and re-defaults when the From country changes
+  // (until the user edits date/time themselves).
+  if (which === 'from') ensureJourneyWhenDefault();
 }
 function clearJourneyStation(which) {
   if (which === 'from') journeyFrom = null;
@@ -2728,6 +2744,7 @@ function clearJourneyStation(which) {
     '<p>Choose departure and destination stations — e.g. Venezia '
     + 'to Treviso, or London Bridge to Three Bridges.</p>';
   syncJourneyClearButtons();
+  if (which === 'from') ensureJourneyWhenDefault();
   updateHash();
   input.focus();
 }
@@ -2737,6 +2754,7 @@ function swapJourneyStations() {
   document.getElementById('journeyFromInput').value = b ? b.name : '';
   document.getElementById('journeyToInput').value = a ? a.name : '';
   syncJourneyClearButtons();
+  ensureJourneyWhenDefault();
   if (journeyFrom && journeyTo) runJourneySearch();
   else updateHash();
 }
@@ -2828,24 +2846,65 @@ function journeyWhenValue() {
   }
   return '';
 }
+function journeyTimeZone() {
+  // Depart-after is read in the departure station's timezone:
+  // a phone in London planning Venezia -> Treviso defaults to
+  // Rome time, not device time (device 10:43 was read as Italy
+  // time and offered trains already gone at 11:43 Rome).
+  const country = journeyFrom && journeyFrom.country;
+  if (country && JOURNEY_TIMEZONES[country]) {
+    return JOURNEY_TIMEZONES[country];
+  }
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch (e) { return 'UTC'; }
+}
+function updateJourneyWhenHint() {
+  const hint = document.getElementById('journeyWhenHint');
+  if (!hint) return;
+  const country = journeyFrom && journeyFrom.country;
+  hint.textContent = country && JOURNEY_TIMEZONES[country]
+    ? 'Times are in ' + (COUNTRY_NAMES[country] || country)
+      + ' time (' + JOURNEY_TIMEZONES[country] + ').'
+    : "Times are in the departure station's local time.";
+}
 function setJourneyWhenInputs(ms) {
-  const d = new Date(ms);
   const pad = n => String(n).padStart(2, '0');
   const date = document.getElementById('journeyDate');
   const time = document.getElementById('journeyTime');
-  if (date) {
-    date.value = d.getFullYear() + '-' + pad(d.getMonth() + 1)
-      + '-' + pad(d.getDate());
+  let year, month, day, hour, minute;
+  try {
+    const parts = {};
+    new Intl.DateTimeFormat('en-GB', {
+      timeZone: journeyTimeZone(), year: 'numeric',
+      month: '2-digit', day: '2-digit', hour: '2-digit',
+      minute: '2-digit', hourCycle: 'h23',
+    }).formatToParts(new Date(ms)).forEach(part => {
+      if (part.type !== 'literal') {
+        parts[part.type] = parseInt(part.value, 10);
+      }
+    });
+    year = parts.year; month = parts.month; day = parts.day;
+    hour = parts.hour % 24; minute = parts.minute;
+  } catch (e) {
+    const d = new Date(ms);
+    year = d.getFullYear(); month = d.getMonth() + 1;
+    day = d.getDate(); hour = d.getHours(); minute = d.getMinutes();
   }
-  if (time) time.value = pad(d.getHours()) + ':' + pad(d.getMinutes());
+  if (date) {
+    date.value = year + '-' + pad(month) + '-' + pad(day);
+  }
+  if (time) time.value = pad(hour) + ':' + pad(minute);
 }
 function ensureJourneyWhenDefault() {
-  // Fields show today/now (replay clock if active) until the
-  // user changes them; refreshed on entering Journey so the
-  // shown time is the one the search will use.
+  // Fields show today/now (replay clock if active) in the
+  // departure station's timezone until the user changes them;
+  // refreshed on entering Journey and whenever the From
+  // country changes, so the shown time is the search's time.
   if (!journeyWhenEdited) {
     setJourneyWhenInputs(replay ? replay.atMs : Date.now());
   }
+  updateJourneyWhenHint();
 }
 function journeyWhenChanged() {
   journeyWhenEdited = true;
@@ -2855,6 +2914,15 @@ function journeyWhenChanged() {
 function journeyDepartAfterMs() {
   const value = journeyWhenValue();
   if (value) {
+    // Edited fields are wall time at the departure station,
+    // not device time: interpret them in that timezone.
+    const m = value.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
+    if (m && typeof zonedDateTimeToMs === 'function') {
+      return zonedDateTimeToMs(
+        parseInt(m[1], 10), parseInt(m[2], 10),
+        parseInt(m[3], 10), parseInt(m[4], 10),
+        parseInt(m[5], 10), 0, journeyTimeZone());
+    }
     const ms = Date.parse(value);
     if (!isNaN(ms)) return ms;
   }
@@ -2882,7 +2950,8 @@ async function runJourneySearch() {
     + ' to ' + to.name + '…';
   box.appendChild(p);
   updateHash();
-  const when = new Date(journeyDepartAfterMs()).toISOString();
+  const departAfterMs = journeyDepartAfterMs();
+  const when = new Date(departAfterMs).toISOString();
   const path = '/api/journey?from_country=' + from.country
     + '&from_id=' + encodeURIComponent(from.key)
     + '&from_name=' + encodeURIComponent(from.name)
@@ -2893,7 +2962,7 @@ async function runJourneySearch() {
   try {
     const r = await api(path, 45000);
     if (seq !== journeySeq) return;
-    renderJourneyResults(r);
+    renderJourneyResults(r, departAfterMs);
   } catch (e) {
     if (seq !== journeySeq) return;
     box.innerHTML = '';
@@ -2908,18 +2977,32 @@ async function runJourneySearch() {
     box.appendChild(btn);
   }
 }
-function journeyTime(ts) {
+function journeyTime(ts, country) {
   if (ts == null) return '—';
+  // Station-local time, like the boards: an Italian train viewed
+  // from London reads in Rome time, not browser time (which made
+  // upcoming Venezia departures look already departed).
+  const timeZone = JOURNEY_TIMEZONES[country];
+  if (timeZone && typeof formatZonedTime === 'function') {
+    return formatZonedTime(ts * 1000, timeZone, false);
+  }
   const d = new Date(ts * 1000);
   return String(d.getHours()).padStart(2, '0') + ':'
     + String(d.getMinutes()).padStart(2, '0');
 }
-function renderJourneyResults(r) {
+function renderJourneyResults(r, departAfterMs) {
   const box = document.getElementById('journeyResults');
   box.innerHTML = '';
   journeyDemoOnScreen = !!r.demo;
   updateBanner();
-  const journeys = r.journeys || [];
+  // Defensive past-departure guard (the API filters too): never
+  // render a train that left before the requested moment minus
+  // the just-departing grace, whatever slice produced it.
+  const earliestMs = (departAfterMs != null
+    ? departAfterMs : journeyDepartAfterMs())
+    - JOURNEY_DEPARTURE_GRACE_MS;
+  const journeys = (r.journeys || []).filter(j =>
+    j.depart_ts != null && j.depart_ts * 1000 >= earliestMs);
   if (!journeys.length) {
     const p = document.createElement('p');
     p.textContent = 'No trains found from ' + r.from.name + ' to '
@@ -2939,8 +3022,8 @@ function renderJourneyResults(r) {
     card.className = 'journey-card';
     const head = document.createElement('div');
     head.className = 'journey-head';
-    head.textContent = journeyTime(j.depart_ts) + ' → '
-      + journeyTime(j.arrive_ts);
+    head.textContent = journeyTime(j.depart_ts, j.from.country)
+      + ' → ' + journeyTime(j.arrive_ts, j.to.country);
     if (j.demo) {
       const demo = document.createElement('span');
       demo.className = 'journey-demo';
@@ -2988,8 +3071,9 @@ function renderJourneyResults(r) {
       }
       el.appendChild(title);
       const route = document.createElement('div');
-      route.textContent = journeyTime(leg.dep_ts) + ' '
-        + leg.from.name + ' → ' + journeyTime(leg.arr_ts) + ' '
+      route.textContent = journeyTime(leg.dep_ts, leg.from.country)
+        + ' ' + leg.from.name + ' → '
+        + journeyTime(leg.arr_ts, leg.to.country) + ' '
         + leg.to.name;
       el.appendChild(route);
       const plat = document.createElement('div');
@@ -7169,6 +7253,7 @@ function applyHashState(hashString, initial) {
         journeyWhenEdited = false;
         ensureJourneyWhenDefault();
       }
+      updateJourneyWhenHint();
       syncJourneyClearButtons();
       trackMode = 'journey';
       hashReady = true;

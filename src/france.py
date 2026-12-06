@@ -112,6 +112,8 @@ from datetime import date, datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
 from src.cache import TTLCache
+from src.journey_model import DEPARTURE_GRACE_SECONDS
+from src.journey_model import filter_departures
 from src.journey_model import journey as _jm_journey
 from src.journey_model import leg as _jm_leg
 from src.journey_model import sort_journeys
@@ -1309,7 +1311,8 @@ class FranceProvider:
             else {}
         anchor_ts = int(anchor.timestamp())
         entries = feed.dep_index.get(from_uic, array("q"))
-        pos = bisect_left(entries, anchor_ts << 17)
+        pos = bisect_left(
+            entries, (anchor_ts - DEPARTURE_GRACE_SECONDS) << 17)
         from_station = _jm_station(
             from_name or feed.areas.get(from_uic, (from_uic,))[0],
             from_uic, _UIC_COUNTRIES.get(from_uic[:2], "fr"))
@@ -1376,4 +1379,5 @@ class FranceProvider:
                 source=self.source, note="Direct trains · SNCF only"))
             if len(journeys) >= 24:
                 break
-        return sort_journeys(journeys)[:8]
+        return sort_journeys(
+            filter_departures(journeys, anchor_ts))[:8]

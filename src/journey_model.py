@@ -20,6 +20,13 @@ from __future__ import annotations
 
 from datetime import datetime
 
+# A train scheduled a minute or two before the requested
+# "departing after" moment may still be boarding / running late;
+# anything older is a past departure and must never be offered
+# as an upcoming journey (Venezia -> Treviso showed 11:01/11:31
+# at 11:39 from the board's recent slice).
+DEPARTURE_GRACE_SECONDS = 120
+
 
 def station(name, station_id, country) -> dict:
     return {"name": str(name or station_id or ""),
@@ -86,6 +93,24 @@ def journey(*, legs: list[dict], source: str, note: str | None = None,
         "note": note,
         "demo": bool(demo),
     }
+
+
+def filter_departures(journeys: list[dict], anchor_ts: int,
+                      grace_seconds: int = DEPARTURE_GRACE_SECONDS
+                      ) -> list[dict]:
+    """Drop journeys departing before ``anchor_ts - grace``.
+
+    Applied centrally in src/journey.py for every provider and
+    inside providers before their 8-journey cap, so a past train
+    returned by an upstream (board recent slice, minute-bucketed
+    connections query) can neither leak into results nor crowd
+    out a future one. A journey with no departure timestamp
+    cannot be shown to be upcoming, so it is dropped too.
+    """
+    earliest = int(anchor_ts) - int(grace_seconds)
+    return [j for j in journeys
+            if j and isinstance(j.get("depart_ts"), (int, float))
+            and j["depart_ts"] >= earliest]
 
 
 def sort_journeys(journeys: list[dict]) -> list[dict]:

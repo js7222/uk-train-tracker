@@ -94,6 +94,8 @@ from datetime import date, datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
 from src.cache import TTLCache
+from src.journey_model import DEPARTURE_GRACE_SECONDS
+from src.journey_model import filter_departures
 from src.journey_model import journey as _jm_journey
 from src.journey_model import leg as _jm_leg
 from src.journey_model import sort_journeys
@@ -1136,7 +1138,8 @@ class SpainProvider:
         for feed in feeds:
             entries = feed.dep_index.get(from_stop, [])
             pointers.append([feed, entries,
-                             bisect_left(entries, (anchor_ts,))])
+                             bisect_left(entries,
+                                 (anchor_ts - DEPARTURE_GRACE_SECONDS,))])
         groups: dict[tuple, list] = {}
         reaching: set = set()
         scanned = 0
@@ -1254,4 +1257,5 @@ class SpainProvider:
                     service_id=f"ES:{primary_id}",
                     service_country="es")],
                 source=self.source, note=note))
-        return sort_journeys(journeys)[:8]
+        return sort_journeys(
+            filter_departures(journeys, anchor_ts))[:8]

@@ -123,20 +123,31 @@ and a "Get train times" button; results are direct trains
 first, then by arrival, each leg showing its departure platform
 prominently, delay/cancellation, and "Direct" or "1 change at X ·
 wait N min". Tapping a leg tracks that train. Depart-after
-defaults to now (the replay clock when replay is active). Links
+defaults to now in the departure station's timezone (the replay
+clock when replay is active), re-defaults when the From country
+changes until the user edits it, and edited times are read in
+that timezone too — a London phone planning Venezia→Treviso
+sees Rome time, with a hint naming it. Links
 share as `#pane=track&mode=journey&from_country=uk&from=LBG&to_country=uk&to=TBD`.
 
 `GET /api/journey` (src/journey.py, 60s cache, minute-bucketed
 anchor) routes each query to the provider that can answer it:
 Austria/Switzerland/Belgium use their native connections APIs
-(changes included); Italy derives direct trains from the departure
-board confirmed against calling points; France/Spain compute
+(changes included); Italy derives direct trains by matching
+departure/arrival board slices over the next four hours (route
+confirmation as fallback); France/Spain compute
 direct trains from their GTFS timetables; cross-border goes via
 ÖBB Scotty (AT/DE/Italian corridor, incl. Nightjet Venezia→Wien),
 SNCF static (France↔Italy/Spain/Belgium/Switzerland), opendata.ch
-(Italy↔Switzerland) or iRail (Belgium borders). UK is labelled
+(Italy↔Switzerland) or iRail (Belgium borders). Unsupported
+corridors say so specifically (e.g. "No journey data for
+UK ↔ Italy yet"). Results never include departures before the
+requested moment (2-minute just-departing grace) and times read
+in station-local time. UK is labelled
 DEMO until the Darwin key lands, when the same code path returns
-live direct trains via Darwin's filterCrs. Platforms are never
+live direct trains via Darwin's filterCrs; demo journey legs use
+`DEMO-J1-…` service ids encoding the whole leg, so tapping one
+opens exactly that train. Platforms are never
 invented: where a source does not publish one, the result says so
 ("platform announced later" in France, "platform not published"
 for Spanish long-distance, "platform shown at station" elsewhere).

@@ -32,7 +32,7 @@ from zoneinfo import ZoneInfo
 
 from src import darwin, europe
 from src.cache import TTLCache
-from src.journey_model import sort_journeys
+from src.journey_model import filter_departures, sort_journeys
 
 JOURNEY_CACHE_TTL_SECONDS = 60.0
 _cache = TTLCache(max_entries=200)
@@ -41,6 +41,21 @@ TIMEZONES = {"uk": "Europe/London", "it": "Europe/Rome",
              "be": "Europe/Brussels", "de": "Europe/Berlin",
              "at": "Europe/Vienna", "es": "Europe/Madrid",
              "fr": "Europe/Paris", "ch": "Europe/Zurich"}
+
+COUNTRY_NAMES = {"uk": "UK", "it": "Italy", "be": "Belgium",
+                 "de": "Germany", "at": "Austria", "es": "Spain",
+                 "fr": "France", "ch": "Switzerland"}
+
+
+def _corridor_note(from_country: str, to_country: str,
+                   reason: str = "") -> str:
+    """Corridor-specific unsupported message. Other cross-border
+    corridors DO work, so a blanket "cross-border journeys
+    aren't supported yet" is wrong; name the actual pair."""
+    note = (f"No journey data for "
+            f"{COUNTRY_NAMES.get(from_country, from_country.upper())} "
+            f"↔ {COUNTRY_NAMES.get(to_country, to_country.upper())} yet")
+    return f"{note} — {reason}" if reason else f"{note}."
 
 # Italian stations Scotty is known to carry under a UIC extId
 # that is NOT the S-code transform (verified in route stitching:
@@ -123,14 +138,21 @@ def _plan_uncached(from_country, from_id, to_country, to_id,
                     "Direct and one-change examples.")
     elif from_country == "uk" or to_country == "uk":
         source = "none"
-        note = ("Cross-border journeys to/from the UK aren't in "
-                "any keyless feed we have (no Eurostar data).")
+        note = _corridor_note(
+            from_country, to_country,
+            "no keyless Eurostar feed")
     elif from_country == to_country:
         provider = europe.get_provider(from_country)
-        journeys = provider.plan(from_id, to_id, anchor,
-                                 from_name=from_name,
-                                 to_name=to_name)
-        source = provider.source
+        plan = getattr(provider, "plan", None)
+        if plan is None:
+            # Germany: boards only, no journey source wired yet.
+            source = "none"
+            note = _corridor_note(from_country, to_country)
+        else:
+            journeys = plan(from_id, to_id, anchor,
+                            from_name=from_name,
+                            to_name=to_name)
+            source = provider.source
     elif "at" in (from_country, to_country) \
             or "de" in (from_country, to_country) \
             or {from_country, to_country} == {"it", "at"}:
@@ -166,9 +188,9 @@ def _plan_uncached(from_country, from_id, to_country, to_id,
     elif {from_country, to_country} == {"it", "es"} \
             or "es" in (from_country, to_country):
         source = "none"
-        note = ("No keyless cross-border journey source for "
-                "Spain beyond France (Renfe AVE into France is "
-                "not in the SNCF feed either).")
+        note = _corridor_note(
+            from_country, to_country,
+            "no keyless source for Spain beyond France")
     else:
         # IT <-> BE and similar long shots: Scotty's timetable
         # covers much of central Europe; try it before giving up.
@@ -181,7 +203,11 @@ def _plan_uncached(from_country, from_id, to_country, to_id,
         note = ("ÖBB Scotty cross-border journey. Platforms "
                 "outside Austria may only be shown at the station.")
 
-    journeys = sort_journeys(journeys)[:8]
+    # Final guard for every provider: nothing departing before
+    # the requested moment (minus the just-departing grace) is
+    # an upcoming journey, whatever slice/query produced it.
+    journeys = sort_journeys(
+        filter_departures(journeys, int(anchor.timestamp())))[:8]
     if journeys and not note:
         note = journeys[0].get("note")
         # Provider source boilerplate (AT/CH) is not a journey caveat;
