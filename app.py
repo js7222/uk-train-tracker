@@ -411,6 +411,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <style>
 #trackMap{height:480px;width:100%;border:1px solid #888;border-radius:6px}
+/* Phone: never full-screen, so the page stays scrollable around
+   the map (one-finger drag on the map itself pans the map). */
+@media (max-width:600px){#trackMap{height:60vh;min-height:320px;max-height:480px}}
 .track-fallback{border:1px solid #888;border-radius:6px;padding:10px}
 .nearby-row{padding:6px 10px;border:1px solid #ccc;border-radius:4px;margin:4px 0;cursor:pointer}
 .nearby-row:hover{background:#eef}
@@ -1391,6 +1394,10 @@ let mapZoomTimer = null;
 // retained hash selection can never pin the old geography and
 // user pan/zoom within a view is never fought.
 let mapFitPendingKey = null;
+// Subject the map zoom centres on: the hub in Station view, the
+// tracked train in Train view. Updated on every map render.
+let mapZoomFocus = null;
+let mapFocusVisibleAtZoomStart = false;
 function validLatLon(p) {
   return p && isFinite(p[0]) && isFinite(p[1])
     && Math.abs(p[0]) <= 90 && Math.abs(p[1]) <= 180
@@ -1399,10 +1406,34 @@ function validLatLon(p) {
 // Fit the map to points (selection change only) and record the
 // fit zoom as the LOD tier-2 base BEFORE fitting, so the fit's
 // own zoomend lands exactly on tier 2 and a user zoom straight
-// afterwards still steps the tier.
-function fitMapBounds(pts) {
-  const bounds = L.latLngBounds(
-    pts.map(p => L.latLng(p[0], p[1]))).pad(0.15);
+// afterwards still steps the tier. With a focus + cap (Station
+// view hub, very long train routes) the bounds are centred on
+// the focus and no point further than the cap stretches them:
+// graph pruning compresses a Milano->Paris route to two hops,
+// so "hub + 2 hops" alone fitted Barcelona->southern Italy with
+// Milano at the edge. Distant route ends run off-screen; zoom
+// out reveals them.
+function fitMapBounds(pts, focus, cap) {
+  let bounds;
+  if (focus && validLatLon(focus)) {
+    mapZoomFocus = focus;
+    let halfLat = 0.12, halfLon = 0.18;
+    pts.filter(validLatLon).forEach(p => {
+      const dLat = Math.abs(p[0] - focus[0]);
+      const dLon = Math.abs(p[1] - focus[1]);
+      if (cap && (dLat > cap.lat || dLon > cap.lon)) return;
+      halfLat = Math.max(halfLat, cap ? Math.min(dLat, cap.lat) : dLat);
+      halfLon = Math.max(halfLon, cap ? Math.min(dLon, cap.lon) : dLon);
+    });
+    halfLat *= 1.15;
+    halfLon *= 1.15;
+    bounds = L.latLngBounds(
+      [focus[0] - halfLat, focus[1] - halfLon],
+      [focus[0] + halfLat, focus[1] + halfLon]);
+  } else {
+    bounds = L.latLngBounds(
+      pts.map(p => L.latLng(p[0], p[1]))).pad(0.15);
+  }
   if (trackMap.getBoundsZoom) mapBaseZoom = trackMap.getBoundsZoom(bounds);
   trackMap.fitBounds(bounds, {animate: false});
   if (!trackMap.getBoundsZoom && trackMap.getZoom) {
@@ -1501,11 +1532,19 @@ function updateZoomButtons() {
   inn.disabled = trackView !== 'map' && tier >= LOD_TIERS.length - 1;
 }
 // Zoom buttons: in Map view they drive Leaflet (LOD follows the
-// zoom level); in Line view they step the diagram zoom, keeping
-// the scroll position proportional so the focus does not jump.
+// zoom level), centred on the subject (hub / tracked train) so
+// zooming in never pushes it off the edge — plain zoomIn centres
+// on the bounds centre, which for Milano was south-east of the
+// hub and shoved Milano off the top after two presses. In Line
+// view they step the diagram zoom, keeping the scroll position
+// proportional so the focus does not jump.
 function diagramZoomStep(delta) {
   if (trackView === 'map' && trackMap) {
-    if (delta > 0) trackMap.zoomIn(); else trackMap.zoomOut();
+    if (mapZoomFocus && validLatLon(mapZoomFocus) && trackMap.setView) {
+      trackMap.setView(mapZoomFocus, trackMap.getZoom() + delta,
+        {animate: false});
+    } else if (delta > 0) trackMap.zoomIn();
+    else trackMap.zoomOut();
     return;
   }
   const next = Math.max(-2, Math.min(2, diagramZoom + delta));
@@ -1531,6 +1570,20 @@ function diagramZoomStep(delta) {
 // never a refetch, never a re-fit.
 function onMapZoomEnd() {
   if (!trackMap) return;
+  // Pinch / Leaflet +/- zoom around the gesture or map centre;
+  // if that pushed the subject (hub / tracked train) out of
+  // view, bring it back. Only when it was visible at zoom
+  // start, so zooming after deliberately panning away to
+  // explore is never fought.
+  if (mapFocusVisibleAtZoomStart && mapZoomFocus
+      && validLatLon(mapZoomFocus) && trackMap.getBounds) {
+    try {
+      if (!trackMap.getBounds().contains(mapZoomFocus)) {
+        trackMap.panTo(mapZoomFocus, {animate: false});
+      }
+    } catch (e) { /* viewless map: nothing to correct */ }
+  }
+  mapFocusVisibleAtZoomStart = false;
   const zoom = trackMap.getZoom();
   if (mapBaseZoom == null) mapBaseZoom = zoom;
   const tier = Math.max(0, Math.min(LOD_TIERS.length - 1,
@@ -4637,15 +4690,43 @@ function trackLabel(country, serviceId) {
 // viewless state can never break a fit again.
 function ensureTrackMap() {
   if (trackMap) return trackMap;
-  trackMap = L.map('trackMap', {center: [48, 10], zoom: 5});
+  // Plain scroll-wheel must scroll the PAGE (scrolling down to
+  // the board zoomed the Paris map out to the world); ctrl/cmd+
+  // wheel zooms the map, as on the line diagram. Touch: one
+  // finger on the map pans it, pinch zooms; the map is never
+  // full-screen on a phone (CSS), so the page stays scrollable
+  // around it.
+  // zoomSnap 0.25: integer snap inflated a capped Milano fit
+  // (zoom 7 shows 8.8 degrees of longitude) far beyond the
+  // intended bounds; buttons still step a whole level.
+  trackMap = L.map('trackMap',
+    {center: [48, 10], zoom: 5, scrollWheelZoom: false,
+     zoomSnap: 0.25, zoomDelta: 1});
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 18,
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
   }).addTo(trackMap);
   trackLayerGroup = L.layerGroup().addTo(trackMap);
-  // Zoom drives level-of-detail (see onMapZoomEnd): pinch, wheel
-  // and Leaflet's own +/- all land here. No refetch on zoom.
+  // Zoom drives level-of-detail (see onMapZoomEnd): pinch,
+  // ctrl/cmd+wheel and Leaflet's own +/- all land here. No
+  // refetch on zoom.
   trackMap.on('zoomend', onMapZoomEnd);
+  trackMap.on('zoomstart', () => {
+    try {
+      mapFocusVisibleAtZoomStart = !!(mapZoomFocus
+        && validLatLon(mapZoomFocus)
+        && trackMap.getBounds().contains(mapZoomFocus));
+    } catch (e) { mapFocusVisibleAtZoomStart = false; }
+  });
+  let wheelZoomAt = 0;
+  trackMap.getContainer().addEventListener('wheel', e => {
+    if (!e.ctrlKey && !e.metaKey) return;  // plain wheel: page scroll
+    e.preventDefault();
+    const now = Date.now();
+    if (now - wheelZoomAt < 200) return;  // trackpad pinch: one step
+    wheelZoomAt = now;
+    diagramZoomStep(e.deltaY < 0 ? 1 : -1);
+  }, {passive: false});
   // A pan/pinch must not select the marker it ends on. Guarded:
   // getCenter() throws on a map with no view yet, and this
   // handler fires during fitBounds — it must never abort a fit.
@@ -4803,10 +4884,29 @@ function renderTrackMap(r, fit, others) {
   // Refreshes, view switches and dot clicks for the SAME route never
   // re-fit (trackRouteKey records the last fitted route), so the
   // user's pan/zoom is respected afterwards.
+  // Zoom subject: the tracked train's current position
+  // (origin before it has one).
+  const trackedPos = displayPosition(r);
+  const trainFocus = trackedPos && validLatLon([trackedPos.lat, trackedPos.lon])
+    ? [trackedPos.lat, trackedPos.lon]
+    : (r.stations && r.stations.length
+        ? [r.stations[0].lat, r.stations[0].lon] : null);
+  if (trainFocus && validLatLon(trainFocus)) mapZoomFocus = trainFocus;
   if (fitting) {
     const fitPts = poly.filter(validLatLon);
     if (fitPts.length) {
-      fitMapBounds(fitPts);
+      // Whole-route fit normally (Paris->Perpignan reads well);
+      // only a very long route caps the span around the train,
+      // so it stays visible at a usable zoom.
+      const lats = fitPts.map(p => p[0]);
+      const lons = fitPts.map(p => p[1]);
+      const spanLat = Math.max(...lats) - Math.min(...lats);
+      const spanLon = Math.max(...lons) - Math.min(...lons);
+      if ((spanLat > 6 || spanLon > 9) && trainFocus) {
+        fitMapBounds(fitPts, trainFocus, {lat: 3, lon: 4.5});
+      } else {
+        fitMapBounds(fitPts);
+      }
       trackRouteKey = routeKey;
       if (mapFitPendingKey === routeKey) mapFitPendingKey = null;
     }
@@ -4908,19 +5008,30 @@ function renderStationLinesMap(fit) {
   } else {
     clearLodHint();
   }
+  // Zoom subject: the hub.
+  const hubNode = graph.nodeById.get(graph.hubId);
+  const hubPt = hubNode && validLatLon([hubNode.lat, hubNode.lon])
+    ? [hubNode.lat, hubNode.lon] : null;
+  if (hubPt) mapZoomFocus = hubPt;
   if (fitting) {
     // Centre on the HUB, not the whole network: fitting every
     // representative route (Venezia -> Paris/München/Roma) left
     // the map over northern France with Venezia at the edge,
     // and one bad coordinate zoomed Zürich out to the world.
-    // Fit hub + stations within two graph hops; fall back to
-    // all valid points. Invalid/(0,0) points never reach bounds.
+    // Fit hub + stations within two graph hops, span capped
+    // around the hub (pruning compresses Milano->Paris to two
+    // hops, which fitted Barcelona->southern Italy); fall back
+    // to all valid points, still capped. Invalid/(0,0) points
+    // never reach bounds.
     let fitPts = graph.nodes
       .filter(n => n.dist <= 2 && validLatLon([n.lat, n.lon]))
       .map(n => [n.lat, n.lon]);
     if (fitPts.length < 2) fitPts = allPts.filter(validLatLon);
     if (fitPts.length) {
-      fitMapBounds(fitPts);
+      // Cap ~100km around the hub: Milano keeps Torino/Lugano,
+      // Paris keeps Rouen/Chartres; Venezia/Reims/Lyon run
+      // off-screen until zoom out.
+      fitMapBounds(fitPts, hubPt, {lat: 0.9, lon: 1.6});
       trackRouteKey = routeKey;
       if (mapFitPendingKey === routeKey) mapFitPendingKey = null;
     }
