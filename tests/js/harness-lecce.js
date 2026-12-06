@@ -26,6 +26,9 @@ const ROUTES = {
     S('Squinzano', 'S11140', 40.437, 18.045),
     S('Francavilla Fontana', 'S11130', 40.530, 17.585),
     S('Taranto', 'S11120', 40.470, 17.240)],
+  'Gallipoli': [HUB,
+    S('Zollino', 'S11155', 40.290, 18.250),
+    S('Gallipoli', 'S11165', 40.058, 17.988)],
   "Nardo' Centrale": [HUB,
     S('San Cesario', 'S11150', 40.310, 18.110),
     S("Nardo' Centrale", 'S11160', 40.180, 18.030)],
@@ -249,6 +252,46 @@ async function fetchStub(url) {
   check('spine train triangle on polyline',
     corridor.minDist < 0.05, 'dist=' + corridor.minDist
     + ' route=' + corridor.routeStations.join('>'));
+  // Lecce leftovers: Bari/Foggia labels adjacent to their dots,
+  // Gallipoli stub actually connects hub chain to endpoint,
+  // northern routes monotonic (no V backtrack).
+  const labelDist = name => {
+    const el = [...inner.querySelectorAll('.station-graph-label')]
+      .find(e => e.dataset.name === name);
+    const node = nodes[name];
+    if (!el || !node) return null;
+    const lx = parseFloat(el.style.left), ly = parseFloat(el.style.top);
+    const lw = parseFloat((el.style.width || '60').replace('calc(', ''));
+    return Math.hypot(lx + lw / 2 - node.x, ly + 8 - node.y);
+  };
+  ['Bari Centrale', 'Foggia'].forEach(name => {
+    const dist = labelDist(name);
+    console.log(name, 'label dist', dist);
+    check(name + ' label adjacent to dot (<=80px)',
+      dist != null && dist <= 80, 'dist=' + dist);
+  });
+  const edges = [...inner.querySelectorAll('.station-graph-edge')]
+    .map(e => [e.dataset.from, e.dataset.to]);
+  console.log('edges:', edges.map(e => e.join('-')).join(' | '));
+  check('Gallipoli node present', !!nodes['Gallipoli'],
+    names.join(','));
+  check('Gallipoli stub connects (edge touches Gallipoli)',
+    edges.some(([a, b]) => a === 'Gallipoli' || b === 'Gallipoli'),
+    JSON.stringify(edges));
+  const chainY = ['LECCE', 'Brindisi', 'Bari Centrale', 'Foggia',
+    'ROMA Termini'];
+  if (chainY.every(n => nodes[n])) {
+    check('northern Roma route monotonic north',
+      chainY.every((n, i) => i === 0
+        || nodes[n].y < nodes[chainY[i - 1]].y),
+      JSON.stringify(chainY.map(n => [n, nodes[n]])));
+    check('northern Roma route monotonic west',
+      chainY.every((n, i) => i === 0
+        || nodes[n].x < nodes[chainY[i - 1]].x),
+      JSON.stringify(chainY.map(n => [n, nodes[n]])));
+  } else {
+    check('northern Roma nodes present', false, names.join(','));
+  }
   summary('harness-lecce');
   process.exit(process.exitCode || 0);
 })().catch(e => { console.error(e); process.exitCode = 1; });

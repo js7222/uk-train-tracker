@@ -44,6 +44,26 @@ class TestStationDots(unittest.TestCase):
                    round(d["lon"], 3)) for d in self.dots]
         self.assertEqual(len(places), len(set(places)))
 
+    def test_gallipoli_and_ferry_ports_seeded(self):
+        # Gallipoli was unmapped (Lecce stub floated
+        # disconnected); Villa San Giovanni / Messina Marittima
+        # are the Messina traghetto ports. Sourced coords,
+        # Wikipedia station pages 6 Dec 2026.
+        by_name = {d["name"]: d for d in self.dots
+                   if d["country"] == "it"}
+        for name, lat, lon in [
+                ("Gallipoli", 40.0575, 17.98806),
+                ("Villa San Giovanni", 38.2166, 15.6344),
+                ("Messina Marittima", 38.18778, 15.56361)]:
+            self.assertIn(name, by_name)
+            self.assertAlmostEqual(by_name[name]["lat"], lat,
+                                   places=3)
+            self.assertAlmostEqual(by_name[name]["lon"], lon,
+                                   places=3)
+        self.assertEqual(
+            geo.geocode_station("Gallipoli", "it"),
+            (40.0575, 17.98806))
+
     def test_roma_viewport_has_neighbours(self):
         # Central Italy around Roma must show more than Ancona.
         near = [d for d in self.dots

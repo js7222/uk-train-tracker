@@ -133,6 +133,14 @@ SEED_BY_NAME: dict[str, dict[str, tuple[float, float]]] = {
         "malpensa aeroporto terminal 2": (45.6506, 8.7219),
         "malpensa aeroporto t2": (45.6506, 8.7219),
         "nettuno": (41.459, 12.660),
+        # Sourced station coords (Wikipedia station pages,
+        # 6 Dec 2026): Gallipoli was unmapped so its Lecce
+        # stub floated disconnected; Villa/Marittima are the
+        # Messina ferry ports.
+        "gallipoli": (40.0575, 17.98806),
+        "villa san giovanni": (38.2166, 15.6344),
+        "messina marittima": (38.18778, 15.56361),
+        "messina centrale": (38.18489, 15.56136),
         "ladispoli cerveteri": (41.951, 12.074),
         "ancona": (43.606, 13.497),
     },

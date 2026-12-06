@@ -5252,10 +5252,28 @@ function buildStationGraph(hub, lines, trains, maxNodes, tier) {
   };
   const seqs = routeInputs.map(input => ({...input, seq: seqFor(input.route)}));
   seqs.forEach(({route, seq, rep}) => {
-    seq.forEach(x => {
+    seq.forEach((x, i) => {
       x.node.dests = x.node.dests || new Set();
       x.node.dests.add(route.destination);
       x.node.dests.add(route.origin);
+      // Bend nodes: a degree-2 stop where the corridor turns
+      // (Foggia on Lecce->Roma, deviation 0.34deg from the
+      // Bari-Benevento chord) is a real waypoint — pruning it
+      // drew the northern V-bend straight Bari->Roma and its
+      // label floated with no dot (Lecce leftovers).
+      if (i > 0 && i < seq.length - 1) {
+        const a = seq[i - 1].station, b = x.station,
+          c = seq[i + 1].station;
+        if (a.lat != null && b.lat != null && c.lat != null) {
+          const dLat = c.lat - a.lat, dLon = c.lon - a.lon;
+          const len2 = dLat * dLat + dLon * dLon || 1e-9;
+          const t = ((b.lat - a.lat) * dLat
+            + (b.lon - a.lon) * dLon) / len2;
+          const dev = Math.hypot(b.lat - (a.lat + t * dLat),
+            b.lon - (a.lon + t * dLon));
+          x.node.bend = Math.max(x.node.bend || 0, dev);
+        }
+      }
     });
     if (rep && seq.length) {
       seq[0].node.endpoint = true;
@@ -5368,8 +5386,9 @@ function buildStationGraph(hub, lines, trains, maxNodes, tier) {
     if (t >= 4) return true;
     if (t === 3) return n.dist <= 3 || (n.traffic || 0) >= 4;
     // Spines only, plus corridor waypoints many destinations
-    // pass through (Firenze/Bologna on Roma north spine).
-    return n.dests && n.dests.size >= 4;
+    // pass through (Firenze/Bologna on Roma north spine) and
+    // bend nodes where the corridor turns (Foggia).
+    return (n.dests && n.dests.size >= 4) || (n.bend || 0) >= 0.18;
   };
   const kept = new Set([hubNode.id]);
   nodes.filter(n => !n.isHub && eligible(n))
@@ -5662,15 +5681,82 @@ const stationComputeInFlight = new Map();
 // intermediate hubs from the dots dataset: major stations near
 // the straight path, monotonic progress along it. Routed
 // calling points replace spines wholesale when they land.
+// Strait of Messina: trains cross on the ferry (sul
+// traghetto) Villa San Giovanni <-> Messina Marittima — the
+// ONE legitimate over-water segment. Rendered dashed and
+// labelled; everywhere else a water crossing is a bug
+// (Trieste gulf chord, James 14:40). Coords: Wikipedia
+// station pages (Villa San Giovanni 38.2166,15.6344;
+// Messina Marittima 38.18778,15.56361).
+const FERRY_VILLA = {name: 'Villa San Giovanni', code: '',
+  lat: 38.2166, lon: 15.6344, mapped: true, _waypoint: true,
+  _ferry: true};
+const FERRY_MARITTIMA = {name: 'Messina Marittima', code: '',
+  lat: 38.18778, lon: 15.56361, mapped: true, _waypoint: true,
+  _ferry: true};
+const FERRY_LABEL = 'traghetto / ferry';
+function ferrySide(lat, lon) {
+  if (lat == null || lon == null) return null;
+  if (lat > 37.9 && lat < 38.4 && lon >= 15.60 && lon < 15.80) {
+    return 'mainland';
+  }
+  if (lat > 38.0 && lat < 38.35 && lon > 15.40 && lon < 15.585) {
+    return 'sicily';
+  }
+  return null;
+}
+function isFerryCrossing(aLat, aLon, bLat, bLon) {
+  const a = ferrySide(aLat, aLon), b = ferrySide(bLat, bLon);
+  return !!a && !!b && a !== b;
+}
+function ferryWaypoints(fromLat, fromLon, toLat, toLon) {
+  if (!isFerryCrossing(fromLat, fromLon, toLat, toLon)) return [];
+  const ordered = ferrySide(fromLat, fromLon) === 'mainland'
+    ? [FERRY_VILLA, FERRY_MARITTIMA]
+    : [FERRY_MARITTIMA, FERRY_VILLA];
+  // Skip a ferry port the segment already starts/ends at.
+  return ordered.filter(w =>
+    Math.hypot(w.lat - fromLat, w.lon - fromLon) > 0.001
+    && Math.hypot(w.lat - toLat, w.lon - toLon) > 0.001);
+}
+// Score-greedy corridor pick: deviation from the chord plus
+// an importance penalty, small progress gap (see below).
+// Coastal intermediates are mostly imp 5 (Sistiana, Monfalcone,
+// Cervignano, Latisana, Portogruaro, San Dona) — the old
+// imp<=3 filter excluded every one and Trieste->Venezia
+// chorded the gulf via Gorizia (James 14:40). Deviation in the
+// score keeps branch stations (Gorizia) out.
+function pickCorridorCandidates(cands, len, maxPick) {
+  // Denser waypoints (James 14:50: straight lines, single kink
+  // at Monfalcone, chords across lagoon): accept best-scoring
+  // candidates first with a small progress gap, targeting
+  // ~25km segments — Trieste->Venezia gets Sistiana, Trieste
+  // Airport, Cervignano, Latisana, Portogruaro, San Dona
+  // instead of one kink. Score = deviation + importance
+  // penalty, so branch stations (Gorizia) lose to coastal
+  // stops on the real line.
+  const minT = len < 3 ? 0.05 : Math.max(0.02, 0.35 / len);
+  const byScore = cands.slice().sort((a, b) =>
+    (a.dist + (a.imp - 1) * 0.02)
+    - (b.dist + (b.imp - 1) * 0.02));
+  const picked = [];
+  byScore.forEach(x => {
+    if (picked.length >= maxPick) return;
+    if (picked.some(y => Math.abs(y.t - x.t) < minT)) return;
+    picked.push(x);
+  });
+  return picked.sort((a, b) => a.t - b.t);
+}
 function corridorWaypoints(country, from, to) {
-  if (!stationDotsData || !from || !to
-      || from.lat == null || to.lat == null) return [];
+  if (!from || !to || from.lat == null || to.lat == null) return [];
+  const ferry = ferryWaypoints(from.lat, from.lon, to.lat, to.lon);
+  if (!stationDotsData) return ferry;
   const dLat = to.lat - from.lat, dLon = to.lon - from.lon;
   const len2 = dLat * dLat + dLon * dLon;
-  if (len2 < 0.49) return [];  // <0.7deg: direct is fine
+  if (len2 < 0.09) return ferry;  // <0.3deg: direct is fine
   const len = Math.sqrt(len2);
   const cands = stationDotsData
-    .filter(d => d.country === country && dotImportance(d) <= 3)
+    .filter(d => d.country === country)
     .map(d => {
       const t = ((d.lat - from.lat) * dLat
         + (d.lon - from.lon) * dLon) / len2;
@@ -5679,23 +5765,21 @@ function corridorWaypoints(country, from, to) {
       return {t: t, dist: dist, imp: dotImportance(d), d: d};
     })
     .filter(x => x.t > 0.02 && x.t < 0.98
-      && x.dist < Math.max(0.32, 0.20 * len))
-    .sort((a, b) => a.t - b.t);
-  // Greedy monotonic pick, min progress gap, prefer majors when
-  // two candidates sit at nearly the same progress.
-  const picked = [];
-  const minGap = Math.min(0.16, 0.42 / len);
-  cands.forEach(x => {
-    const last = picked[picked.length - 1];
-    if (last && x.t - last.t < minGap) {
-      if (x.imp < last.imp) picked[picked.length - 1] = x;
-      return;
-    }
-    picked.push(x);
-  });
-  return picked.slice(0, 9).map(x => ({
-    name: x.d.name, code: x.d.code || '', lat: x.d.lat,
-    lon: x.d.lon, mapped: true, _waypoint: true}));
+      && x.dist < Math.max(0.34, 0.22 * len));
+  const picked = pickCorridorCandidates(cands, len, 14)
+    .map(x => ({name: x.d.name, code: x.d.code || '',
+      lat: x.d.lat, lon: x.d.lon, mapped: true,
+      _waypoint: true, _t: x.t}));
+  if (!ferry.length) return picked;
+  // Ferry ports in progress order among the other waypoints.
+  const withT = ferry.map(w => ({...w,
+    _t: ((w.lat - from.lat) * dLat + (w.lon - from.lon) * dLon)
+      / len2}));
+  return picked.concat(withT)
+    .filter((w, i, arr) => !arr.some((o, j) => j !== i
+      && Math.hypot(o.lat - w.lat, o.lon - w.lon) < 0.02
+      && o._ferry && !w._ferry))
+    .sort((a, b) => a._t - b._t);
 }
 function spineStations(country, hubStation, endStation, inbound) {
   const wps = corridorWaypoints(country, hubStation, endStation);
@@ -7122,10 +7206,26 @@ function spreadTrainPositions(trains, radiusDeg) {
     spread = true;
     const centre = idx.find(i => trains[i].isTracked);
     const ring = idx.filter(i => i !== centre);
+    const r = radiusDeg || 0.0022;
     ring.forEach((trainIdx, k) => {
+      const bearing = trains[trainIdx].bearingDeg;
+      if (bearing != null && isFinite(bearing)) {
+        // Spread ALONG the route axis (bearing = CSS deg from
+        // east), never a ring: at Trieste the ring put hub
+        // triangles SW in the sea (James 14:40). Offsets stay
+        // on the arriving/departing line, max r from true pos.
+        const rad = bearing * Math.PI / 180;
+        const off = ring.length > 1
+          ? (k - (ring.length - 1) / 2)
+            * (2 * r / Math.max(1, ring.length - 1))
+          : r;
+        positions[trainIdx] = [
+          trains[trainIdx].position.lat - Math.sin(rad) * off,
+          trains[trainIdx].position.lon + Math.cos(rad) * off];
+        return;
+      }
       const angle = (2 * Math.PI * k) / ring.length
         + (centre != null ? Math.PI / 4 : 0);
-      const r = radiusDeg || 0.0022;
       positions[trainIdx] = [
         trains[trainIdx].position.lat + r * Math.sin(angle),
         trains[trainIdx].position.lon + r * Math.cos(angle)];
@@ -7448,31 +7548,42 @@ function scheduleOtherStationDots() {
 // no hub lies on the corridor, the segment is approximate:
 // callers draw it faded/dashed rather than as a confident chord.
 function corridorHubPoints(p, q) {
-  if (!stationDotsData) return [];
+  const ferry = ferryWaypoints(p[0], p[1], q[0], q[1]);
+  if (!stationDotsData) return ferry.map(w => [w.lat, w.lon]);
   const dLat = q[0] - p[0], dLon = q[1] - p[1];
   const len2 = dLat * dLat + dLon * dLon;
-  if (len2 < 0.64) return [];  // < ~0.8deg: short enough as-is
-  return stationDotsData
-    .filter(d => dotImportance(d) <= 3)
+  // Short coastal segments bend too: Trieste->Monfalcone is
+  // 0.27deg and chorded the gulf; Sistiana sits 0.03deg off
+  // that chord on the real coastal line.
+  if (len2 < 0.04) return ferry.map(w => [w.lat, w.lon]);
+  const len = Math.sqrt(len2);
+  const cands = stationDotsData
     .map(d => {
       const t = ((d.lat - p[0]) * dLat + (d.lon - p[1]) * dLon) / len2;
       const projLat = p[0] + t * dLat, projLon = p[1] + t * dLon;
       const dist = Math.hypot(d.lat - projLat, d.lon - projLon);
-      return {t: t, dist: dist, pt: [d.lat, d.lon]};
+      return {t: t, dist: dist, imp: dotImportance(d), d: d};
     })
-    .filter(x => x.t > 0.12 && x.t < 0.88
-      && x.dist < Math.max(0.28, 0.18 * Math.sqrt(len2)))
+    .filter(x => x.t > 0.08 && x.t < 0.92
+      && x.dist < Math.min(0.28, Math.max(0.06, 0.18 * len)));
+  const picked = pickCorridorCandidates(cands, len, 10)
+    .map(x => ({pt: [x.d.lat, x.d.lon], t: x.t}));
+  ferry.forEach(w => picked.push({pt: [w.lat, w.lon],
+    t: ((w.lat - p[0]) * dLat + (w.lon - p[1]) * dLon) / len2}));
+  return picked
+    .filter((x, i, arr) => !arr.some((o, j) => j < i
+      && Math.hypot(o.pt[0] - x.pt[0], o.pt[1] - x.pt[1]) < 0.02))
     .sort((a, b) => a.t - b.t)
-    .filter((x, i, arr) => !i || x.t - arr[i - 1].t > 0.08)
-    .slice(0, 5)
     .map(x => x.pt);
 }
 function expandCorridor(pts) {
   // Returns {pts, approximate, segments}: pts with hub points
   // inserted on long segments; segments are per-leg
-  // {pts, approximate} so ONLY a genuinely approximate leg
-  // (long, no corridor hub) draws dashed — one such leg used
-  // to dash the whole Bologna->Torino line (James 12:21).
+  // {pts, approximate, ferry, label} so ONLY a genuinely
+  // approximate leg (long, no corridor hub) draws dashed —
+  // one such leg used to dash the whole Bologna->Torino line
+  // (James 12:21). The Messina ferry leg is dashed + labelled
+  // traghetto / ferry: over water is correct there.
   const out = [];
   const segments = [];
   let approximate = false;
@@ -7480,11 +7591,13 @@ function expandCorridor(pts) {
     if (i > 0) {
       const q = pts[i - 1];
       const hubs = corridorHubPoints(q, p);
-      const approx = !hubs.length
+      const ferry = isFerryCrossing(q[0], q[1], p[0], p[1]);
+      const approx = !ferry && !hubs.length
         && Math.hypot(p[0] - q[0], p[1] - q[1]) > 1.2;
       if (approx) approximate = true;
       segments.push({pts: [q].concat(hubs, [p]),
-        approximate: approx});
+        approximate: approx, ferry: ferry,
+        label: ferry ? FERRY_LABEL : null});
       if (hubs.length) out.push(...hubs);
     }
     out.push(p);
@@ -7492,16 +7605,28 @@ function expandCorridor(pts) {
   return {pts: out, approximate: approximate, segments: segments};
 }
 function drawRouteSegments(expanded, style, group) {
-  // Solid through stops/hubs; dashed only on approximate legs.
+  // Solid through stops/hubs; dashed only on approximate legs
+  // and the Messina ferry leg (labelled traghetto / ferry).
   (expanded.segments && expanded.segments.length
     ? expanded.segments
     : [{pts: expanded.pts, approximate: expanded.approximate}])
     .forEach(seg => {
       if (seg.pts.length < 2) return;
-      L.polyline(seg.pts, {...style,
-        ...(seg.approximate
-          ? {dashArray: '6 6', opacity: 0.7} : {})})
+      const line = L.polyline(seg.pts, {...style,
+        ...(seg.ferry
+          ? {dashArray: '2 7', opacity: 0.95,
+             className: 'ferry-segment'}
+          : seg.approximate
+            ? {dashArray: '6 6', opacity: 0.7} : {})})
         .addTo(group);
+      if (seg.ferry && line.bindTooltip) {
+        const mid = seg.pts[Math.floor(seg.pts.length / 2)];
+        line.bindTooltip(FERRY_LABEL,
+          {permanent: true, direction: 'center',
+           className: 'lod-label ferry-label',
+           interactive: false});
+        line._ferryMid = mid;
+      }
     });
 }
 function renderTrackMap(r, fit, others) {
@@ -7643,7 +7768,9 @@ function renderTrackMap(r, fit, others) {
     } catch (e) { return 0.1; }
   })();
   const spread = spreadTrainPositions(displayPos.map((p, i) =>
-    ({position: p || {lat: 0, lon: 0}, isTracked: trains[i].isTracked})),
+    ({position: p || {lat: 0, lon: 0}, isTracked: trains[i].isTracked,
+      bearingDeg: trainBearingDeg(trains[i].route,
+        (p && p.progress) || 0)})),
     mapSpanLat / 60);
   document.getElementById('trackSpreadNote').style.display = spread.spread ? 'block' : 'none';
   trains.forEach((t, i) => {
@@ -7816,12 +7943,24 @@ function renderStationLinesMap(fit) {
       clipped.push(seg[1]);
     }
     if (clipped.length < 2) return;
-    L.polyline(clipped, {color: e.color, weight: weight,
+    const ferry = isFerryCrossing(a.lat, a.lon, b.lat, b.lon)
+      || pts.some((pt, i) => i > 0
+        && isFerryCrossing(pts[i - 1][0], pts[i - 1][1],
+          pt[0], pt[1]));
+    const edgeLine = L.polyline(clipped, {color: e.color,
+      weight: weight,
       opacity: tier < 2 && e.count <= 1 ? 0.55 : 0.95,
-      className: 'station-graph-edge'})
-      .bindTooltip(a.name + ' — ' + b.name + ' · ' + e.count
-        + (e.count === 1 ? ' train' : ' trains'))
+      ...(ferry ? {dashArray: '2 7'} : {}),
+      className: 'station-graph-edge'
+        + (ferry ? ' ferry-segment' : '')})
+      .bindTooltip(ferry ? FERRY_LABEL
+        : a.name + ' — ' + b.name + ' · ' + e.count
+          + (e.count === 1 ? ' train' : ' trains'),
+        ferry ? {permanent: true, direction: 'center',
+          className: 'lod-label ferry-label', interactive: false}
+          : {})
       .addTo(trackLayerGroup);
+    if (ferry) edgeLine._ferry = true;
   });
   graph.nodes.forEach(n => {
     if (n.lat == null || n.lon == null) return;
@@ -7852,7 +7991,9 @@ function renderStationLinesMap(fit) {
     const spanLat = viewBounds
       ? viewBounds.getNorth() - viewBounds.getSouth() : 0.1;
     const spread = spreadTrainPositions(displayPos.map(
-      p => ({position: p || {lat: 0, lon: 0}})),
+      (p, i) => ({position: p || {lat: 0, lon: 0},
+        bearingDeg: trainBearingDeg(trains[i].route,
+          (p && p.progress) || 0)})),
       spanLat / 60);
     document.getElementById('trackSpreadNote').style.display =
       spread.spread ? 'block' : 'none';
@@ -8733,7 +8874,22 @@ function renderStationLinesLine() {
     el.dataset.from = a.name;
     el.dataset.to = b.name;
     el.dataset.count = String(e.count);
-    el.title = a.name + ' — ' + b.name + ' · ' + e.count
+    const ferry = isFerryCrossing(a.lat, a.lon, b.lat, b.lon);
+    if (ferry) {
+      // Messina traghetto: dashed + labelled, over water is
+      // correct here and only here.
+      el.dataset.ferry = 'true';
+      el.classList.add('ferry-segment');
+      el.style.background = 'repeating-linear-gradient(90deg, '
+        + e.color + ' 0 6px, transparent 6px 12px)';
+      const lab = addEl('station-graph-label ferry-label', {
+        left: ((pa.x + pb.x) / 2 - 52) + 'px',
+        top: ((pa.y + pb.y) / 2 - 20) + 'px',
+        width: '104px', height: '15px'}, FERRY_LABEL);
+      lab.dataset.labelKind = 'ferry';
+    }
+    el.title = (ferry ? FERRY_LABEL + ' · ' : '')
+      + a.name + ' — ' + b.name + ' · ' + e.count
       + (e.count === 1 ? ' train' : ' trains')
       + (e.routeLabels.length ? ' · ' + e.routeLabels.join(', ') : '');
   });
@@ -8783,8 +8939,9 @@ function renderStationLinesLine() {
   } else {
     clearLodHint();
   }
-  // Spread coincident triangles perpendicular to their segment
-  // so each stays visible and clickable.
+  // Spread coincident triangles ALONG their segment so each
+  // stays visible, clickable and on the line (perpendicular
+  // spread pushed hub triangles off-route).
   const groups = {};
   trainObjs.forEach((o, i) => {
     const key = Math.round(o.initial.x / 12) + ','
@@ -8800,8 +8957,8 @@ function renderStationLinesLine() {
       const rad = (o.initial.angleDeg || 0) * Math.PI / 180;
       const step = Math.min(12, 22 / Math.max(1, idx.length - 1));
       const off = (k - (idx.length - 1) / 2) * step;
-      o.spreadX = -Math.sin(rad) * off;
-      o.spreadY = Math.cos(rad) * off;
+      o.spreadX = Math.cos(rad) * off;
+      o.spreadY = Math.sin(rad) * off;
     });
   });
   document.getElementById('trackSpreadNote').style.display =
@@ -8838,7 +8995,8 @@ function renderStationLinesLine() {
     if (n.isHub || majorEndpoints.has(n.id)) return true;
     if (tier >= 4) return true;
     if (tier === 3) return n.degree !== 2 || n.endpoint;
-    if (tier === 2) return n.degree !== 2 && n.dist <= 2;
+    if (tier === 2) return (n.degree !== 2 && n.dist <= 2)
+      || (n.bend || 0) >= 0.18;
     return false;
   };
   const labelNodes = graph.nodes.filter(labelEligible)
