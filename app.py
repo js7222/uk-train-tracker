@@ -45,6 +45,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI, Query, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
 from src import darwin, europe, history, journey, route
@@ -56,6 +57,35 @@ WATCHLIST_FILE = DATA_DIR / "watchlist.json"
 
 app = FastAPI(title="uk-train-tracker",
               description="Live and historical UK train tracking (National Rail Darwin)")
+
+# The dashboard is one ~270KB HTML document (script inline) and
+# board/route JSON is tens of KB; on the end user's 4G that was a
+# visible wait on every cold load. Gzip cuts both by ~75-85%.
+app.add_middleware(GZipMiddleware, minimum_size=500)
+
+
+@app.middleware("http")
+async def _api_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    # Short HTTP caching for the read-only data endpoints, so a
+    # page reload or a second tab reuses what the browser already
+    # has instead of re-asking Render (which then serves its own
+    # stale-while-revalidate cache anyway — see src/cache.py).
+    # max-age is deliberately tiny: the page's own caches and
+    # 30s refresh keep data honest, payloads carry generated_at,
+    # and stale-while-revalidate lets the browser answer instantly
+    # while it revalidates behind the scenes. Errors, the
+    # watchlist and history are never HTTP-cached.
+    path = request.url.path
+    if (request.method == "GET" and response.status_code == 200
+            and "cache-control" not in response.headers
+            and (path.startswith("/api/europe/")
+                 or path in ("/api/stations", "/api/departures",
+                             "/api/arrivals", "/api/service",
+                             "/api/route", "/api/nearby"))):
+        response.headers["Cache-Control"] = (
+            "public, max-age=10, stale-while-revalidate=120")
+    return response
 
 POLL_INTERVAL_SECONDS = 300  # 5 minutes
 _lock = threading.Lock()
@@ -954,7 +984,68 @@ function cacheStore(map, key, value, cap) {
   map.delete(key);  // refresh insertion order (oldest first)
   map.set(key, {value: value, at: Date.now()});
   while (map.size > cap) map.delete(map.keys().next().value);
+  schedulePersistCache(map);
 }
+// Session persistence (upfront-caching rework, 6 Dec 2026): the
+// in-memory caches made revisits instant within a page load, but
+// a reload, a reopened tab or a shared link started cold and
+// the end user waited again. The newest entries of each cache
+// now persist to sessionStorage with their original timestamps,
+// so a reload renders the same stale-while-revalidate way a
+// revisit does: instantly, "Updating…" while fresh data swaps
+// in, generated_at honest. Anchor buckets are part of the keys,
+// so a persisted replay payload can never pose as live. Caps
+// keep well inside the ~5MB quota; any quota/parse failure just
+// means a cold start, never an error on screen.
+const PERSIST_MAX_AGE_MS = 30 * 60 * 1000;
+const persistRegistry = new Map();  // map -> {name, cap, timer}
+function registerPersistedCache(map, name, cap) {
+  persistRegistry.set(map, {name: name, cap: cap, timer: null});
+}
+function schedulePersistCache(map) {
+  const reg = persistRegistry.get(map);
+  if (!reg || reg.timer) return;
+  reg.timer = setTimeout(() => {
+    reg.timer = null;
+    persistCacheNow(map, reg);
+  }, 250);
+}
+function persistCacheNow(map, reg) {
+  try {
+    let entries = [...map.entries()].slice(-reg.cap);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        sessionStorage.setItem('ttCacheV1:' + reg.name,
+          JSON.stringify(entries));
+        return;
+      } catch (e) {
+        entries = entries.slice(Math.ceil(entries.length / 2));
+        if (!entries.length) return;
+      }
+    }
+  } catch (e) { /* storage unavailable: cold start next time */ }
+}
+function restorePersistedCaches() {
+  persistRegistry.forEach((reg, map) => {
+    try {
+      const raw = sessionStorage.getItem('ttCacheV1:' + reg.name);
+      if (!raw) return;
+      const entries = JSON.parse(raw);
+      if (!Array.isArray(entries)) return;
+      const cutoff = Date.now() - PERSIST_MAX_AGE_MS;
+      entries.forEach(pair => {
+        if (Array.isArray(pair) && typeof pair[0] === 'string'
+            && pair[1] && typeof pair[1].at === 'number'
+            && pair[1].at >= cutoff && !map.has(pair[0])) {
+          map.set(pair[0], pair[1]);
+        }
+      });
+    } catch (e) { /* corrupt/unavailable: ignore, fetch fresh */ }
+  });
+}
+registerPersistedCache(routeCache, 'route', 12);
+registerPersistedCache(nearbyCache, 'nearby', 8);
+registerPersistedCache(boardCache, 'board', 12);
 function coalescedFetch(key, doFetch) {
   const existing = inflightFetches.get(key);
   if (existing) return existing;
@@ -964,6 +1055,87 @@ function coalescedFetch(key, doFetch) {
   })();
   inflightFetches.set(key, p);
   return p;
+}
+// Prefetching (upfront-caching rework): fetch what the user is
+// about to click BEFORE the click — on hover/touchstart of a
+// search result or board row, and at idle for the most likely
+// next click (first search result, next departures). Prefetches
+// only fill the same caches a click would fill, coalesce with
+// the click's own fetch, are deduped, concurrency-capped, skip
+// anything already fresh, and fail silently. They never render
+// and never change the selection.
+const prefetchQueued = new Set();
+const prefetchPending = [];
+let prefetchActive = 0;
+function queuePrefetch(key, fn, idle) {
+  if (prefetchQueued.has(key)) return;
+  prefetchQueued.add(key);
+  const run = () => {
+    prefetchPending.push({key: key, fn: fn});
+    pumpPrefetch();
+  };
+  if (idle && window.requestIdleCallback) {
+    requestIdleCallback(run, {timeout: 3000});
+  } else if (idle) {
+    setTimeout(run, 400);
+  } else {
+    run();
+  }
+}
+function pumpPrefetch() {
+  while (prefetchActive < 2 && prefetchPending.length) {
+    if (document.hidden) return;  // resumed on visibilitychange
+    const job = prefetchPending.shift();
+    prefetchActive++;
+    Promise.resolve().then(job.fn).catch(() => {}).finally(() => {
+      prefetchActive--;
+      prefetchQueued.delete(job.key);
+      pumpPrefetch();
+    });
+  }
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) pumpPrefetch();
+});
+// Hover (desktop) or touchstart (phone, ~100-300ms before the
+// click lands) starts the fetch the click will need.
+function attachPrefetch(el, fn) {
+  if (!el) return;
+  let done = false;
+  const go = () => { if (!done) { done = true; fn(); } };
+  el.addEventListener('pointerenter', go);
+  el.addEventListener('mouseenter', go);
+  el.addEventListener('touchstart', go, {passive: true});
+  el.addEventListener('focus', go);
+}
+function prefetchRoute(country, serviceId, idle) {
+  if (!country || !serviceId) return;
+  const hit = cacheLookup(routeCache,
+    routeCacheKey(country, serviceId, replayAtParam()),
+    ROUTE_CACHE_TTL_MS);
+  if (hit && hit.fresh) return;
+  queuePrefetch('route:' + country + ':' + serviceKey(serviceId),
+    () => fetchRoute(country, serviceId, replayAtParam()), idle);
+}
+// Warm the server's nearby cache for a train about to be clicked
+// (hover/touch only — the fan-out is expensive, never idle). A
+// running train's click asks with no anchor, so this is the same
+// server key and the other-trains list lands instantly too.
+function prefetchNearby(country, serviceId) {
+  if (!country || !serviceId || replay) return;
+  queuePrefetch('nearby:' + country + ':' + serviceKey(serviceId),
+    () => api('/api/nearby?country=' + country
+      + '&serviceId=' + encodeURIComponent(serviceId), 45000), false);
+}
+function prefetchBoards(country, key, idle) {
+  if (!country || !key) return;
+  ['departure', 'arrival'].forEach(kind => {
+    const hit = cacheLookup(boardCache,
+      boardCacheKey(country, key, kind, 30), BOARD_CACHE_TTL_MS);
+    if (hit && hit.fresh) return;
+    queuePrefetch('board:' + country + ':' + key + ':' + kind,
+      () => fetchBoard(country, key, kind, 30), idle);
+  });
 }
 // The anchor is part of the route cache key, exactly as it is
 // for boards and nearby lists and on the server. An anchored
@@ -1106,16 +1278,68 @@ function countryFromStationKey(key) {
   if (/^[A-Z]{3}$/.test(key)) return 'uk';   // CRS
   return 'be';                               // iRail takes names
 }
-function trackTrain(a, b) {
+function trackTrain(a, b, hint) {
   // One step, everywhere: a train triangle on the map/line, a row in a
   // station panel, a nearby-list row — all track immediately.
   // Called as trackTrain(serviceId), or trackTrain(country,
-  // serviceId) from the older disabled panes.
+  // serviceId) from the older disabled panes. ``hint`` is what the
+  // clicked row already knew (uid, destination, time, delay) for
+  // the optimistic header while the route loads.
   const serviceId = b || a;
   const country = b ? a : countryFromServiceId(serviceId);
   noteSuccessfulSelection();
   showPane('track', document.getElementById('tab-track'));
-  startTracking(country, serviceId);
+  startTracking(country, serviceId, hint);
+}
+// Optimistic train header: the clicked board/nearby/search row
+// already knows the train's number, destination, time and delay,
+// so the click answers instantly with that instead of a blank
+// "Loading train…" while the route fetches. The full route
+// render replaces it wholesale; an error replaces it too.
+function renderOptimisticTrainHeader(hint) {
+  const info = document.getElementById('trackInfo');
+  info.innerHTML = '';
+  const h = document.createElement('h3');
+  const route = hint.origin && hint.destination
+    ? hint.origin + ' → ' + hint.destination
+    : hint.destination ? '→ ' + hint.destination
+    : hint.origin ? 'from ' + hint.origin : '';
+  h.textContent = ((hint.uid ? hint.uid + ' · ' : '') + route).trim()
+    || 'Train';
+  info.appendChild(h);
+  const p = document.createElement('p');
+  const bits = [];
+  if (hint.scheduled) {
+    bits.push((hint.kind === 'arrival' ? 'Arrives ' : 'Departs ')
+      + (hint.stationName ? hint.stationName + ' ' : '')
+      + hint.scheduled
+      + (hint.expected && hint.expected !== hint.scheduled
+        ? ' (expected ' + hint.expected + ')' : ''));
+  }
+  if (hint.platform) bits.push('Platform ' + hint.platform);
+  bits.push(hint.cancelled ? 'Cancelled' : delayLabel(hint.delay_minutes));
+  if (hint.operator) bits.push(hint.operator);
+  p.textContent = bits.join(' · ');
+  info.appendChild(p);
+  const note = document.createElement('p');
+  note.className = 'loading-note';
+  note.textContent = 'Loading route and stops…';
+  info.appendChild(note);
+}
+function hintFromRoute(r) {
+  return {uid: r.uid || '', origin: r.origin || '',
+    destination: r.destination || '', scheduled: r.scheduled || '',
+    expected: expectedTime(r), platform: '',
+    delay_minutes: r.delay_minutes, cancelled: !!r.cancelled,
+    operator: r.operator || '', kind: 'departure', stationName: ''};
+}
+function hintFromBoardService(s, kind, stationName) {
+  return {uid: s.uid || '', origin: s.origin || '',
+    destination: s.destination || '', scheduled: s.scheduled || '',
+    expected: expectedTime(s), platform: s.platform || '',
+    delay_minutes: s.delay_minutes, cancelled: !!s.cancelled,
+    operator: s.operator || '', kind: kind,
+    stationName: stationName || ''};
 }
 async function loadStatus() {
   try {
@@ -1355,6 +1579,29 @@ let stationLines = null;
 let stationLinesKey = null;
 let stationLinesSignature = null;
 let stationLinesSeq = 0;
+// Station graphs by station (upfront-caching rework): switching
+// away and back used to discard the graph and redraw routes
+// from scratch behind "Drawing the routes…". The last few
+// stations' graphs are retained; a revisit renders the retained
+// graph instantly and computeStationLines refreshes it behind
+// the boards if they changed. Bucketed live/replay-minute like
+// every other cache, so a live graph never poses as replay.
+const stationLinesByStation = new Map();
+function stationLinesBucket() {
+  return replay ? 'r' + Math.floor(replay.atMs / 60000) : 'live';
+}
+function restoreStationLines(country, key) {
+  const hit = stationLinesByStation.get(country + ':' + key);
+  if (hit && hit.bucket === stationLinesBucket()) {
+    stationLines = hit.lines;
+    stationLinesKey = country + ':' + key;
+    stationLinesSignature = hit.signature;
+  } else {
+    stationLines = null;
+    stationLinesKey = null;
+    stationLinesSignature = null;
+  }
+}
 // Replay state (item 6): null = live. Otherwise {atMs (epoch ms),
 // speed (1/5/15/60), playing, timer}. Positions are recomputed
 // client-side from the route's station timestamps + this clock,
@@ -1921,7 +2168,8 @@ async function openTrainFromStationToggle(station) {
     return;
   }
   startTracking(countryFromServiceId(upcoming[0].service_id),
-    upcoming[0].service_id);
+    upcoming[0].service_id,
+    hintFromBoardService(upcoming[0], 'departure', station.name));
 }
 // The two explicit views share one diagram. Train and station
 // selections are retained independently, so this toggle never
@@ -2012,7 +2260,7 @@ function clearTrackRender() {
   document.getElementById('trackFallback').style.display = 'none';
   clearLodHint();
 }
-function startTracking(countryArg, serviceIdArg) {
+function startTracking(countryArg, serviceIdArg, hint) {
   const serviceId = (serviceIdArg || '').trim();
   if (!serviceId) {
     trackMode = 'train';
@@ -2065,7 +2313,9 @@ function startTracking(countryArg, serviceIdArg) {
     clearStopsList();
     document.getElementById('nearbyList').innerHTML =
       '<p>Loading other trains…</p>';
-    document.getElementById('trackInfo').innerHTML = '<p>Loading train…</p>';
+    if (hint) renderOptimisticTrainHeader(hint);
+    else document.getElementById('trackInfo').innerHTML =
+      '<p>Loading train…</p>';
     // Stops placeholder in its own box, replaced when the route
     // lands; nearby fills independently with its label above.
     const stopsList = document.getElementById('stopsList');
@@ -2197,6 +2447,7 @@ const SEARCH_COUNTRY_TIMEOUT_MS = 4000;
 const SEARCH_SLOW_NOTE_MS = 2000;
 const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
 const stationSearchCache = new Map();
+registerPersistedCache(stationSearchCache, 'search', 24);
 function stationSearchNorm(v) {
   // Diacritic/apostrophe-insensitive, San/Santa/Santo/Sant folded
   // to "s" so "San Dona di Piave" ranks ViaggiaTreno's
@@ -2223,6 +2474,7 @@ function rankStationResults(list, q) {
 // onProgress(shown, pendingCountries, failedCountries) fires as
 // each country lands. Resolves {results, failed} when all settle
 // (or time out). `shown` only ever grows by appending.
+const stationSearchRefreshing = new Set();
 async function fetchStationSearchResults(q, onProgress) {
   const cacheKey = q.trim().toLowerCase();
   const hit = stationSearchCache.get(cacheKey);
@@ -2230,6 +2482,23 @@ async function fetchStationSearchResults(q, onProgress) {
     if (onProgress) onProgress(hit.results, [], hit.failed);
     return {results: hit.results, failed: hit.failed};
   }
+  if (hit && Date.now() - hit.at < PERSIST_MAX_AGE_MS) {
+    // Stale-while-revalidate: yesterday's answer for this query
+    // renders instantly (station lists barely change), the fresh
+    // fan-out updates the cache behind it for the next search.
+    if (onProgress) onProgress(hit.results, [], hit.failed);
+    if (!stationSearchRefreshing.has(cacheKey)) {
+      stationSearchRefreshing.add(cacheKey);
+      fetchStationSearchResultsUpstream(q, null)
+        .catch(() => {})
+        .finally(() => stationSearchRefreshing.delete(cacheKey));
+    }
+    return {results: hit.results, failed: hit.failed};
+  }
+  return fetchStationSearchResultsUpstream(q, onProgress);
+}
+async function fetchStationSearchResultsUpstream(q, onProgress) {
+  const cacheKey = q.trim().toLowerCase();
   const sources = [
     ['uk', '/api/stations?q=', s => ({name: s.stationName, code: s.crsCode})],
     ['it', '/api/europe/stations?country=it&q=', s => ({name: s.stationName, code: s.stationId})],
@@ -2266,6 +2535,7 @@ async function fetchStationSearchResults(q, onProgress) {
   if (shown.length || failed.length < sources.length) {
     stationSearchCache.set(cacheKey,
       {results: shown, failed: failed, at: Date.now()});
+    schedulePersistCache(stationSearchCache);
   }
   while (stationSearchCache.size > 24) {
     stationSearchCache.delete(stationSearchCache.keys().next().value);
@@ -2385,8 +2655,27 @@ async function trackUnifiedSearch() {
           trackPickStation(s.country, s.name, s.code);
         }
       });
+      // Prefetch what the click will need: the station boards,
+      // or the wide boards train-number search reads.
+      attachPrefetch(el, () => {
+        const key = stationKeyFor(s.country, s);
+        if (parsed.kind === 'train') {
+          queuePrefetch('wideboard:' + s.country + ':' + key, () =>
+            Promise.all([
+              fetchBoard(s.country, key, 'departure', 50, 30),
+              fetchBoard(s.country, key, 'arrival', 50, 30)]), false);
+        } else {
+          prefetchBoards(s.country, key, false);
+        }
+      });
       box.appendChild(el);
     });
+    // Idle: the first result is the most likely click.
+    if (results.length && parsed.kind === 'station') {
+      const first = results[0];
+      prefetchBoards(first.country, stationKeyFor(first.country, first),
+        true);
+    }
     if (pending.length && Date.now() - startedAt >= SEARCH_SLOW_NOTE_MS) {
       const note = document.createElement('div');
       note.className = 'search-status';
@@ -2511,9 +2800,20 @@ async function searchTrainNumber(number, station, seq) {
       el.querySelector('strong').textContent = s.uid || number;
       el.appendChild(document.createTextNode(where + ' · '
         + (s.cancelled ? 'Cancelled' : delayLabel(s.delay_minutes))));
-      el.addEventListener('click', () => trackTrain(s.service_id));
+      el.addEventListener('click', () => trackTrain(s.service_id, null,
+        hintFromBoardService(s, m.kind, station.name)));
+      attachPrefetch(el, () => {
+        prefetchRoute(countryFromServiceId(s.service_id), s.service_id,
+          false);
+        prefetchNearby(countryFromServiceId(s.service_id), s.service_id);
+      });
       box.appendChild(el);
     });
+    if (matches.length) {
+      const first = matches[0].service;
+      prefetchRoute(countryFromServiceId(first.service_id),
+        first.service_id, true);
+    }
     return true;
   };
   // Italy fallback: a train that ORIGINATED at this station has
@@ -2542,7 +2842,13 @@ async function searchTrainNumber(number, station, seq) {
         el.appendChild(document.createTextNode(
           (stop.scheduled || r.scheduled || '') + ' → ' + r.destination
           + ' · ' + delayLabel(r.delay_minutes)));
-        el.addEventListener('click', () => trackTrain(id));
+        el.addEventListener('click', () => trackTrain(id, null,
+          {uid: number, origin: r.origin, destination: r.destination,
+           scheduled: stop.scheduled || r.scheduled || '',
+           expected: stop.expected || '', platform: stop.platform || '',
+           delay_minutes: r.delay_minutes, cancelled: !!r.cancelled,
+           operator: r.operator || '', kind: 'departure',
+           stationName: station.name}));
         box.appendChild(el);
         return true;
       } catch (e) { /* not that day; try the next */ }
@@ -2571,7 +2877,14 @@ async function searchTrainNumber(number, station, seq) {
       el.appendChild(document.createTextNode(
         hit.scheduled + ' → ' + hit.destination + ' · '
         + delayLabel(hit.delay_minutes) + ' (via ÖBB)'));
-      el.addEventListener('click', () => trackTrain(hit.service_id));
+      el.addEventListener('click', () => trackTrain(hit.service_id, null,
+        hintFromBoardService(hit, 'departure', station.name)));
+      attachPrefetch(el, () => {
+        prefetchRoute(countryFromServiceId(hit.service_id),
+          hit.service_id, false);
+        prefetchNearby(countryFromServiceId(hit.service_id),
+          hit.service_id);
+      });
       box.appendChild(el);
       return true;
     } catch (e) { return false; }
@@ -3320,7 +3633,8 @@ function nearbyRow(o) {
   const reverse = o.direction === 'reverse';
   const match = (o.match === 'nearby' ? 'nearby' : 'same route')
     + (reverse ? ' · opposite direction' : '');
-  return '<div class="nearby-row" onclick="trackTrain(\\'' + o.service_id + '\\')">'
+  return '<div class="nearby-row" data-service-id="'
+    + String(o.service_id).replace(/"/g, '&quot;') + '">'
     + '<span class="nearby-train-icon train-marker train-triangle '
     + (reverse ? 'train-direction-left' : 'train-direction-right')
     + '" data-marker="train" data-direction="' + (reverse ? 'left' : 'right')
@@ -3340,6 +3654,24 @@ function renderNearbyList(others) {
     return;
   }
   box.innerHTML = others.map(o => nearbyRow(o)).join('');
+  const byId = {};
+  others.forEach(o => { byId[o.service_id] = o; });
+  box.querySelectorAll('.nearby-row').forEach(row => {
+    const o = byId[row.dataset.serviceId];
+    if (!o) return;
+    const country = o.country || countryFromServiceId(o.service_id);
+    row.addEventListener('click', () => trackTrain(o.service_id, null,
+      {uid: o.label || o.uid || '', origin: o.origin || '',
+       destination: o.destination || '', scheduled: o.scheduled || '',
+       expected: expectedTime(o), platform: '',
+       delay_minutes: o.delay_minutes, cancelled: !!o.cancelled,
+       operator: o.operator || '', kind: 'departure',
+       stationName: ''}));
+    attachPrefetch(row, () => {
+      prefetchRoute(country, o.service_id, false);
+      prefetchNearby(country, o.service_id);
+    });
+  });
 }
 // "Other trains nearby" failed to load: settle on this message with a
 // manual retry instead of letting the 30s refresh restart the load
@@ -3591,6 +3923,10 @@ function renderStopsList(r, clockMs, rebuild) {
     // Same as clicking the station's circle: Station view for
     // that station, train retained for the toggle back.
     row.addEventListener('click', () => showStationDetails(r.country, s));
+    attachPrefetch(row, () => prefetchBoards(
+      s.country && HASH_COUNTRIES.indexOf(s.country) >= 0
+        ? s.country : r.country,
+      stationKeyFor(s.country || r.country, s), false));
     table.appendChild(row);
   });
   list.innerHTML = '';
@@ -3681,7 +4017,7 @@ function maybeLoadNearby(myKey) {
   }
   loadNearby(myKey);
 }
-async function loadRoute(fit) {
+async function loadRoute(fit, force) {
   if (!trackCurrent) return;
   // If the user tracks a different train (or stops) while this fetch
   // is still in flight, this response is stale: discard it instead
@@ -3705,7 +4041,11 @@ async function loadRoute(fit) {
     || routeCacheAny(trackCurrent.country, trackCurrent.serviceId);
   if (cached) {
     renderLoadedRoute(cached.value, fit, myKey);
-    if (cached.fresh) return;
+    // Fresh cache normally means no fetch. The 30s refresh tick
+    // forces one anyway: the server answers from its own
+    // stale-while-revalidate cache instantly and refreshes
+    // behind it, so the page never drifts a full TTL behind.
+    if (cached.fresh && !force) return;
   }
   // Refreshing over a train already on screen: keep it visible,
   // say "Updating…" instead of blanking.
@@ -3822,6 +4162,14 @@ async function loadNearby(myKey, force) {
     applyNearby(cached.value.others, cached.value.note);
     return;
   }
+  // Stale-while-revalidate: a stale list (revisit, reload from
+  // sessionStorage) goes on screen now and refreshes behind
+  // "Updating…" instead of leaving the section on "Loading…".
+  const refreshingStale = !!(cached && !cached.fresh);
+  if (refreshingStale) {
+    applyNearby(cached.value.others, cached.value.note);
+    setUpdating(1);
+  }
   const seq = ++nearbySeq;
   nearbyInFlightKey = myKey;
   let myCtrl = null;
@@ -3868,6 +4216,7 @@ async function loadNearby(myKey, force) {
       renderNearbyUnavailable();
     }
   } finally {
+    if (refreshingStale) setUpdating(-1);
     // Only clear what is still ours: a newer load for another
     // train may have taken over while this one was settling.
     if (nearbyInFlightKey === myKey) nearbyInFlightKey = null;
@@ -4437,6 +4786,14 @@ async function computeStationLines(country, key, name, depsBoard, arrsBoard) {
   stationLines.graph = stationGraphForTier(LOD_DEFAULT_TIER).graph;
   stationLinesKey = myKey;
   stationLinesSignature = signature;
+  stationLinesByStation.delete(myKey);
+  stationLinesByStation.set(myKey,
+    {lines: stationLines, signature: signature,
+     bucket: stationLinesBucket()});
+  while (stationLinesByStation.size > 6) {
+    stationLinesByStation.delete(
+      stationLinesByStation.keys().next().value);
+  }
   setDiagramStatus('');
   renderTrackView(null, false, []);
 }
@@ -5191,7 +5548,8 @@ function renderTrackMap(r, fit, others) {
           : t.label + ' → ' + t.route.destination,
         tier >= 3 ? {permanent: true, direction: 'top',
           className: 'lod-label', interactive: false} : {})
-      .on('click', guardedMarkerClick(() => trackTrain(t.route.service_id)))
+      .on('click', guardedMarkerClick(() => trackTrain(t.route.service_id, null,
+        hintFromRoute(t.route))))
       .addTo(trackLayerGroup);
     trackMapTrainMarkers.push({marker: marker, route: t.route,
       isTracked: t.isTracked,
@@ -5322,7 +5680,8 @@ function renderStationLinesMap(fit) {
             : t.label + ' → ' + t.route.destination,
           tier >= 3 ? {permanent: true, direction: 'top',
             className: 'lod-label', interactive: false} : {})
-        .on('click', guardedMarkerClick(() => trackTrain(t.route.service_id)))
+        .on('click', guardedMarkerClick(() => trackTrain(t.route.service_id, null,
+        hintFromRoute(t.route))))
         .addTo(trackLayerGroup);
       trackMapTrainMarkers.push({marker: marker, route: t.route,
         isTracked: false,
@@ -5891,7 +6250,8 @@ function renderLineView(r, others) {
     dot.title = t.label + ' → ' + t.route.destination;
     dot.dataset.serviceId = t.route.service_id;
     dot.dataset.kind = t.kind;
-    addDotClick(dot, () => trackTrain(t.route.service_id));
+    addDotClick(dot, () => trackTrain(t.route.service_id, null,
+        hintFromRoute(t.route)));
     const lab = addEl('line-train-label', {
       left: clampLabelLeft(p.x + p.labelDx, t.labelWidth, width) + 'px',
       top: (p.y + p.labelDy) + 'px',
@@ -6187,7 +6547,8 @@ function renderStationLinesLine() {
     dot.title = o.label + ' → ' + o.route.destination;
     dot.dataset.serviceId = o.route.service_id;
     dot.dataset.kind = o.train.kind;
-    addDotClick(dot, () => trackTrain(o.route.service_id));
+    addDotClick(dot, () => trackTrain(o.route.service_id, null,
+        hintFromRoute(o.route)));
     const lab = addEl('line-train-label', {
       left: clampLabelLeft(p.x + p.labelDx, o.labelWidth, W) + 'px',
       top: (p.y + p.labelDy) + 'px',
@@ -6247,7 +6608,9 @@ function boardRowHtml(country, s, kind) {
   // expected and status stack in Time; the operator sits under
   // the destination/origin instead of taking a column of its own.
   // Nothing is dropped, and the whole row remains the click target.
-  return '<tr class="detail-row" onclick="trackTrain(\\'' + s.service_id + '\\')">'
+  return '<tr class="detail-row" data-service-id="'
+    + String(s.service_id).replace(/"/g, '&quot;')
+    + '" data-kind="' + kind + '">'
     + '<td><strong>' + (s.uid || '—') + '</strong></td>'
     + '<td>' + s.scheduled
     + (dateLabel ? '<span class="board-sub board-date">'
@@ -6313,6 +6676,37 @@ function renderStationTables() {
     btn.addEventListener('click',
       () => showStationDetails(state.country, state.key, state.name, true));
   });
+  // Board rows: click tracks with an optimistic header from the
+  // row's own data; hover/touch prefetches the route (and warms
+  // the server nearby cache) so the click itself is instant.
+  const byId = {};
+  [state.deps, state.arrs].forEach(b => {
+    (b && b.services || []).forEach(svc => {
+      byId[svc.service_id] = svc;
+    });
+  });
+  document.querySelectorAll(
+    '#stationDepartures .detail-row, #stationArrivals .detail-row'
+  ).forEach(row => {
+    const svc = byId[row.dataset.serviceId];
+    if (!svc) return;
+    const kind = row.dataset.kind || 'departure';
+    const country = countryFromServiceId(svc.service_id) || state.country;
+    row.addEventListener('click', () => trackTrain(svc.service_id, null,
+      hintFromBoardService(svc, kind, state.titleName || state.name)));
+    attachPrefetch(row, () => {
+      prefetchRoute(country, svc.service_id, false);
+      prefetchNearby(country, svc.service_id);
+    });
+  });
+  // Idle: the next few departures are the most likely clicks.
+  // (The station graph already fetches most of these routes;
+  // prefetch dedupes/coalesces with it.)
+  const upcoming = ((state.deps && state.deps.services) || [])
+    .filter(svc => svc.service_id && !svc.cancelled).slice(0, 3);
+  upcoming.forEach(svc => prefetchRoute(
+    countryFromServiceId(svc.service_id) || state.country,
+    svc.service_id, true));
 }
 function setStationBoardFilter(kind, value) {
   if (kind === 'departure') stationToFilter = value;
@@ -6467,9 +6861,7 @@ async function showStationDetails(country, station, nameArg, force) {
     mapFitPendingKey = 'station:' + country + ':' + key;
     stationToFilter = '';
     stationFromFilter = '';
-    stationLines = null;
-    stationLinesKey = null;
-    stationLinesSignature = null;
+    restoreStationLines(country, key);
     stationLinesSeq++;
     stationBoardState = null;
   }
@@ -6653,9 +7045,7 @@ function setRetainedStation(country, key) {
   if (changed) {
     stationToFilter = '';
     stationFromFilter = '';
-    stationLines = null;
-    stationLinesKey = null;
-    stationLinesSignature = null;
+    restoreStationLines(country, key);
     stationLinesSeq++;
     stationBoardState = null;
   }
@@ -6863,6 +7253,7 @@ document.getElementById('histDate').value = new Date().toISOString().slice(0, 10
 })();
 updateZoomButtons();
 maybeShowTrackHint();
+restorePersistedCaches();
 restoreFromHash();
 updateReplayControls();
 // One-second clock for the live thumb/readout and the advancing
@@ -6879,10 +7270,10 @@ refreshTimer = setInterval(() => {
         && document.getElementById('pane-' + c).classList.contains('active')) countryLoadBoard(c);
   }
   if (!replay && document.getElementById('pane-track').classList.contains('active')) {
-    if (trackMode === 'train' && trackCurrent) loadRoute(false);
+    if (trackMode === 'train' && trackCurrent) loadRoute(false, true);
     else if (trackMode === 'station' && trackSelected) {
       showStationDetails(trackSelected.country, trackSelected.key,
-        trackSelected.name);
+        trackSelected.name, true);
     }
   }
 }, 30000);

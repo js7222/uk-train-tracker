@@ -292,6 +292,40 @@ search placeholder teaches by example ("Station or train
 number — e.g. Treviso or RJ 84") with a one-line dismissible
 hint under the box that retires after the first selection.
 
+**Upfront caching / performance** (rework 6 Dec 2026, after the
+end user reported clicking and waiting). Server caches
+(`src/cache.py`, used by every provider + route/nearby) are
+stale-while-revalidate: fresh hits return at once, hits just
+before expiry refresh in the background (refresh-ahead), stale
+hits (soft TTL passed, within a hard cap of soft + 4x soft)
+return instantly and refresh behind the scenes — only a cold
+miss ever waits for the upstream. Background refreshes are
+coalesced per key, concurrency-capped globally (4) and backed
+off 30s after a failure, which keeps serving stale instead of
+erroring; this protects the rate-limited ViaggiaTreno IP.
+Anchor/replay keys are distinct entries throughout, so stale
+can never cross between live and replay. Responses are gzipped
+(dashboard 310KB -> 89KB) and data endpoints carry
+`Cache-Control: public, max-age=10, stale-while-revalidate=120`.
+Client caches (route/nearby/board/search) persist their newest
+entries to `sessionStorage` with original timestamps, so a
+reload renders stale-while-revalidate like a revisit instead of
+starting cold; station graphs are retained per station (last 6)
+so switching back redraws instantly. Prefetching fills those
+caches before the click: hover/touchstart on search results,
+board rows, nearby rows and stop rows fetches the route/boards
+(and warms the server nearby cache); at idle the first search
+result, first train-number match and next three departures are
+prefetched. Board/nearby/search clicks render an optimistic
+header (number, destination, time, platform, delay) from the
+row's own data while the route loads. The 30s refresh tick
+forces revalidation over the cached render — the server answers
+from its SWR cache instantly — so data never drifts a full TTL
+behind. What still waits: a truly cold first visit (Render free
+spin-down ~50s, see below), the first-ever station graph for a
+station (route fan-out), and the first nearby list for a train
+nobody has opened recently.
+
 **Zoom level-of-detail.** Zooming in shows more trains, zooming
 out fewer — always the most relevant first. Five detail tiers
 (0 furthest out … 4 closest in); tier 2 is the default and
