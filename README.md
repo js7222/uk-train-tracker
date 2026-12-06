@@ -336,13 +336,36 @@ filters what is already on hand — no refetch on zoom. A
 "Showing X of Y trains — zoom in for more" hint appears when
 detail is hidden.
 
-| Tier | Other trains | Branch lines | Station trains | Station routes | Diagram scale |
+| Tier | Other trains* | Branch lines | Station trains | Station routes | Diagram scale |
 |---|---|---|---|---|---|
 | 0 | 2 | 1 | 4 | 3 | 0.72× |
 | 1 | 4 | 3 | 7 | 5 | 0.86× |
 | 2 (default) | 8 | 5 | 12 | 6 | 1× |
 | 3 | 12 | 6 | 18 | 8 | 1.35× |
 | 4 | 12 | 8 | 18 | 8 | 1.8× |
+
+\* Partial/no-share others only: same-route trains (both
+directions) are never LOD-filtered — every one fetched is drawn
+on the main line/route at every tier, above branch trains,
+spread apart when coincident with the tracked/another triangle,
+and faded at the terminus before departure (3876
+Venezia→Trieste showed branch trains but not its same-route
+line-mates, fixed 6 Dec 2026). The "Showing X of Y" hint counts
+same-route trains in both numbers. Empty branches are hidden:
+a partial train still on the shared stretch keeps its triangle
+on the main line, but its branch line/labels draw only when
+the train is on the diverging stretch (or tier 3+); branch
+station labels at the default tier are only near the branch
+train/join/endpoint, full set at tier 3+, and any label that
+would collide with a main/route/branch label is suppressed
+(James: 3876 line view cluttered with empty branches and
+stacked station names). Branch connectors are elbows (vertical
+from the join station, then horizontal into the lane), never
+long diagonals; branches are placed in join-position order on
+the side/lane with zero crossings where one exists (connector
+vs other segments, segment overlap, segment vs earlier
+connectors), least-crossing otherwise (James: "I don't like
+the lines crossing over each other").
 
 Relevance ranking (shared by map, line and station graph):
 tracked train/hub always; same-route over partial-share over
