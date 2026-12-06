@@ -281,7 +281,12 @@ the current route/station fitted at (fit = tier 2, each step
 in/out moves one tier). Line/graph zoom uses the −/+ buttons
 (thumb-sized, beside the toggles; in Map view they drive
 Leaflet), ctrl/cmd+wheel, or pinch; the diagram scales and
-scrolls, keeping its scroll focus.
+scrolls, keeping its scroll focus. The Leaflet map is created
+with a placeholder view and its gesture handlers are guarded:
+a viewless map throws in `getCenter()` during the first
+`fitBounds`, which once left a permanently blank grey map with
+dead zoom buttons (fixed 6 Dec 2026, harness-map regression
+with real Leaflet).
 
 **View/mode stickiness + re-centring.** Map/Line and
 Train/Station change only on explicit user action (toggle,

@@ -4626,10 +4626,18 @@ function trackLabel(country, serviceId) {
   return serviceId;
 }
 // Create the Leaflet map once; shared by the tracked-train view
-// and the station graph.
+// and the station graph. It MUST start with a view: a viewless
+// Leaflet map throws inside getCenter() (pixel origin unset), and
+// the gesture handler below runs on the movestart of the very
+// first fitBounds — before Leaflet has applied that fit — so the
+// throw aborted the fit and left a permanently blank grey map
+// (no tiles, no markers, zoom buttons dead; live bug 6 Dec 2026,
+// Milano/Venezia/Paris). The placeholder view is replaced by the
+// first fit in the same render; handlers are also guarded so a
+// viewless state can never break a fit again.
 function ensureTrackMap() {
   if (trackMap) return trackMap;
-  trackMap = L.map('trackMap');
+  trackMap = L.map('trackMap', {center: [48, 10], zoom: 5});
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 18,
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
@@ -4638,14 +4646,22 @@ function ensureTrackMap() {
   // Zoom drives level-of-detail (see onMapZoomEnd): pinch, wheel
   // and Leaflet's own +/- all land here. No refetch on zoom.
   trackMap.on('zoomend', onMapZoomEnd);
-  // A pan/pinch must not select the marker it ends on.
+  // A pan/pinch must not select the marker it ends on. Guarded:
+  // getCenter() throws on a map with no view yet, and this
+  // handler fires during fitBounds — it must never abort a fit.
   let gestureStart = null;
+  const safeCenter = () => {
+    try { return trackMap.getCenter(); } catch (e) { return null; }
+  };
   trackMap.on('movestart', () => {
-    gestureStart = {center: trackMap.getCenter(), zoom: trackMap.getZoom()};
+    const center = safeCenter();
+    gestureStart = center
+      ? {center: center, zoom: trackMap.getZoom()} : null;
   });
   trackMap.on('moveend', () => {
     if (!gestureStart) return;
-    const c = trackMap.getCenter();
+    const c = safeCenter();
+    if (!c) { gestureStart = null; return; }
     const movedPx = trackMap.latLngToContainerPoint
       ? trackMap.latLngToContainerPoint(gestureStart.center)
           .distanceTo(trackMap.latLngToContainerPoint(c))
