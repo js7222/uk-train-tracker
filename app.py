@@ -5721,7 +5721,17 @@ function ferrySide(lat, lon) {
 }
 function isFerryCrossing(aLat, aLon, bLat, bLon) {
   const a = ferrySide(aLat, aLon), b = ferrySide(bLat, bLon);
-  return !!a && !!b && a !== b;
+  if (!a || !b || a === b) return false;
+  // Only the short strait hop itself is the ferry. Any longer
+  // mainland<->Sicily-side segment (Reggio->Ali Terme 21km,
+  // Reggio->Taormina) was classified ferry, exempted from
+  // the sea guard and dashed whole across the water — the
+  // SW-of-Reggio line (live 6 Dec 2026). Those must corridor-
+  // expand via Villa/Marittima or be suppressed.
+  const midLat = (aLat + bLat) / 2, midLon = (aLon + bLon) / 2;
+  return segKm([aLat, aLon], [bLat, bLon]) <= 15
+    && midLat > 38.05 && midLat < 38.28
+    && midLon > 15.52 && midLon < 15.68;
 }
 // Broad strait side: Sicily island vs mainland Italy. A route
 // Reggio->Palermo crosses the strait even though Palermo is
@@ -7706,15 +7716,24 @@ function segmentCrossesSea(a, b) {
   return false;
 }
 // Split a polyline into drawable runs, dropping any subsegment
-// that is a long (>40km) sea chord. Returns array of runs.
-function guardRuns(pts) {
+// that is a long (>40km) sea chord. Approximate subsegments
+// get a stricter bound: a >15km uncertain leg crossing a sea
+// box is suppressed outright — that was the SW-of-Reggio line
+// (Reggio->Ali Terme/Letojanni, 21-38km, under the old 40km
+// guard, dashed across the strait; live 6 Dec 2026). If
+// corridor expansion found coastal waypoints the leg is not
+// approximate and draws solid through them instead.
+// Returns array of runs.
+function guardRuns(pts, approximate) {
   const runs = [];
   let run = [];
   const flush = () => { if (run.length >= 2) runs.push(run); run = []; };
   (pts || []).forEach((pt, i) => {
     if (i > 0) {
       const prev = pts[i - 1];
-      if (segKm(prev, pt) > 40 && segmentCrossesSea(prev, pt)) {
+      const km = segKm(prev, pt);
+      if (segmentCrossesSea(prev, pt)
+          && (km > 40 || (approximate && km > 15))) {
         flush();
         run = [pt];
         return;
@@ -7872,33 +7891,54 @@ function corridorHubPoints(p, q) {
 }
 function expandCorridor(pts) {
   // Returns {pts, approximate, segments}: pts with hub points
-  // inserted on long segments; segments are per-leg
-  // {pts, approximate, ferry, label} so ONLY a genuinely
-  // approximate leg (long, no corridor hub) draws dashed —
-  // one such leg used to dash the whole Bologna->Torino line
-  // (James 12:21). The Messina ferry leg is dashed + labelled
-  // traghetto / ferry: over water is correct there.
+  // inserted on long segments; segments are per-leaf-leg
+  // {pts, approximate, ferry, label}. Expansion is RECURSIVE:
+  // hub->endpoint sublegs re-expand through their own coastal
+  // waypoints (Reggio->Palermo left a 54km subleg, Reggio->
+  // Soverato 37km, drawn as one chord). A leaf is approximate
+  // only when no corridor hub exists for it at all; styling
+  // is decided per subsegment in drawRouteSegments, never
+  // for a whole multi-point segment — seg-level approximate
+  // dashed every subsegment of every other train's route and
+  // fanned pale dashed chords across the strait/Ionian from
+  // Reggio (live 6 Dec 2026). The Messina ferry subsegment
+  // is dashed + labelled traghetto / ferry.
   const out = [];
   const segments = [];
   let approximate = false;
+  const expandLeg = (q, p, depth) => {
+    // Recursive subleg expansion only for long sublegs: short
+    // ones are already stop-to-stop geometry, and re-expanding
+    // them invented detours (Vibo Marina->Briatico->Vibo
+    // Marina loop). Reject hub sets that detour wildly.
+    const parentKm = segKm(q, p);
+    let hubs = depth < 3 && (depth === 0 || parentKm > 25)
+      ? corridorHubPoints(q, p) : [];
+    if (hubs.length) {
+      const seqKm = [q].concat(hubs, [p]).reduce((acc, pt, j, arr) =>
+        j ? acc + segKm(arr[j - 1], pt) : acc, 0);
+      if (seqKm > parentKm * 1.45 + 5) hubs = [];
+    }
+    if (hubs.length) {
+      const seq = [q].concat(hubs, [p]);
+      const leaves = [];
+      for (let j = 1; j < seq.length; j++) {
+        leaves.push(...expandLeg(seq[j - 1], seq[j], depth + 1));
+      }
+      return leaves;
+    }
+    const ferry = isFerryCrossing(q[0], q[1], p[0], p[1]);
+    const km = segKm(q, p);
+    const approx = !ferry && km > 15 && km <= 40;
+    if (approx) approximate = true;
+    return [{pts: [q, p], approximate: approx, ferry: ferry,
+      label: ferry ? FERRY_LABEL : null}];
+  };
   (pts || []).forEach((p, i) => {
     if (i > 0) {
-      const q = pts[i - 1];
-      const hubs = corridorHubPoints(q, p);
-      const seq = [q].concat(hubs, [p]);
-      const ferry = seq.some((pt, j) => j > 0
-        && isFerryCrossing(seq[j - 1][0], seq[j - 1][1],
-          pt[0], pt[1]));
-      // Dashed approximate only for short uncertain legs;
-      // a long unexpandable leg is never a dashed chord
-      // (guardRuns suppresses it if it crosses sea).
-      const approx = !ferry && !hubs.length
-        && segKm(q, p) > 15 && segKm(q, p) <= 40;
-      if (approx) approximate = true;
-      segments.push({pts: [q].concat(hubs, [p]),
-        approximate: approx, ferry: ferry,
-        label: ferry ? FERRY_LABEL : null});
-      if (hubs.length) out.push(...hubs);
+      const leaves = expandLeg(pts[i - 1], p, 0);
+      segments.push(...leaves);
+      leaves.forEach(leaf => out.push(...leaf.pts.slice(0, -1)));
     }
     out.push(p);
   });
@@ -7929,38 +7969,48 @@ function addFerryLabel(group) {
   if (el) el.dataset.labelKind = 'ferry';
 }
 function drawRouteSegments(expanded, style, group) {
-  // Solid through stops/hubs; dashed only on approximate legs
-  // and the Messina ferry subsegment (labelled traghetto /
-  // ferry) — not the whole Reggio->Palermo route.
+  // Styling is PER SUBSEGMENT, never per segment: the old
+  // seg.approximate flag dashed every subsegment of the leg,
+  // and with many other trains drawn that fanned pale dashed
+  // chords across the strait and down the Ionian from Reggio
+  // (live 6 Dec 2026). Now: ferry subsegment dashed +
+  // labelled traghetto; approximate dashed only where the
+  // subsegment itself is genuinely uncertain AND short
+  // (<=18km, no corridor hub, not crossing sea); everything
+  // else solid through stops/coastal waypoints. Long sea
+  // approximate subsegments are suppressed by guardRuns.
   (expanded.segments && expanded.segments.length
     ? expanded.segments
     : [{pts: expanded.pts, approximate: expanded.approximate}])
     .forEach(seg => {
       if (seg.pts.length < 2) return;
-      // Universal guard: long sea chords suppressed, whatever
-      // the source (main route, branch, spine pseudo-route).
-      guardRuns(seg.pts).forEach(guarded => {
-      let run = [guarded[0]], runFerry = null;
+      guardRuns(seg.pts, seg.approximate).forEach(guarded => {
+      let run = [guarded[0]], runKind = null;
       const flush = () => {
         if (run.length < 2) return;
         L.polyline(run, {...style,
-          ...(runFerry
+          ...(runKind === 'ferry'
             ? {dashArray: '2 7', opacity: 0.95,
                className: 'ferry-segment'}
-            : seg.approximate
-              ? {dashArray: '6 6', opacity: 0.7} : {})})
+            : runKind === 'approx'
+              ? {dashArray: '6 6', opacity: 0.7,
+                 className: 'approx-segment'} : {})})
           .addTo(group);
-        if (runFerry) addFerryLabel(group);
+        if (runKind === 'ferry') addFerryLabel(group);
       };
       for (let i = 1; i < guarded.length; i++) {
-        const ferry = isFerryCrossing(guarded[i - 1][0],
-          guarded[i - 1][1], guarded[i][0], guarded[i][1]);
-        if (runFerry !== null && ferry !== runFerry) {
+        const a = guarded[i - 1], b = guarded[i];
+        const kind = isFerryCrossing(a[0], a[1], b[0], b[1])
+          ? 'ferry'
+          : seg.approximate && segKm(a, b) <= 18
+              && !segmentCrossesSea(a, b)
+            ? 'approx' : 'solid';
+        if (runKind !== null && kind !== runKind) {
           flush();
-          run = [guarded[i - 1]];
+          run = [a];
         }
-        runFerry = ferry;
-        run.push(guarded[i]);
+        runKind = kind;
+        run.push(b);
       }
       flush();
       });

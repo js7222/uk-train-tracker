@@ -76,7 +76,68 @@ async function fetchStub(url) {
       [38.18778, 15.56361], [38.18489, 15.56136]]);
     const approx = expandCorridor([[38.10381, 15.63594],
       [38.82181, 16.613]]);
-    return {lines: lines, chain: chain,
+    // drawRouteSegments path (train-view main + other-train
+    // branches): enumerate EVERY dashed subsegment drawn for
+    // the real payload routes plus hub->endpoint branches to
+    // Sicily/Ionian destinations. Seg-level approximate used
+    // to dash whole legs across many trains = pale fan across
+    // the strait + SW sea line (live 6 Dec 2026).
+    const branchSegs = [];
+    const auditDraw = (label, pts) => {
+      const g = L.layerGroup();
+      drawRouteSegments(expandCorridor(pts),
+        {color: '#00f', weight: 3}, g);
+      g.eachLayer(l => {
+        if (!l.getLatLngs) return;
+        const pp = l.getLatLngs().flat(Infinity)
+          .filter(p => p && p.lat != null)
+          .map(p => [p.lat, p.lng]);
+        for (let i = 1; i < pp.length; i++) {
+          branchSegs.push({label: label,
+            from: pp[i - 1], to: pp[i],
+            km: segKm(pp[i - 1], pp[i]),
+            dash: (l.options && l.options.dashArray) || null,
+            sea: segmentCrossesSea(pp[i - 1], pp[i]),
+            ferry: isFerryCrossing(pp[i - 1][0], pp[i - 1][1],
+              pp[i][0], pp[i][1])});
+        }
+      });
+    };
+    stationLines.lines.forEach(l => auditDraw(
+      'route ' + l.route.service_id,
+      filledStationPoints(l.route.stations, 'it')));
+    const reggio = [38.10381, 15.63594];
+    ['Messina Centrale', 'Taormina Giardini', 'Catania Centrale',
+     'Palermo Centrale', 'Melito Di Porto Salvo', 'Locri',
+     'Villa San Giovanni'].forEach(n => {
+      const dot = stationDotsData.find(x => x.name === n);
+      if (dot) auditDraw('Reggio->' + n, [reggio, [dot.lat, dot.lon]]);
+    });
+    // No dots (cold/offline): approximate sea leg must be
+    // suppressed, not dashed SW across the strait.
+    const savedDots = stationDotsData;
+    stationDotsData = null;
+    const noDots = [];
+    const g2 = L.layerGroup();
+    drawRouteSegments(expandCorridor([reggio,
+      [38.00519, 15.42352]]), {color: '#00f', weight: 3}, g2);
+    g2.eachLayer(l => {
+      if (!l.getLatLngs) return;
+      const pp = l.getLatLngs().flat(Infinity)
+        .filter(p => p && p.lat != null).map(p => [p.lat, p.lng]);
+      for (let i = 1; i < pp.length; i++) {
+        noDots.push({km: segKm(pp[i - 1], pp[i]),
+          dash: (l.options && l.options.dashArray) || null,
+          sea: segmentCrossesSea(pp[i - 1], pp[i]),
+          ferry: isFerryCrossing(pp[i - 1][0], pp[i - 1][1],
+            pp[i][0], pp[i][1])});
+      }
+    });
+    stationDotsData = savedDots;
+    const approxSea = guardRuns([reggio, [38.00519, 15.42352]],
+      true);
+    return {lines: lines, chain: chain, branchSegs: branchSegs,
+      noDotsSegs: noDots, approxSeaRuns: approxSea.length,
       seaChordRuns: seaChord.length,
       ferryRunPts: ferryRun.length ? ferryRun[0].length : 0,
       approxDashedLong: approx.segments.some(sg => sg.approximate
@@ -116,6 +177,38 @@ async function fetchStub(url) {
     'pts=' + audit.ferryRunPts);
   check('guard: no long dashed approximate segment',
     !audit.approxDashedLong);
+  const bSegs = audit.branchSegs;
+  const bDashed = bSegs.filter(sg => sg.dash);
+  console.log('branch segments', bSegs.length,
+    'dashed', bDashed.length,
+    'dashedKm', bDashed.reduce((a, sg) => a + sg.km, 0).toFixed(1));
+  check('branches: zero dashed subsegments in sea boxes '
+      + 'except ferry',
+    bDashed.every(sg => !sg.sea || sg.ferry),
+    JSON.stringify(bDashed.filter(sg => sg.sea && !sg.ferry)));
+  check('branches: dashed only short approximate (<=18km) '
+      + 'or ferry (<=8km)',
+    bDashed.every(sg => sg.ferry ? sg.km <= 8 : sg.km <= 18),
+    JSON.stringify(bDashed.filter(sg =>
+      sg.ferry ? sg.km > 8 : sg.km > 18)));
+  const dashedByLabel = {};
+  bDashed.filter(sg => !sg.ferry).forEach(sg => {
+    dashedByLabel[sg.label] =
+      (dashedByLabel[sg.label] || 0) + sg.km;
+  });
+  check('branches: total non-ferry dashed per route bounded '
+      + '<=55km (no fan)',
+    Object.values(dashedByLabel).every(km => km <= 55),
+    JSON.stringify(dashedByLabel));
+  check('branches: ferry dashed present for Sicily branches',
+    bDashed.some(sg => sg.ferry
+      && /Messina|Taormina|Catania|Palermo/.test(sg.label)));
+  check('guard: no SW dashed sea line without dots '
+      + '(ferry ports inserted, dashed only ferry)',
+    audit.noDotsSegs.every(sg => !sg.dash || sg.ferry),
+    JSON.stringify(audit.noDotsSegs));
+  check('guard: long approximate sea subsegment suppressed',
+    audit.approxSeaRuns === 0, 'runs=' + audit.approxSeaRuns);
   const labels = [...d.querySelectorAll('.ferry-label-visible')];
   check('Reggio: traghetto label visible',
     labels.some(el => /traghetto \/ ferry/.test(el.textContent)));
