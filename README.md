@@ -403,6 +403,29 @@ over stale data caps at 12s, and a single failed refresh shows
 amber "Updating… last update HH:MM" (plain message only after
 3 failures), never a red alarm over usable data.
 
+**Station line graph tidy + first render** (6 Dec 2026, Roma
+Termini / Milano screenshots). The line diagram is now a
+hub-centred geographic schematic, north up: stations sit at
+distance-compressed real positions relative to the hub
+(Torino/Milano/Venezia above Roma, Napoli/Reggio below,
+east/west by longitude), de-overlapped deterministically and
+pinned per hub+tier once placed, so progressive chunks and
+board refreshes never reshuffle existing nodes. Shared
+segments merge once; quiet edges fade/thin at default tier;
+node cap per tier (18/24/28/34/42, importance-pruned);
+default labels are hub + major endpoints + near-hub branches
+only, train numbers capped and omitted without collision-free
+space — labels never overlap, zoom reveals more. First
+render is never blank: the map opens centred on the hub at
+hub zoom (tiles, hub marker, other-station dots) with routes
+drawing progressively over it, and the line view shows a
+hub + corridor-stub skeleton until the graph lands.
+Train-search results dedupe cross-country duplicates of the
+same train (RJ 84: ÖBB's rich Venezia→München 11:35 wins over
+Italy's blank/00:00 row, which is never shown when a richer
+duplicate exists; Italy's midnight service-date timestamp is
+no longer presented as a 00:00 departure).
+
 **Zoom level-of-detail.** Zooming in shows more trains, zooming
 out fewer — always the most relevant first. Five detail tiers
 (0 furthest out … 4 closest in); tier 2 is the default and
@@ -416,8 +439,8 @@ detail is hidden.
 | Tier | Other trains* | Branch lines | Station trains | Station routes | Diagram scale |
 |---|---|---|---|---|---|
 | 0 | 2 | 1 | 4 | 3 | 0.72× |
-| 1 | 4 | 3 | 7 | 5 | 0.86× |
-| 2 (default) | 8 | 5 | 12 | 6 | 1× |
+| 1 | 4 | 3 | 6 | 4 | 0.86× |
+| 2 (default) | 8 | 5 | 10 | 6 | 1× |
 | 3 | 12 | 6 | 18 | 8 | 1.35× |
 | 4 | 12 | 8 | 18 | 8 | 1.8× |
 

@@ -750,11 +750,26 @@ class ItalyProvider:
                 continue
             seen.add(sid)
             dep = _dt_from_epoch(int(ts), self.tz)
+            # cercaNumeroTreno's timestamp is often the service
+            # DATE (midnight), not departure: never present it
+            # as a 00:00 departure (RJ 84 live check). Origin
+            # name falls back to the seeded station list by
+            # code; category from the query is preserved so
+            # cross-country dedupe can match ÖBB's "RJ 84".
+            if not origin_name:
+                origin_name = next(
+                    (s["stationName"] for s in IT_FALLBACK
+                     if s["stationId"] == origin), "")
+            sched = _hhmm(dep) if dep else ""
+            if sched == "00:00":
+                sched = ""
+            cat = str(number or "").strip().upper()
+            uid = cat if re.match(r"^[A-Z]+ \d+$", cat) else bare
             out.append({
-                "service_id": sid, "uid": bare, "country": "it",
+                "service_id": sid, "uid": uid, "country": "it",
                 "operator": "Trenitalia",
                 "origin": origin_name, "destination": dest_name,
-                "scheduled": _hhmm(dep) if dep else "",
+                "scheduled": sched,
                 "delay_minutes": None, "cancelled": False,
             })
         return out

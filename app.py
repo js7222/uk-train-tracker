@@ -1767,11 +1767,11 @@ let showStations = true;  // "Other stations" toggle (never the
 //   repRoutes:     representative routes merged into the graph
 //   scale:         line/graph diagram scale (scrolls when > 1)
 const LOD_TIERS = [
-  {others: 2,  branches: 1, stationTrains: 4,  repRoutes: 3, scale: 0.72},
-  {others: 4,  branches: 3, stationTrains: 7,  repRoutes: 5, scale: 0.86},
-  {others: 8,  branches: 5, stationTrains: 12, repRoutes: 6, scale: 1},
-  {others: 12, branches: 6, stationTrains: 18, repRoutes: 8, scale: 1.35},
-  {others: 12, branches: 8, stationTrains: 18, repRoutes: 8, scale: 1.8},
+  {others: 2,  branches: 1, stationTrains: 4,  repRoutes: 3, graphNodes: 18, scale: 0.72},
+  {others: 4,  branches: 3, stationTrains: 6,  repRoutes: 4, graphNodes: 24, scale: 0.86},
+  {others: 8,  branches: 5, stationTrains: 10, repRoutes: 6, graphNodes: 28, scale: 1},
+  {others: 12, branches: 6, stationTrains: 18, repRoutes: 8, graphNodes: 34, scale: 1.35},
+  {others: 12, branches: 8, stationTrains: 18, repRoutes: 8, graphNodes: 42, scale: 1.8},
 ];
 const LOD_DEFAULT_TIER = 2;
 let diagramZoom = 0;      // line/graph zoom step, -2..+2 (tier - 2)
@@ -2822,7 +2822,7 @@ async function trackUnifiedSearch() {
           trackSearchStation = station;
           searchTrainNumber(parsed.number, station, ++trackSearchSeq);
         } else {
-          trackPickStation(s.country, s.name, s.code);
+          trackPickStation(s.country, s.name, s.code, s.lat, s.lon);
         }
       });
       // Prefetch what the click will need: the station boards,
@@ -2891,9 +2891,9 @@ function submitTrackSearch(event) {
   if (event) event.preventDefault();
   trackUnifiedSearch();
 }
-function trackPickStation(country, name, code) {
+function trackPickStation(country, name, code, lat, lon) {
   trackSearchSeq++;  // late search renders must not repaint results
-  const st = {name: name, code: code};
+  const st = {name: name, code: code, lat: lat, lon: lon};
   trackSearchStation = {country: country,
     key: stationKeyFor(country, st), name: name};
   document.getElementById('trackSearchInput').value = name;
@@ -2920,6 +2920,54 @@ async function searchTrainDirect(number, seq) {
     : ['it', 'at', 'be', 'fr', 'es'];
   const found = [];
   const seen = new Set();
+  // Cross-country dedupe: the same cross-border train is
+  // returned by several providers (RJ 84: ÖBB rich
+  // Venezia->München 11:35, Italy blank origin/destination
+  // 00:00). Same number + compatible category + overlapping
+  // or blank route = same train; keep the richer row, fill
+  // its gaps from the poorer, never show the blank duplicate.
+  const trainNum = s => (String(s.uid || '').match(/\d+/) || [''])[0]
+    .replace(/^0+(?=\d)/, '');
+  const trainCat = s => (String(s.uid || '').match(/^[A-Za-z]+/) || [''])[0]
+    .toUpperCase();
+  const richness = s => (s.origin ? 2 : 0) + (s.destination ? 2 : 0)
+    + (s.scheduled && s.scheduled !== '00:00' ? 2 : 0)
+    + (s.delay_minutes != null ? 1 : 0) + (trainCat(s) ? 1 : 0);
+  const normPlace = v => String(v || '').toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+  const sameTrain = (a, b) => {
+    if (!trainNum(a) || trainNum(a) !== trainNum(b)) return false;
+    const ca = trainCat(a), cb = trainCat(b);
+    if (ca && cb && ca !== cb) return false;
+    const places = s => [normPlace(s.origin), normPlace(s.destination)]
+      .filter(Boolean);
+    const pa = places(a), pb = places(b);
+    if (!pa.length || !pb.length) return true;
+    return pa.some(x => pb.some(y => x === y
+      || x.includes(y) || y.includes(x)));
+  };
+  const addFound = s => {
+    const idx = found.findIndex(f => sameTrain(f, s));
+    if (idx < 0) {
+      if ((s.uid || '').toUpperCase() === number.toUpperCase()) {
+        found.unshift(s);
+      } else {
+        found.push(s);
+      }
+      return;
+    }
+    const cur = found[idx];
+    const rich = richness(s) > richness(cur) ? s : cur;
+    const poor = rich === s ? cur : s;
+    ['origin', 'destination', 'scheduled', 'operator'].forEach(k => {
+      if ((!rich[k] || rich[k] === '00:00') && poor[k]
+          && poor[k] !== '00:00') rich[k] = poor[k];
+    });
+    if (rich.delay_minutes == null) {
+      rich.delay_minutes = poor.delay_minutes;
+    }
+    found[idx] = rich;
+  };
   const render = () => {
     if (stale() || !found.length) return;
     box.innerHTML = '';
@@ -2932,7 +2980,8 @@ async function searchTrainDirect(number, seq) {
         : s.destination ? '→ ' + s.destination
         : s.origin ? 'from ' + s.origin : '';
       el.appendChild(document.createTextNode(
-        (s.scheduled ? s.scheduled + ' ' : '') + route
+        (s.scheduled && s.scheduled !== '00:00'
+          ? s.scheduled + ' ' : '') + route
         + ' (' + (COUNTRY_NAMES[s.country] || s.country) + ')'
         + (s.cancelled ? ' · Cancelled'
            : s.delay_minutes != null
@@ -2954,12 +3003,7 @@ async function searchTrainDirect(number, seq) {
           if (!s.service_id || seen.has(s.service_id)) return;
           seen.add(s.service_id);
           s.country = s.country || country;
-          // Exact category+number first, then arrival order.
-          if ((s.uid || '').toUpperCase() === number.toUpperCase()) {
-            found.unshift(s);
-          } else {
-            found.push(s);
-          }
+          addFound(s);
         });
         render();
       })
@@ -3665,9 +3709,11 @@ function refreshPositions() {
     setTrainMarkerAngle(d.el, p.angleDeg, d.dirSign || 1);
     // Explicit label box (see planStationLabels): left is the
     // box edge, clamped inside the diagram at the ends.
-    d.labelEl.style.left = clampLabelLeft(p.x + (p.labelDx || 0),
-      d.labelWidth || 56, d.width) + 'px';
-    d.labelEl.style.top = (p.y + p.labelDy) + 'px';
+    if (d.labelEl) {
+      d.labelEl.style.left = clampLabelLeft(p.x + (p.labelDx || 0),
+        d.labelWidth || 56, d.width) + 'px';
+      d.labelEl.style.top = (p.y + p.labelDy) + 'px';
+    }
   });
   const updStations = (list, isLine) => {
     const clockS = clock / 1000;
@@ -4612,26 +4658,31 @@ async function loadBranches(tracked, others, force) {
 // join. Trains from the station's boards sit on the graph as
 // orange triangles.
 //
-// Layout (line view): layered by graph distance from the hub.
-// Each first-step neighbour subtree is placed left or right of
-// the hub by geography (west/east), so a terminus like Trieste
-// fans one way with the hub at the edge, while a through hub
-// like Milano Centrale spreads both ways and through routes pass
-// through the hub node. Within a layer, vertical order comes
-// from a depth-first leaf ordering of the BFS tree (children
-// sorted by bearing), which keeps each branch in its own lane
-// and minimises crossings; internal nodes sit at the average of
-// their descendant leaves. Minor intermediate stops on long
-// chains are pruned (branching stations, endpoints and stops
-// near the hub always stay) so the graph fits a phone; a pruned
-// stop's trains still interpolate along the compressed edge.
-const STATION_GRAPH_MAX_NODES = 32;
+// Layout (line view): hub-centred geographic schematic, north
+// up. Each kept station sits at a distance-compressed version
+// of its real position relative to the hub (axis-wise tanh
+// compression, so Torino/Milano/Venezia are above Roma and
+// Napoli/Reggio below, east/west by longitude), then a small
+// deterministic de-overlap pass separates clustered dots. The
+// old BFS-layer layout (x = hops east/west, y = leaf order)
+// scrambled geography — Firenze below Torino, Napoli above
+// Roma — and read as clutter (James, Roma Termini screenshot
+// 6 Dec 2026). Positions are pinned per hub+tier once placed,
+// so progressive chunks and board refreshes never reshuffle
+// existing nodes (Milano stability). Minor intermediate stops
+// on long chains are pruned by tier cap (hub, endpoints,
+// branching and busy/near stops first) so the graph fits a
+// phone; a pruned stop's trains still interpolate along the
+// compressed edge. Default tier labels only the hub, major
+// endpoints and near-hub branches, collision-free; quiet
+// edges fade; zooming in reveals more nodes/labels/trains.
+const STATION_GRAPH_MAX_NODES = 28;
 // LOD superset fetched once: 18 board trains + 8 representative
 // routes. The default zoom tier draws 12 trains / 6 routes (the
 // pre-LOD appearance); zooming in reveals the rest from cache.
 const STATION_BOARD_TRAINS = 18;
 const STATION_REP_ROUTES = 8;
-function buildStationGraph(hub, lines, trains) {
+function buildStationGraph(hub, lines, trains, maxNodes) {
   const nodes = [];
   const alias = new Map();  // stationMatchKeys -> node id
   const nodeFor = station => {
@@ -4643,7 +4694,7 @@ function buildStationGraph(hub, lines, trains) {
       node = {id: nodes.length, name: station.name || '',
         code: station.code || '', lat: station.lat, lon: station.lon,
         endpoint: false, isHub: false, degree: 0, traffic: 0,
-        dist: Infinity, side: 0, layer: 0, ySlot: 0};
+        dist: Infinity, sx: 0, sy: 0};
       nodes.push(node);
     }
     stationMatchKeys(station).forEach(k => alias.set(k, node.id));
@@ -4764,24 +4815,19 @@ function buildStationGraph(hub, lines, trains) {
     n.dist = full.dist.has(n.id) ? full.dist.get(n.id) : Infinity;
   });
 
-  // Prune minor intermediate stops: hub, branching stations
-  // (degree != 2), representative-route endpoints and stops
-  // within two hops of the hub always stay; the rest fill the
-  // cap by traffic and closeness.
-  const kept = new Set();
-  nodes.forEach(n => {
-    if (n.isHub || n.endpoint || n.degree !== 2 || n.dist <= 2) {
-      kept.add(n.id);
-    }
-  });
-  nodes.filter(n => !kept.has(n.id) && isFinite(n.dist))
-    .sort((a, b) => (b.traffic - a.traffic) || (a.dist - b.dist)
-      // Mapped stops first for the remaining cap: unmapped
-      // stops are in the stops list, but graph space is scarce.
-      || ((b.lat != null) - (a.lat != null)))
-    .forEach(n => {
-      if (kept.size < STATION_GRAPH_MAX_NODES) kept.add(n.id);
-    });
+  // Prune to the tier cap by importance: hub first, then
+  // endpoints, branching stations, near-hub and busy stops.
+  // (Mandatory-keep used to blow through the cap at dense
+  // hubs, which is half the Roma clutter.)
+  const cap = maxNodes || STATION_GRAPH_MAX_NODES;
+  const keepScore = n => (n.endpoint ? 50 : 0)
+    + (n.degree !== 2 ? 30 : 0) + (n.dist <= 2 ? 20 : 0)
+    + Math.min(20, n.traffic || 0) + (n.lat != null ? 5 : 0)
+    - (isFinite(n.dist) ? n.dist * 2 : 40);
+  const kept = new Set([hubNode.id]);
+  nodes.filter(n => !n.isHub && isFinite(n.dist))
+    .sort((a, b) => keepScore(b) - keepScore(a) || a.id - b.id)
+    .forEach(n => { if (kept.size < cap) kept.add(n.id); });
 
   // Compressed edges between kept stations, remembering the
   // pruned stops in between (for the map polyline and for train
@@ -4835,56 +4881,41 @@ function buildStationGraph(hub, lines, trains) {
     e.routeLabels = [...e.routes];
   });
 
-  // Layered layout on the kept graph.
+  // Geographic schematic coordinates (hub at 0,0, north up):
+  // axis-wise tanh compression of real km offsets, fixed
+  // parameters (never dataset-dependent, so a late chunk
+  // cannot rescale everyone else). Far termini compress,
+  // near stops keep room; ordering north/south and east/west
+  // is preserved exactly. Unmapped stops inherit their BFS
+  // parent's position pushed one step further out.
   const tree = bfs(keptAdj);
-  const children = new Map(keptNodes.map(n => [n.id, []]));
-  tree.parent.forEach((p, id) => children.get(p).push(id));
-  const bearing = n => Math.atan2(
-    (n.lat || 0) - (hubNode.lat || 0),
-    ((n.lon || 0) - (hubNode.lon || 0))
-      * Math.cos((hubNode.lat || 0) * Math.PI / 180));
-  children.forEach(list => list.sort((a, b) =>
-    bearing(nodes[a]) - bearing(nodes[b])));
-  // Side per first-step subtree, by geography; a neighbour due
-  // north/south of the hub alternates so the graph still spreads.
-  let altSide = -1;
-  const sideOf = new Map([[hubNode.id, 0]]);
-  (children.get(hubNode.id) || []).forEach(id => {
-    const n = nodes[id];
-    const dLon = (n.lon || 0) - (hubNode.lon || 0);
-    let side;
-    if (Math.abs(dLon) > 0.03) side = dLon < 0 ? -1 : 1;
-    else { side = altSide; altSide = -altSide; }
-    const stack = [id];
-    while (stack.length) {
-      const cur = stack.pop();
-      sideOf.set(cur, side);
-      (children.get(cur) || []).forEach(c => stack.push(c));
-    }
-  });
+  const cosLat = Math.cos((hubNode.lat || 0) * Math.PI / 180);
   keptNodes.forEach(n => {
     n.dist = tree.dist.has(n.id) ? tree.dist.get(n.id) : 0;
-    n.side = sideOf.get(n.id) || 0;
-    n.layer = n.side * n.dist;
     n.degree = keptAdj.get(n.id).length;
-  });
-  // Leaf ordering: depth-first, leaves take sequential slots,
-  // internal nodes average their children.
-  let leafSlots = 0;
-  const assignY = id => {
-    const kids = children.get(id) || [];
-    if (!kids.length) {
-      nodes[id].ySlot = leafSlots++;
-      return nodes[id].ySlot;
+    if (n.isHub) { n.sx = 0; n.sy = 0; return; }
+    if (n.lat != null && n.lon != null
+        && hubNode.lat != null && hubNode.lon != null) {
+      const dxKm = (n.lon - hubNode.lon) * 111.32 * cosLat;
+      const dyKm = (n.lat - hubNode.lat) * 110.57;
+      n.sx = 165 * Math.tanh(dxKm / 260);
+      n.sy = -300 * Math.tanh(dyKm / 300);
+    } else {
+      n.sx = null; n.sy = null;
     }
-    const ys = kids.map(assignY);
-    nodes[id].ySlot = ys.reduce((a, b) => a + b, 0) / ys.length;
-    return nodes[id].ySlot;
-  };
-  assignY(hubNode.id);
-  keptNodes.forEach(n => {
-    if (!tree.dist.has(n.id)) n.ySlot = Math.max(0, (leafSlots - 1) / 2);
   });
+  keptNodes.slice().sort((a, b) => a.dist - b.dist || a.id - b.id)
+    .forEach(n => {
+      if (n.sx != null) return;
+      const parent = nodes[tree.parent.get(n.id)];
+      const base = parent && parent.sx != null ? parent : hubNode;
+      const ang = (n.id * 2.39996) % (Math.PI * 2);
+      const step = 34 + 10 * Math.min(4, n.dist);
+      const dirx = base.sx ? Math.sign(base.sx) : Math.cos(ang);
+      const diry = base.sy ? Math.sign(base.sy) : Math.sin(ang);
+      n.sx = (base.sx || 0) + dirx * step * 0.6;
+      n.sy = (base.sy || 0) + diry * step;
+    });
   const keptAlias = new Map();
   alias.forEach((id, k) => { if (kept.has(id)) keptAlias.set(k, id); });
   return {
@@ -4893,9 +4924,7 @@ function buildStationGraph(hub, lines, trains) {
     nodeById: new Map(keptNodes.map(n => [n.id, n])),
     alias: keptAlias,
     edges: edgeList,
-    maxLeft: Math.max(0, ...keptNodes.map(n => -n.layer)),
-    maxRight: Math.max(0, ...keptNodes.map(n => n.layer)),
-    leafSlots: Math.max(1, leafSlots),
+    maxCount: maxCount,
     fullNodeCount: nodes.length,
   };
 }
@@ -4989,7 +5018,7 @@ function stationGraphForTierOn(obj, tier) {
     const trains = rankStationTrains(obj.trains)
       .slice(0, cfg.stationTrains);
     obj.graphCache[tier] = {
-      graph: buildStationGraph(obj.hub, lines, trains),
+      graph: buildStationGraph(obj.hub, lines, trains, cfg.graphNodes),
       trains: trains};
   }
   return obj.graphCache[tier];
@@ -5955,7 +5984,7 @@ function renderTrackView(r, fit, others) {
         && stationLines.hub.country === trackSelected.country) {
       renderStationLines(fit);
     } else {
-      clearTrackRender();
+      renderStationPlaceholder();
     }
     return;
   }
@@ -5965,7 +5994,133 @@ function renderTrackView(r, fit, others) {
   if (trackView === 'line') { renderLineView(route, list); return; }
   renderTrackMap(route, fit, list);
 }
+
+// First-render placeholder for Station view (Milano live check:
+// map blank white 25-40s, then Europe-wide, then Milano; line
+// only a central dot 10-20s). The diagram must never be a
+// blank panel while boards/graph load: map opens centred on
+// the hub at hub zoom with tiles, hub marker and other-station
+// dots, routes draw progressively over it; line shows a hub +
+// corridor-stub skeleton. Hub coords come from the selection
+// (dot/route-station click) or the station-dots dataset.
+function hubCoordsForSelected() {
+  if (!trackSelected) return null;
+  if (validLatLon([trackSelected.lat, trackSelected.lon])) {
+    return [trackSelected.lat, trackSelected.lon];
+  }
+  if (stationDotsData) {
+    const norm = v => String(v || '').toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+    const hit = stationDotsData.find(d =>
+      d.country === trackSelected.country
+      && ((d.code && d.code === trackSelected.key)
+        || norm(d.name) === norm(trackSelected.name)));
+    if (hit) return [hit.lat, hit.lon];
+  }
+  return null;
+}
+function renderStationPlaceholder() {
+  if (!trackSelected) { clearTrackRender(); return; }
+  const key = trackSelected.country + ':' + trackSelected.key
+    + ':' + trackView;
+  if (window._stationPlaceholderKey === key) return;
+  window._stationPlaceholderKey = key;
+  document.getElementById('trackSpreadNote').style.display = 'none';
+  clearLodHint();
+  if (trackView === 'line') {
+    const inner = document.getElementById('trackLineInner');
+    const container = document.getElementById('trackLine');
+    const W = (container && container.clientWidth) || 390;
+    const H = 340;
+    inner.innerHTML = '';
+    inner.dataset.skeleton = 'station';
+    inner.style.width = W + 'px';
+    inner.style.height = H + 'px';
+    const cx = W / 2, cy = H / 2;
+    const floorKey = trackSelected.country + ':' + trackSelected.key;
+    if (!window._stationLineFloor
+        || window._stationLineFloor.key !== floorKey) {
+      window._stationLineFloor = {key: floorKey, height: 0};
+    }
+    window._stationLineFloor.height =
+      Math.max(window._stationLineFloor.height, H);
+    const addEl = (cls, styles, text) => {
+      const el = document.createElement('div');
+      el.className = cls;
+      Object.assign(el.style, styles);
+      if (text != null) el.textContent = text;
+      inner.appendChild(el);
+      return el;
+    };
+    // Corridor stubs radiating from the hub (schematic, faded):
+    // the shape of what is coming, replaced by real routes.
+    [0.15, 0.85, 1.5, 2.2, 2.9, 3.7, 4.4, 5.2].forEach((ang, i) => {
+      const len = 92 + (i % 3) * 34;
+      const ex = cx + Math.cos(ang) * len;
+      const ey = cy + Math.sin(ang) * len * 0.78;
+      addEl('station-graph-edge', {
+        left: cx + 'px', top: (cy - 2) + 'px',
+        width: Math.hypot(ex - cx, ey - cy) + 'px', height: '4px',
+        background: '#93c5fd', opacity: '0.55',
+        transform: 'rotate(' + Math.atan2(ey - cy, ex - cx) + 'rad)'});
+      addEl('line-dot station-graph-node station-marker station-hollow',
+        {left: ex + 'px', top: ey + 'px', opacity: '0.55'});
+    });
+    const hubDot = addEl(
+      'line-dot station-graph-node station-marker station-hollow '
+        + 'line-station-hub',
+      {left: cx + 'px', top: cy + 'px'});
+    hubDot.dataset.marker = 'station';
+    hubDot.dataset.name = trackSelected.name;
+    addEl('station-graph-label station-graph-label-hub', {
+      left: (cx - 70) + 'px', top: (cy - 34) + 'px',
+      width: '140px', height: '15px'}, trackSelected.name);
+    addEl('station-graph-label', {
+      left: (cx - 70) + 'px', top: (cy + 16) + 'px',
+      width: '140px', height: '15px', color: '#64748b'},
+      'Drawing routes…');
+    return;
+  }
+  // Map placeholder.
+  document.getElementById('trackFallback').style.display = 'none';
+  if (typeof L === 'undefined') return;
+  ensureTrackMap();
+  trackLayerGroup.clearLayers();
+  trackMapTrainMarkers = [];
+  trackMapStationMarkers = [];
+  const hubPt = hubCoordsForSelected();
+  if (!hubPt) {
+    // Coords not known yet: load dots (18KB, session-cached)
+    // and re-render centred as soon as they land; tiles are
+    // already loading meanwhile, status line explains.
+    loadStationDots().then(() => {
+      if (trackMode === 'station' && trackSelected
+          && !(stationLines && stationLines.hub
+            && stationLines.hub.key === trackSelected.key)) {
+        window._stationPlaceholderKey = null;
+        renderStationPlaceholder();
+      }
+    });
+    return;
+  }
+  mapZoomFocus = hubPt;
+  trackMap.setView(hubPt, 9, {animate: false});
+  mapBaseZoom = 9;
+  mapLodTier = LOD_DEFAULT_TIER;
+  const marker = L.marker(hubPt,
+    {icon: mapStationIcon({name: trackSelected.name}, false, true, false),
+     zIndexOffset: 600})
+    .bindTooltip(trackSelected.name, {permanent: true,
+      direction: 'top', className: 'lod-label lod-hub-label',
+      interactive: false})
+    .addTo(trackLayerGroup);
+  trackMapStationMarkers.push({marker: marker, expectedTs: null,
+    isSel: false, isHub: true, small: false, passedShown: false});
+  trackMap.invalidateSize();
+  renderOtherStationDots();
+}
 function renderStationLines(fit) {
+  window._stationPlaceholderKey = null;
   if (trackView === 'line') { renderStationLinesLine(); return; }
   renderStationLinesMap(fit);
 }
@@ -6206,9 +6361,10 @@ async function resolveStationDot(dot) {
 function openStationDot(dot) {
   resolveStationDot(dot).then(st => {
     noteSuccessfulSelection();
-    showStationDetails(dot.country, st);
+    showStationDetails(dot.country,
+      {...st, lat: dot.lat, lon: dot.lon});
   }).catch(() => showStationDetails(dot.country,
-    {name: dot.name, code: dot.code || ''}));
+    {name: dot.name, code: dot.code || '', lat: dot.lat, lon: dot.lon}));
 }
 function renderOtherStationDots() {
   if (!trackMap || typeof L === 'undefined') return;
@@ -7461,15 +7617,102 @@ function renderStationLinesLine() {
   const graph = tierGraph.graph;
   const container = document.getElementById('trackLine');
   const containerW = (container && container.clientWidth) || 390;
-  const W = Math.round(containerW * lodTierConfig(tier).scale);
-  const PAD_X = 30;
-  const layers = graph.maxLeft + graph.maxRight;
-  const spacing = layers > 0 ? (W - 2 * PAD_X) / layers : 0;
-  const hubX = PAD_X + graph.maxLeft * spacing;
-  const rowH = graph.leafSlots > 1
-    ? Math.max(34, Math.min(58 * lodTierConfig(tier).scale,
-        380 * lodTierConfig(tier).scale / (graph.leafSlots - 1))) : 0;
-  let height = Math.max(250, 116 + (graph.leafSlots - 1) * rowH);
+  const scale = lodTierConfig(tier).scale;
+  const W = Math.round(containerW * scale);
+  // Geographic schematic positions (see buildStationGraph):
+  // sx/sy are hub-relative, north up, distance-compressed.
+  // Scale to the box, de-overlap clustered dots, and PIN every
+  // placed node per hub+tier+width: progressive chunks and
+  // board refreshes add nodes without moving existing ones
+  // (Milano jumping / Roma reshuffle).
+  let kx = Math.max(0.72, Math.min(1.5, W / 430));
+  let ky = scale * (containerW >= 700 ? 1.12 : 0.86);
+  const rawX = graph.nodes.map(n => n.sx * kx);
+  const rawY = graph.nodes.map(n => n.sy * ky);
+  const extentX = Math.max(...rawX) - Math.min(...rawX);
+  const extentY = Math.max(...rawY) - Math.min(...rawY);
+  if (extentX > W - 64) kx *= (W - 64) / extentX;
+  const maxH = 880 * scale;
+  if (extentY > maxH - 120) ky *= (maxH - 120) / extentY;
+  const nodeKey = n => n.code
+    || (n.name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const layoutKey = hub.country + ':' + hub.key + ':' + tier
+    + ':' + Math.round(W / 40);
+  if (!window._stationLineLayouts) window._stationLineLayouts = {};
+  let layout = window._stationLineLayouts[layoutKey];
+  const pos = new Map();
+  const pinned = new Set();
+  let hubX, hubY, height;
+  if (layout) {
+    hubX = layout.hubX; hubY = layout.hubY; height = layout.height;
+    graph.nodes.forEach(n => {
+      const saved = layout.pos[nodeKey(n)];
+      if (saved) { pos.set(n.id, {x: saved.x, y: saved.y}); pinned.add(n.id); }
+    });
+  } else {
+    const xs = graph.nodes.map(n => n.sx * kx);
+    const ys = graph.nodes.map(n => n.sy * ky);
+    // Hub near centre; extent-centring only within the middle
+    // band so a one-sided graph (Trieste) still uses the box.
+    hubX = Math.max(W * 0.34, Math.min(W * 0.66,
+      W / 2 - (Math.min(...xs) + Math.max(...xs)) / 2));
+    hubY = 62 - Math.min(...ys);
+    height = Math.max(320, Math.max(...ys) - Math.min(...ys) + 124);
+    layout = {hubX: hubX, hubY: hubY, height: height, pos: {}};
+    window._stationLineLayouts[layoutKey] = layout;
+    // Bound retained layouts (hubs visited this session).
+    const keys = Object.keys(window._stationLineLayouts);
+    if (keys.length > 12) delete window._stationLineLayouts[keys[0]];
+  }
+  graph.nodes.forEach(n => {
+    if (pos.has(n.id)) return;
+    pos.set(n.id, {
+      x: Math.max(26, Math.min(W - 26, hubX + n.sx * kx)),
+      y: Math.max(34, hubY + n.sy * ky),
+    });
+  });
+  // De-overlap: deterministic relaxation, hub + pinned nodes
+  // never move, new nodes yield. Keeps rough geography (moves
+  // are a few px) while clustered hub dots stay tappable.
+  const minSep = 30 * Math.min(1.15, scale);
+  const ordered = graph.nodes.slice().sort((a, b) => a.id - b.id);
+  for (let iter = 0; iter < 70; iter++) {
+    let movedAny = false;
+    for (let i = 0; i < ordered.length; i++) {
+      for (let j = i + 1; j < ordered.length; j++) {
+        const a = ordered[i], b = ordered[j];
+        const pa = pos.get(a.id), pb = pos.get(b.id);
+        let dx = pb.x - pa.x, dy = pb.y - pa.y;
+        let d = Math.hypot(dx, dy);
+        if (d >= minSep) continue;
+        if (d < 0.01) { dx = (b.id - a.id) || 1; dy = 0.37; d = Math.hypot(dx, dy); }
+        const push = (minSep - d) / d;
+        const aFree = !a.isHub && !pinned.has(a.id);
+        const bFree = !b.isHub && !pinned.has(b.id);
+        if (!aFree && !bFree) continue;
+        const aShare = aFree && bFree ? 0.5 : (aFree ? 1 : 0);
+        const bShare = aFree && bFree ? 0.5 : (bFree ? 1 : 0);
+        pa.x -= dx * push * aShare; pa.y -= dy * push * aShare;
+        pb.x += dx * push * bShare; pb.y += dy * push * bShare;
+        [pa, pb].forEach(q => {
+          q.x = Math.max(24, Math.min(W - 24, q.x));
+          q.y = Math.max(32, q.y);
+        });
+        movedAny = true;
+      }
+    }
+    if (!movedAny) break;
+  }
+  // Height grows (never shrinks) to fit southern nodes; the
+  // monotonic floor below keeps the page from jumping.
+  const maxY = Math.max(...graph.nodes.map(n => pos.get(n.id).y));
+  height = Math.max(height, Math.min(maxH, maxY + 58));
+  graph.nodes.forEach(n => {
+    const q = pos.get(n.id);
+    q.y = Math.min(q.y, height - 30);
+    layout.pos[nodeKey(n)] = {x: q.x, y: q.y};
+  });
+  layout.height = height;
   // Box height is monotonic for a given hub: progressive chunks
   // growing/shrinking the diagram shoved the page around
   // (Milano jumping). Floor resets when the hub changes.
@@ -7480,13 +7723,6 @@ function renderStationLinesLine() {
   }
   height = Math.max(height, window._stationLineFloor.height);
   window._stationLineFloor.height = height;
-  const pos = new Map();
-  graph.nodes.forEach(n => {
-    pos.set(n.id, {
-      x: layers > 0 ? hubX + n.layer * spacing : W / 2,
-      y: graph.leafSlots > 1 ? 58 + n.ySlot * rowH : height / 2,
-    });
-  });
   inner.style.width = W + 'px';
   inner.style.height = height + 'px';
   const addEl = (cls, styles, text) => {
@@ -7505,12 +7741,17 @@ function renderStationLinesLine() {
     const b = graph.nodeById.get(e.b);
     const pa = pos.get(e.a), pb = pos.get(e.b);
     const dx = pb.x - pa.x, dy = pb.y - pa.y;
-    const minorEdge = tier < 2 && e.count <= 1;
+    // Quiet routes fade/thin at default tier so busiest
+    // corridors read first; zooming in restores them.
+    const quiet = tier <= 2 && e.count <= 1;
+    const mid = tier <= 2 && !quiet && graph.maxCount > 2
+      && e.count < graph.maxCount;
     const el = addEl('station-graph-edge', {
       left: pa.x + 'px', top: (pa.y - e.width / 2) + 'px',
       width: Math.hypot(dx, dy) + 'px',
-      height: (e.width * (minorEdge ? 0.6 : 1)) + 'px',
-      background: e.color, opacity: minorEdge ? '0.55' : '1',
+      height: (e.width * (quiet ? 0.55 : 1)) + 'px',
+      background: e.color,
+      opacity: quiet ? '0.38' : mid ? '0.72' : '1',
       transform: 'rotate(' + Math.atan2(dy, dx) + 'rad)'});
     el.dataset.from = a.name;
     el.dataset.to = b.name;
@@ -7520,36 +7761,49 @@ function renderStationLinesLine() {
       + (e.routeLabels.length ? ' · ' + e.routeLabels.join(', ') : '');
   });
 
-  // Station labels as planned boxes: priority to the hub,
-  // branching stations and endpoints; a minor label that cannot
-  // be placed without overlapping is omitted (its dot title
-  // still names it), so labels never overlap.
+  // Station labels as planned boxes, thinned hard at default
+  // tier (Roma clutter): hub + major endpoints (busiest
+  // termini) + near-hub branches only; more endpoints/branches
+  // at tier 3, everything at tier 4. A label that cannot be
+  // placed collision-free is omitted (dot title still names
+  // it) — never forced into an overlap.
   const boxesOverlap = (a, b) => a.l < b.r + 1 && b.l < a.r + 1
     && a.t < b.b + 1 && b.t < a.b + 1;
   const placedBoxes = [];
+  const majorEndpoints = new Set(graph.nodes
+    .filter(n => n.endpoint && !n.isHub)
+    .sort((a, b) => b.traffic - a.traffic || b.dist - a.dist)
+    .slice(0, tier <= 1 ? 4 : tier === 2 ? 6 : tier === 3 ? 9 : 99)
+    .map(n => n.id));
   const labelPriority = n => n.isHub ? 0
-    : (n.degree !== 2 || n.endpoint) ? 1 : 2;
-  const labelNodes = graph.nodes
-    .filter(n => (showStations || n.isHub)
-      // Zoomed out: hub/major labels only; minor stop labels
-      // appear as you zoom in (all planned at default tier).
-      && (tier >= 2 || labelPriority(n) < 2
-        || (tier === 1 && n.dist <= 2)))
+    : majorEndpoints.has(n.id) ? 1
+    : (n.degree !== 2 || n.endpoint) ? 2 : 3;
+  const labelEligible = n => {
+    if (!showStations && !n.isHub) return false;
+    if (n.isHub || majorEndpoints.has(n.id)) return true;
+    if (tier >= 4) return true;
+    if (tier === 3) return n.degree !== 2 || n.endpoint;
+    if (tier === 2) return n.degree !== 2 && n.dist <= 2;
+    return false;
+  };
+  const labelNodes = graph.nodes.filter(labelEligible)
     .sort((a, b) => labelPriority(a) - labelPriority(b)
-      || a.dist - b.dist || b.traffic - a.traffic);
+      || b.traffic - a.traffic || a.dist - b.dist);
   labelNodes.forEach(n => {
     const p = pos.get(n.id);
-    const width = Math.max(52, Math.min(96,
-      Math.ceil(n.name.length * 6.3) + 10));
+    const width = Math.max(48, Math.min(88,
+      Math.ceil(n.name.length * 6.0) + 8));
     const h = labelBoxHeight(n.name, width, n.isHub);
-    const aboveFirst = Math.abs(n.layer) % 2 === 0;
+    // Prefer the side away from the hub so labels fan outward.
+    const aboveFirst = p.y <= hubY;
+    const sideFirst = p.x >= hubX ? 1 : -1;
     const candidates = [
-      {dx: -width / 2, dy: aboveFirst ? -h - 10 : 10},
-      {dx: -width / 2, dy: aboveFirst ? 10 : -h - 10},
-      {dx: 10, dy: -h / 2},
-      {dx: -width - 10, dy: -h / 2},
-      {dx: -width / 2, dy: -h - 24},
-      {dx: -width / 2, dy: 24},
+      {dx: -width / 2, dy: aboveFirst ? -h - 9 : 9},
+      {dx: -width / 2, dy: aboveFirst ? 9 : -h - 9},
+      {dx: sideFirst > 0 ? 9 : -width - 9, dy: -h / 2},
+      {dx: sideFirst > 0 ? -width - 9 : 9, dy: -h / 2},
+      {dx: -width / 2, dy: aboveFirst ? -h - 22 : 22},
+      {dx: -width / 2, dy: aboveFirst ? 22 : -h - 22},
     ];
     let chosen = null;
     for (const c of candidates) {
@@ -7563,27 +7817,6 @@ function renderStationLinesLine() {
         chosen = box;
         break;
       }
-    }
-    if (!chosen && (labelPriority(n) < 2 || tier >= 3)) {
-      // Hub/branch/endpoint labels always show, and zoomed in
-      // every minor label shows too: take the candidate with
-      // the least overlap.
-      let bestArea = Infinity;
-      candidates.forEach(c => {
-        const box = {
-          l: Math.max(2, Math.min(p.x + c.dx, W - width - 2)),
-          t: Math.max(2, Math.min(p.y + c.dy, height - h - 2)),
-        };
-        box.r = box.l + width;
-        box.b = box.t + h;
-        let area = 0;
-        placedBoxes.forEach(b => {
-          const ox = Math.max(0, Math.min(box.r, b.r) - Math.max(box.l, b.l));
-          const oy = Math.max(0, Math.min(box.b, b.b) - Math.max(box.t, b.t));
-          area += ox * oy;
-        });
-        if (area < bestArea) { bestArea = area; chosen = box; }
-      });
     }
     if (!chosen) return;
     placedBoxes.push(chosen);
@@ -7678,40 +7911,39 @@ function renderStationLinesLine() {
   });
   document.getElementById('trackSpreadNote').style.display =
     spread ? 'block' : 'none';
-  // Number labels planned against station labels and each other.
-  trainObjs.slice()
-    .sort((a, b) => a.place(clock).x - b.place(clock).x)
-    .forEach(o => {
-      const p = o.place(clock);
-      const candidates = [
-        {dx: 0, dy: -18}, {dx: 0, dy: 8},
-        {dx: -34, dy: -18}, {dx: 34, dy: -18},
-        {dx: -34, dy: 8}, {dx: 34, dy: 8},
-        {dx: 0, dy: -34}, {dx: 0, dy: 24},
-      ];
-      let chosen = null;
-      for (const c of candidates) {
-        const left = clampLabelLeft(p.x + c.dx, o.labelWidth, W);
-        const box = {l: left, r: left + o.labelWidth,
-          t: Math.max(2, Math.min(p.y + c.dy, height - 17)),
-          b: 0};
-        box.b = box.t + 15;
-        if (!placedBoxes.some(b => boxesOverlap(box, b))) {
-          chosen = {dx: left + o.labelWidth / 2 - p.x,
-                    dy: box.t - p.y, box: box};
-          break;
-        }
+  // Number labels planned against station labels and each
+  // other, in relevance order (trainObjs is ranked), capped
+  // per tier and omitted when there is no collision-free
+  // space — hub-clustered numbers piling up was half the Roma
+  // clutter. The triangle + title always remain.
+  const trainLabelCap = tier <= 1 ? 4 : tier === 2 ? 8
+    : tier === 3 ? 12 : 18;
+  let trainLabelsPlaced = 0;
+  trainObjs.forEach(o => {
+    o.showLabel = false;
+    if (trainLabelsPlaced >= trainLabelCap) return;
+    const p = o.place(clock);
+    const candidates = [
+      {dx: 0, dy: -18}, {dx: 0, dy: 8},
+      {dx: -34, dy: -18}, {dx: 34, dy: -18},
+      {dx: -34, dy: 8}, {dx: 34, dy: 8},
+      {dx: 0, dy: -34}, {dx: 0, dy: 24},
+    ];
+    for (const c of candidates) {
+      const left = clampLabelLeft(p.x + c.dx, o.labelWidth, W);
+      const box = {l: left, r: left + o.labelWidth,
+        t: Math.max(2, Math.min(p.y + c.dy, height - 17)), b: 0};
+      box.b = box.t + 15;
+      if (!placedBoxes.some(b => boxesOverlap(box, b))) {
+        o.labelDxOverride = left + o.labelWidth / 2 - p.x;
+        o.labelDyOverride = box.t - p.y;
+        o.showLabel = true;
+        trainLabelsPlaced++;
+        placedBoxes.push(box);
+        break;
       }
-      if (!chosen) {
-        const left = clampLabelLeft(p.x, o.labelWidth, W);
-        chosen = {dx: left + o.labelWidth / 2 - p.x, dy: -18,
-          box: {l: left, r: left + o.labelWidth,
-                t: p.y - 18, b: p.y - 3}};
-      }
-      o.labelDxOverride = chosen.dx;
-      o.labelDyOverride = chosen.dy;
-      placedBoxes.push(chosen.box);
-    });
+    }
+  });
   trainObjs.forEach(o => {
     const p = o.place(clock);
     const dot = addEl('line-dot line-train',
@@ -7724,13 +7956,16 @@ function renderStationLinesLine() {
     dot.dataset.kind = o.train.kind;
     addDotClick(dot, () => trackTrain(o.route.service_id, null,
         hintFromRoute(o.route)));
-    const lab = addEl('line-train-label', {
-      left: clampLabelLeft(p.x + p.labelDx, o.labelWidth, W) + 'px',
-      top: (p.y + p.labelDy) + 'px',
-      width: o.labelWidth + 'px', height: '15px',
-      transform: 'none', color: '#c2410c'}, o.label);
-    lab.dataset.serviceId = o.route.service_id;
-    lab.dataset.labelKind = 'train';
+    let lab = null;
+    if (o.showLabel) {
+      lab = addEl('line-train-label', {
+        left: clampLabelLeft(p.x + p.labelDx, o.labelWidth, W) + 'px',
+        top: (p.y + p.labelDy) + 'px',
+        width: o.labelWidth + 'px', height: '15px',
+        transform: 'none', color: '#c2410c'}, o.label);
+      lab.dataset.serviceId = o.route.service_id;
+      lab.dataset.labelKind = 'train';
+    }
     trackLineTrainDots.push({el: dot, labelEl: lab, route: o.route,
       place: o.place, isTracked: false,
       dirSign: Math.cos((p.angleDeg || 0) * Math.PI / 180) < 0 ? -1 : 1,
@@ -8075,7 +8310,9 @@ async function showStationDetails(country, station, nameArg, force) {
     stationBoardState = null;
   }
   trackMode = 'station';
-  trackSelected = {kind: 'station', key: key, name: name, country: country};
+  trackSelected = {kind: 'station', key: key, name: name, country: country,
+    lat: station && typeof station === 'object' ? station.lat : null,
+    lon: station && typeof station === 'object' ? station.lon : null};
   trackSearchStation = {country: country, key: key, name: name};
   const searchInput = document.getElementById('trackSearchInput');
   if (searchInput && document.activeElement !== searchInput) {
