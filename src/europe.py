@@ -48,6 +48,7 @@ from __future__ import annotations
 
 import json
 import re
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -58,7 +59,9 @@ from concurrent.futures import TimeoutError as _FuturesTimeout
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
+from src import debug_log
 from src.cache import TTLCache
+from src.persistent_cache import register_cache as _register_persistent
 from src.journey_model import DEPARTURE_GRACE_SECONDS
 from src.journey_model import filter_departures as _jm_filter_departures
 from src.journey_model import journey as _jm_journey
@@ -67,7 +70,11 @@ from src.journey_model import sort_journeys as _jm_sort_journeys
 from src.journey_model import station as _jm_station
 
 TIMEOUT = 20
-UA_IT = "Mozilla/5.0 (uk-train-tracker/0.1)"
+# ViaggiaTreno blocks non-browser agents (Akamai): a browser-like
+# UA is required, kept honest with the app token.
+UA_IT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+         "AppleWebKit/537.36 (KHTML, like Gecko) "
+         "Chrome/126.0 Safari/537.36 (uk-train-tracker/0.1)")
 UA = "uk-train-tracker/0.1"
 
 # Upstream response cache (see src/cache.py). Boards and journeys
@@ -78,16 +85,27 @@ UA = "uk-train-tracker/0.1"
 # (panel, search, nearby) shares them; parsing/selection still runs
 # per request, so rows/filters/anchors keep their exact semantics.
 # Concurrent identical fetches coalesce into one upstream call.
-# TTLs: boards/details 60s (stops are static, delays move slowly;
-# the page refreshes every 30s, so this halves upstream traffic
-# while data is never more than a minute old). Belgium journeys
-# carry iRail's live position, so they get 30s. Station search
-# results barely change: 5-10 minutes.
-BOARD_CACHE_TTL_SECONDS = 60.0
+# TTLs (caching audit, James 6 Dec 2026 — cache Trenitalia data
+# to avoid constantly spamming them): board slices 120s soft /
+# 15min stale (recent slices 300s: history barely changes),
+# Italian route details 300s soft (stops static, delay/position
+# still fresh enough at 5min; the route response cache above
+# rebuilds positions from these), search 600s, station lists
+# 24h. Belgium journeys carry iRail's live position: 30s.
+# Empty/negative answers get short TTLs via ttl_for/error_ttl
+# at the call sites, never the full TTL.
+BOARD_CACHE_TTL_SECONDS = 120.0
+BOARD_STALE_SECONDS = 900.0
+RECENT_SLICE_TTL_SECONDS = 300.0
 DETAILS_CACHE_TTL_SECONDS = 60.0
+IT_DETAILS_CACHE_TTL_SECONDS = 300.0
 BE_DETAILS_CACHE_TTL_SECONDS = 30.0
-SEARCH_CACHE_TTL_SECONDS = 300.0
+SEARCH_CACHE_TTL_SECONDS = 600.0
+STATION_LIST_TTL_SECONDS = 86400.0
+NEGATIVE_TTL_SECONDS = 60.0
 _upstream_cache = TTLCache(max_entries=400)
+# Persist boards/details/search across restarts (Upstash, debounced).
+_register_persistent("europe-upstream", _upstream_cache)
 
 
 def canonical_service_key(country: str, service_id) -> str:
@@ -275,6 +293,84 @@ def _title(name: str) -> str:
     return " ".join(out)
 
 
+# ------------------------------------------------ ViaggiaTreno gate
+# Respect the upstream (caching audit, 6 Dec 2026): never more
+# than 4 concurrent ViaggiaTreno requests from this IP (nearby /
+# station-graph fan-outs queue here instead of bursting), and a
+# 403/429 (Akamai rate-limit) pauses ALL ViaggiaTreno calls for
+# 5 minutes — callers fail fast and the caches serve stale
+# instead of hammering a host that just told us to stop.
+_VT_SEMAPHORE = threading.BoundedSemaphore(4)
+_VT_PAUSE_SECONDS = 300.0
+_vt_pause_lock = threading.Lock()
+_vt_pause_until = 0.0
+
+
+def _vt_reset_pause() -> None:
+    global _vt_pause_until
+    with _vt_pause_lock:
+        _vt_pause_until = 0.0
+
+
+def _vt_paused() -> bool:
+    with _vt_pause_lock:
+        return _vt_pause_until > time.monotonic()
+
+
+def _vt_note_rate_limited() -> None:
+    global _vt_pause_until
+    with _vt_pause_lock:
+        _vt_pause_until = max(
+            _vt_pause_until, time.monotonic() + _VT_PAUSE_SECONDS)
+
+
+def _is_viaggiatreno(url: str) -> bool:
+    return "viaggiatreno.it" in (url or "")
+
+
+def _open_upstream(url: str, req, timeout: float):
+    """urlopen with the ViaggiaTreno gate applied when relevant.
+    Returns the response context manager's entered response body
+    bytes + status. Raises RuntimeError fast while paused."""
+    _t0 = time.monotonic()
+    _parts = urllib.parse.urlsplit(url)
+    try:
+        result = _open_upstream_inner(url, req, timeout)
+    except Exception as exc:
+        debug_log.upstream_call(
+            _parts.netloc, _parts.path,
+            (time.monotonic() - _t0) * 1000,
+            status=getattr(exc, "code", None),
+            error=f"{type(exc).__name__}: {exc}")
+        raise
+    debug_log.upstream_call(_parts.netloc, _parts.path,
+                            (time.monotonic() - _t0) * 1000,
+                            status=result[0])
+    return result
+
+
+def _open_upstream_inner(url: str, req, timeout: float):
+    if not _is_viaggiatreno(url):
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    if _vt_paused():
+        raise RuntimeError(
+            "ViaggiaTreno paused after HTTP 403/429 "
+            "(rate-limit backoff; serving cached data)")
+    with _VT_SEMAPHORE:
+        if _vt_paused():
+            raise RuntimeError(
+                "ViaggiaTreno paused after HTTP 403/429 "
+                "(rate-limit backoff; serving cached data)")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            if exc.code in (403, 429):
+                _vt_note_rate_limited()
+            raise
+
+
 def _get_json(url: str, label: str, headers: dict | None = None,
               timeout: float | None = None, retries: int = 0):
     """GET JSON. ``retries`` re-asks once per retry on the
@@ -287,19 +383,19 @@ def _get_json(url: str, label: str, headers: dict | None = None,
         req = urllib.request.Request(
             url, headers=headers or {"User-Agent": UA})
         try:
-            with urllib.request.urlopen(
-                    req, timeout=TIMEOUT if timeout is None else timeout) as resp:
-                body = resp.read().decode()
-                if not body.strip():
-                    # ViaggiaTreno answers 204 No Content for a train/origin
-                    # combination it has no data for — not a client error.
-                    raise RuntimeError(
-                        f"{label} returned no data (HTTP {resp.status}) for this train")
-                try:
-                    return json.loads(body)
-                except ValueError as exc:
-                    raise RuntimeError(
-                        f"{label} returned non-JSON data: {body[:200]}") from exc
+            status, raw = _open_upstream(
+                url, req, TIMEOUT if timeout is None else timeout)
+            body = raw.decode()
+            if not body.strip():
+                # ViaggiaTreno answers 204 No Content for a train/origin
+                # combination it has no data for — not a client error.
+                raise RuntimeError(
+                    f"{label} returned no data (HTTP {status}) for this train")
+            try:
+                return json.loads(body)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"{label} returned non-JSON data: {body[:200]}") from exc
         except urllib.error.HTTPError as exc:
             body = exc.read().decode(errors="replace")[:300]
             if attempt <= retries and exc.code >= 500:
@@ -497,7 +593,11 @@ class ItalyProvider:
                 lambda: _get_json(
                     f"{self.base}/cercaStazione/"
                     f"{urllib.parse.quote(variant)}",
-                    self.label, headers={"User-Agent": UA_IT}))
+                    self.label, headers={"User-Agent": UA_IT}),
+                stale_ttl=3600.0,
+                ttl_for=lambda v: (SEARCH_CACHE_TTL_SECONDS if v
+                                   else NEGATIVE_TTL_SECONDS),
+                error_ttl=NEGATIVE_TTL_SECONDS)
 
         # Variants in parallel (bounded, cached/coalesced): serial
         # variant calls were most of the "San Dona is slow" report —
@@ -546,23 +646,25 @@ class ItalyProvider:
         dt = dt or datetime.now(self.tz)
         return dt.strftime("%a %b %d %Y %H:%M:%S")
 
-    def _fetch_slice(self, station: str, kind: str, dt: datetime) -> list:
+    def _fetch_slice(self, station: str, kind: str, dt: datetime,
+                     ttl: float = BOARD_CACHE_TTL_SECONDS) -> list:
         """One ViaggiaTreno board slice: trains from ``dt`` onwards
         on that date. Raises on upstream failure (the caller decides
         whether that is fatal).
 
-        Cached raw for BOARD_CACHE_TTL_SECONDS, keyed by station +
-        kind + the minute containing ``dt``, and the upstream query
-        itself is made at that minute: a board is 2-3 of these
-        slices, the nearby fan-out asks for up to 3 boards, and the
-        station panel asks for the same stations again — without
-        this, one page refresh could be ~9 ViaggiaTreno calls for
-        data already on screen. Querying up to 59s earlier than
-        ``dt`` only widens the slice slightly (trains from that
-        minute onwards); get_board's selection against the real
-        anchor is unchanged, so board semantics do not move.
-        Failures raise and are not cached."""
-        bucket = dt.replace(second=0, microsecond=0)
+        Cached raw, keyed by station + kind + the 5-MINUTE bucket
+        containing ``dt``, upstream query at that bucket start.
+        Minute buckets (pre-audit) meant a cold fetch every minute
+        per slice despite the TTL — the 30s refresh crossed a
+        minute boundary and re-asked ViaggiaTreno for data already
+        on screen (stub count: 30 slice calls / 5 refresh-minutes).
+        Querying up to 5min earlier only widens the slice;
+        get_board selection against the real anchor is unchanged.
+        Soft TTL 120s / stale 15min (recent slices 300s — history
+        barely changes); empty slices negative-cached 60s only.
+        Failures raise, negative-cache briefly, never evict stale."""
+        bucket = dt.replace(minute=(dt.minute // 5) * 5, second=0,
+                            microsecond=0)
         endpoint = "arrivi" if kind == "arrival" else "partenze"
         url = (f"{self.base}/{endpoint}/{station}/"
                f"{urllib.parse.quote(self._date_str(bucket))}")
@@ -570,12 +672,26 @@ class ItalyProvider:
         # used to eat the client's whole 25s budget (plus the
         # recent slice and Scotty merge) and surface as
         # "Could not load departures or arrivals" (Lecce).
+        key = ("it-slice", station, kind, int(bucket.timestamp()))
+        if _upstream_cache.peek(key) is None:
+            # Bucket boundary: the previous bucket's slice (queried
+            # 5min earlier) still covers this anchor — selection
+            # filters by anchor — so reuse it while fresh instead
+            # of a cold upstream fetch every 5 minutes.
+            prev = _upstream_cache.peek(
+                ("it-slice", station, kind,
+                 int(bucket.timestamp()) - 300))
+            if prev is not None and prev[1] > time.monotonic():
+                return prev[0] or []
         data = _upstream_cache.get_or_fetch(
-            ("it-slice", station, kind, int(bucket.timestamp())),
-            BOARD_CACHE_TTL_SECONDS,
+            key,
+            ttl,
             lambda: _get_json(url, self.label,
                               headers={"User-Agent": UA_IT},
-                              timeout=9, retries=1))
+                              timeout=9, retries=1),
+            stale_ttl=BOARD_STALE_SECONDS,
+            ttl_for=lambda v: ttl if v else NEGATIVE_TTL_SECONDS,
+            error_ttl=30.0)
         return data or []
 
     def _parse_slice(self, data: list, station: str, kind: str,
@@ -692,7 +808,8 @@ class ItalyProvider:
             try:
                 pairs = pairs + self._parse_slice(
                     self._fetch_slice(station, kind,
-                                      anchor - timedelta(minutes=minutes)),
+                                      anchor - timedelta(minutes=minutes),
+                                      ttl=RECENT_SLICE_TTL_SECONDS),
                     station, kind, to)
             except Exception:  # noqa: BLE001 — recent trains are a bonus
                 pass
@@ -716,7 +833,8 @@ class ItalyProvider:
             try:
                 pairs = pairs + self._parse_slice(
                     self._fetch_slice(station, kind,
-                                      day_start + timedelta(days=1)),
+                                      day_start + timedelta(days=1),
+                                      ttl=3600.0),
                     station, kind, to)
             except Exception:  # noqa: BLE001 — keep slices (a) only
                 pass
@@ -782,7 +900,8 @@ class ItalyProvider:
             return ext_id if ext_id.startswith("83") else None
 
         return _upstream_cache.get_or_fetch(
-            ("it-scotty-extid", station), 3600.0, resolve)
+            ("it-scotty-extid", station), STATION_LIST_TTL_SECONDS,
+            resolve, stale_ttl=STATION_LIST_TTL_SECONDS)
 
     def _merge_cross_border(self, station: str, station_name: str,
                             kind: str, services: list, anchor,
@@ -923,11 +1042,15 @@ class ItalyProvider:
                 req = urllib.request.Request(
                     f"{self.base}/cercaNumeroTrenoTrenoAutocomplete/{bare}",
                     headers={"User-Agent": UA_IT})
-                with urllib.request.urlopen(req, timeout=6) as resp:
-                    return resp.read().decode(errors="replace")
+                _status, raw = _open_upstream(req.full_url, req, 6)
+                return raw.decode(errors="replace")
 
         data = _upstream_cache.get_or_fetch(
-            ("it-train-search", bare), 60.0, fetch)
+            ("it-train-search", bare), SEARCH_CACHE_TTL_SECONDS,
+            fetch, stale_ttl=3600.0,
+            ttl_for=lambda v: (SEARCH_CACHE_TTL_SECONDS if v
+                               else NEGATIVE_TTL_SECONDS),
+            error_ttl=NEGATIVE_TTL_SECONDS)
         items = data if isinstance(data, list) else [data]
         out: list[dict] = []
         seen: set[str] = set()
@@ -1023,8 +1146,9 @@ class ItalyProvider:
         # branches; without this each was a fresh upstream call.
         return _upstream_cache.get_or_fetch(
             ("it-details", canonical_service_key("it", service_id)),
-            DETAILS_CACHE_TTL_SECONDS,
-            lambda: self._fetch_service_details(service_id))
+            IT_DETAILS_CACHE_TTL_SECONDS,
+            lambda: self._fetch_service_details(service_id),
+            stale_ttl=900.0, error_ttl=NEGATIVE_TTL_SECONDS)
 
     def _fetch_service_details(self, service_id: str) -> dict:
         # service_id: "IT:{originId}:{trainNumber}:{originTimestampMs}"
@@ -1138,7 +1262,7 @@ class ItalyProvider:
                     return []
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(
-                    max_workers=min(8, len(offsets))) as pool:
+                    max_workers=min(4, len(offsets))) as pool:
                 slices = list(pool.map(one, offsets))
             return [pair for pairs in slices for pair in pairs]
 
@@ -1384,7 +1508,7 @@ class BelgiumProvider:
             # The full station list, cached: search-as-you-type must
             # not re-download it for every query.
             data = _upstream_cache.get_or_fetch(
-                ("be-stations",), SEARCH_CACHE_TTL_SECONDS * 2,
+                ("be-stations",), STATION_LIST_TTL_SECONDS,
                 lambda: _get_json(f"{self.base}/stations/?format=json&lang=en",
                                   self.label))
             all_stations = data.get("station") or []

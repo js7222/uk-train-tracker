@@ -35,6 +35,7 @@ from zoneinfo import ZoneInfo
 
 from src import darwin, europe
 from src.cache import TTLCache
+from src.persistent_cache import register_cache as _register_persistent
 from src.geo import geocode_station
 
 COUNTRIES = {"uk", "it", "be", "de", "at", "es", "fr", "ch"}
@@ -124,9 +125,10 @@ NEARBY_ROUTE_MIN_REMAINING = 5.0
 # were computed as of that anchor. (Replay ``at`` values vary as
 # the user seeks; entries are capped and pruned, and a repeated
 # seek to the same moment hits.)
-ROUTE_CACHE_TTL_SECONDS = 60.0
-NEARBY_CACHE_TTL_SECONDS = 90.0
+ROUTE_CACHE_TTL_SECONDS = 90.0
+NEARBY_CACHE_TTL_SECONDS = 120.0
 _response_cache = TTLCache(max_entries=300)
+_register_persistent("route-response", _response_cache)
 # Global cap on concurrent upstream route builds. The station
 # graph wants ~18 routes at once and nearby up to 10; firing all
 # of them at ViaggiaTreno from Render's single IP is what made
@@ -144,7 +146,7 @@ def _build_route_capped(country: str, service_id: str,
 
 
 def cached_route(country: str, service_id: str, at: int | None = None) -> dict:
-    """build_route with a ~60s success cache, keyed by the
+    """build_route with a ~90s success cache, keyed by the
     canonical service identity and the anchor ``at``. Concurrent
     identical requests share one build."""
     key = ("route", country,
@@ -161,7 +163,7 @@ def cached_route(country: str, service_id: str, at: int | None = None) -> dict:
 
 
 def cached_nearby(country: str, service_id: str, at: int | None = None) -> dict:
-    """build_nearby with a ~90s success cache, keyed by the
+    """build_nearby with a ~120s success cache, keyed by the
     canonical service identity and the anchor ``at``. Failures are
     never cached — a raised exception propagates and the caller
     returns its 502."""

@@ -122,6 +122,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from src.cache import TTLCache
+from src.persistent_cache import register_cache as _register_persistent
 from src.journey_model import filter_departures
 from src.journey_model import journey as _journey
 from src.journey_model import leg as _leg
@@ -133,11 +134,12 @@ UA = "uk-train-tracker/0.1"
 OPENDATA_BASE = "https://transport.opendata.ch/v1"
 SEARCH_BASE = "https://search.ch/timetable/api"
 
-BOARD_CACHE_TTL_SECONDS = 60.0
+BOARD_CACHE_TTL_SECONDS = 90.0
 DETAILS_CACHE_TTL_SECONDS = 60.0
-SEARCH_CACHE_TTL_SECONDS = 300.0
+SEARCH_CACHE_TTL_SECONDS = 600.0
 PLAN_CACHE_TTL_SECONDS = 60.0
 _cache = TTLCache(max_entries=400)
+_register_persistent("switzerland", _cache)
 
 CH_NOTE = (
     "Timetable data: opentransportdata.swiss (via "

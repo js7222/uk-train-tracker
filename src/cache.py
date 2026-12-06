@@ -23,11 +23,18 @@ exactly the traffic pattern that gets the IP rate-limited.
   * expired/missing: one leader runs ``fetch`` synchronously,
     concurrent callers coalesce onto it — N parallel requests
     for the same board/route cost ONE upstream call;
-  * failures are never cached and never evict a usable stale
-    entry: a failed background refresh keeps serving stale until
-    the hard expiry, with a per-key backoff so a down upstream
-    is not hammered by every request; a failed synchronous fetch
-    re-raises in every waiter and the next call retries;
+  * failures are never cached as values and never evict a usable
+    stale entry: a failed background refresh keeps serving stale
+    until the hard expiry, with a per-key backoff so a down
+    upstream is not hammered by every request; a failed
+    synchronous fetch serves the last good value even past hard
+    expiry (rate-limit pause: stale beats an error) and only
+    re-raises when nothing was ever cached. Callers may opt into
+    short NEGATIVE caching of the failure itself
+    (``error_ttl``: unknown train / no-data answers are not
+    re-asked upstream for a few tens of seconds) and into a
+    value-dependent TTL (``ttl_for``: empty/negative results get
+    a short TTL instead of the full one);
   * background refreshes are concurrency-capped globally
     (ViaggiaTreno rate-limits this IP): excess refreshes are
     skipped, stale keeps being served, a later request retries;
@@ -45,6 +52,10 @@ from __future__ import annotations
 
 import threading
 import time
+# Wall clock for persistence timestamps, imported directly so
+# tests patching this module's ``time`` (fake monotonic clock)
+# cannot break snapshot/restore ageing.
+from time import time as _wall_time
 
 # Background refreshes run on daemon threads; cap how many run at
 # once across ALL caches so a burst of expiries cannot fan out
@@ -63,12 +74,24 @@ class _InFlight:
 
 
 class _Entry:
-    __slots__ = ("soft_expires", "hard_expires", "value")
+    __slots__ = ("soft_expires", "hard_expires", "value",
+                 "stored_at_wall", "soft_ttl", "hard_ttl")
 
-    def __init__(self, soft_expires: float, hard_expires: float, value):
+    def __init__(self, soft_expires: float, hard_expires: float, value,
+                 stored_at_wall: float | None = None,
+                 soft_ttl: float = 0.0, hard_ttl: float = 0.0):
         self.soft_expires = soft_expires
         self.hard_expires = hard_expires
         self.value = value
+        # Wall-clock store time + original lifetimes, so the entry
+        # can be snapshotted to Upstash and restored after a
+        # restart with its remaining soft/hard window intact
+        # (src/persistent_cache.py). Monotonic expiries above stay
+        # the runtime source of truth.
+        self.stored_at_wall = (_wall_time() if stored_at_wall is None
+                               else stored_at_wall)
+        self.soft_ttl = soft_ttl
+        self.hard_ttl = hard_ttl
 
 
 class TTLCache:
@@ -81,8 +104,15 @@ class TTLCache:
         # key -> monotonic time before which no new background
         # refresh may start (failure backoff).
         self._bg_backoff_until: dict = {}
+        # key -> (expires_monotonic, error): short negative cache
+        # of synchronous failures (opt-in via error_ttl).
+        self._errors: dict = {}
         self._stats = {"fresh": 0, "stale": 0, "miss": 0,
                        "bg_refresh": 0, "bg_failed": 0}
+        # Optional persistence hook (src/persistent_cache.py):
+        # called with the key after every store; must be cheap and
+        # never raise into the request path.
+        self.on_store = None
 
     # ---------------------------------------------------------- reads
     def get(self, key):
@@ -93,15 +123,66 @@ class TTLCache:
                 return entry.value
             return None
 
+    def peek(self, key):
+        """(value, soft_expires, hard_expires) or None, any age."""
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                return None
+            return entry.value, entry.soft_expires, entry.hard_expires
+
     def put(self, key, ttl: float, value,
             stale_ttl: float | None = None) -> None:
         now = time.monotonic()
+        stale = self._stale_window(ttl, stale_ttl)
         with self._lock:
             self._entries.pop(key, None)  # refresh insertion order
             self._entries[key] = _Entry(
-                now + ttl, now + ttl + self._stale_window(ttl, stale_ttl),
-                value)
+                now + ttl, now + ttl + stale, value,
+                soft_ttl=ttl, hard_ttl=ttl + stale)
             self._prune_locked()
+        self._notify_store(key)
+
+    def _notify_store(self, key) -> None:
+        hook = self.on_store
+        if hook is not None:
+            try:
+                hook(key)
+            except Exception:  # noqa: BLE001 — persistence is best-effort
+                pass
+
+    # -------------------------------------------------- persistence
+    def snapshot_entries(self) -> list:
+        """[(key, stored_at_wall, soft_ttl, hard_ttl, value)]
+        oldest-first, for src/persistent_cache.py."""
+        with self._lock:
+            return [(key, entry.stored_at_wall, entry.soft_ttl,
+                     entry.hard_ttl, entry.value)
+                    for key, entry in self._entries.items()
+                    if entry.hard_ttl > 0]
+
+    def restore_entries(self, entries: list) -> int:
+        """Restore snapshot entries with remaining lifetimes.
+        Existing (fresher, this-process) entries always win.
+        Returns how many were restored."""
+        now_mono = time.monotonic()
+        now_wall = _wall_time()
+        restored = 0
+        with self._lock:
+            for key, stored_at, soft_ttl, hard_ttl, value in entries:
+                if key in self._entries:
+                    continue
+                age = now_wall - stored_at
+                if age >= hard_ttl:
+                    continue
+                self._entries[key] = _Entry(
+                    now_mono + max(0.0, soft_ttl - age),
+                    now_mono + (hard_ttl - age), value,
+                    stored_at_wall=stored_at, soft_ttl=soft_ttl,
+                    hard_ttl=hard_ttl)
+                restored += 1
+            self._prune_locked()
+        return restored
 
     def stats(self) -> dict:
         with self._lock:
@@ -117,7 +198,8 @@ class TTLCache:
 
     def get_or_fetch(self, key, ttl: float, fetch,
                      stale_ttl: float | None = None,
-                     should_cache=None):
+                     should_cache=None, ttl_for=None,
+                     error_ttl: float = 0.0):
         """Cached value, fetching (once, coalesced) on a cold miss.
 
         ``fetch`` is a zero-arg callable. ``should_cache(value)``
@@ -142,11 +224,27 @@ class TTLCache:
                     ahead = min(10.0, ttl / 6.0)
                     if entry.soft_expires - now <= ahead:
                         self._maybe_bg_refresh_locked(
-                            key, ttl, stale_ttl, fetch, should_cache)
+                            key, ttl, stale_ttl, fetch, should_cache,
+                            ttl_for)
                     return entry.value
                 self._stats["stale"] += 1
                 self._maybe_bg_refresh_locked(
-                    key, ttl, stale_ttl, fetch, should_cache)
+                    key, ttl, stale_ttl, fetch, should_cache, ttl_for)
+                return entry.value
+            # Negative cache: a recent synchronous failure is
+            # re-raised without touching the upstream again —
+            # unless a last-good value exists, which always wins.
+            cached_error = self._errors.get(key)
+            if cached_error is not None:
+                if cached_error[0] > now and entry is None:
+                    raise cached_error[1]
+                if cached_error[0] <= now:
+                    self._errors.pop(key, None)
+            if entry is not None and \
+                    self._bg_backoff_until.get(key, 0.0) > now:
+                # Upstream recently failed (or is rate-limit
+                # paused): serve last good, don't re-ask yet.
+                self._stats["stale"] += 1
                 return entry.value
             self._stats["miss"] += 1
             flight = self._inflight.get(key)
@@ -166,20 +264,57 @@ class TTLCache:
         except BaseException as exc:  # noqa: BLE001 — share with waiters
             with self._lock:
                 self._inflight.pop(key, None)
+                if error_ttl > 0:
+                    self._errors[key] = (
+                        time.monotonic() + error_ttl, exc)
+                stale_entry = self._entries.get(key)
+                if stale_entry is not None:
+                    # Last good beats an error (403/429 pause,
+                    # upstream outage): serve it and back off
+                    # background/sync re-asks for a while.
+                    self._bg_backoff_until[key] = (
+                        time.monotonic() + _BG_FAIL_BACKOFF_SECONDS)
+            if stale_entry is not None:
+                flight.value = stale_entry.value
+                flight.event.set()
+                return stale_entry.value
             flight.error = exc
             flight.event.set()
             raise
         with self._lock:
             self._inflight.pop(key, None)
+            self._errors.pop(key, None)
             if should_cache is None or should_cache(value):
-                self._store_locked(key, ttl, stale_ttl, value)
+                eff = self._effective_ttl(ttl, ttl_for, value)
+                self._store_locked(key, eff,
+                                   self._effective_stale(ttl, eff,
+                                                         stale_ttl),
+                                   value)
         flight.value = value
         flight.event.set()
         return value
 
+    @staticmethod
+    def _effective_stale(ttl, eff_ttl, stale_ttl):
+        # A negative (short-TTL) value must not inherit the full
+        # stale window: empty results expire properly soon.
+        if eff_ttl >= ttl:
+            return stale_ttl
+        cap = eff_ttl * 4.0
+        return cap if stale_ttl is None else min(stale_ttl, cap)
+
+    @staticmethod
+    def _effective_ttl(ttl, ttl_for, value) -> float:
+        if ttl_for is None:
+            return ttl
+        try:
+            return max(0.0, float(ttl_for(value)))
+        except Exception:  # noqa: BLE001 — TTL hint must not break fetch
+            return ttl
+
     # ------------------------------------------------- background work
     def _maybe_bg_refresh_locked(self, key, ttl, stale_ttl, fetch,
-                                 should_cache=None) -> None:
+                                 should_cache=None, ttl_for=None) -> None:
         """Start a coalesced background refresh. Caller holds lock."""
         if key in self._inflight:
             return  # a fetch/refresh for this key is already running
@@ -192,12 +327,13 @@ class TTLCache:
         self._stats["bg_refresh"] += 1
         thread = threading.Thread(
             target=self._bg_refresh,
-            args=(key, ttl, stale_ttl, fetch, flight, should_cache),
+            args=(key, ttl, stale_ttl, fetch, flight, should_cache,
+                  ttl_for),
             daemon=True)
         thread.start()
 
     def _bg_refresh(self, key, ttl, stale_ttl, fetch, flight,
-                    should_cache=None) -> None:
+                    should_cache=None, ttl_for=None) -> None:
         try:
             value = fetch()
         except BaseException as exc:  # noqa: BLE001 — stale stays usable
@@ -225,22 +361,31 @@ class TTLCache:
         with self._lock:
             self._inflight.pop(key, None)
             self._bg_backoff_until.pop(key, None)
-            self._store_locked(key, ttl, stale_ttl, value)
+            self._errors.pop(key, None)
+            eff = self._effective_ttl(ttl, ttl_for, value)
+            self._store_locked(key, eff,
+                               self._effective_stale(ttl, eff, stale_ttl),
+                               value)
         flight.value = value
         flight.event.set()
         _BG_SEMAPHORE.release()
 
     def _store_locked(self, key, ttl, stale_ttl, value) -> None:
         now = time.monotonic()
+        stale = self._stale_window(ttl, stale_ttl)
         self._entries.pop(key, None)
         self._entries[key] = _Entry(
-            now + ttl, now + ttl + self._stale_window(ttl, stale_ttl),
-            value)
+            now + ttl, now + ttl + stale, value,
+            soft_ttl=ttl, hard_ttl=ttl + stale)
         self._prune_locked()
+        # Caller holds the lock; the hook only marks dirty.
+        self._notify_store(key)
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._errors.clear()
+            self._bg_backoff_until.clear()
 
     def __len__(self) -> int:
         with self._lock:

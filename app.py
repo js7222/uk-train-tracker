@@ -48,9 +48,10 @@ from fastapi import FastAPI, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from src import darwin, europe, geo, history, journey, route
+from src import darwin, debug_log, europe, geo, history, journey, route
 from src import upstash_store
 from src.cache import TTLCache
+from src.persistent_cache import persister as _cache_persister
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
@@ -105,7 +106,10 @@ _lock = threading.Lock()
 # Empty boards are returned but never cached, so a degraded
 # empty result cannot replace a fuller stale one.
 _board_cache = TTLCache(max_entries=200)
-BOARD_CACHE_TTL_SECONDS = 60.0
+# Persisted to Upstash (debounced) so a restart serves the last
+# boards stale-instantly instead of re-pulling Trenitalia.
+_cache_persister.register("boards", _board_cache)
+BOARD_CACHE_TTL_SECONDS = 90.0
 BOARD_CACHE_STALE_SECONDS = 900.0
 
 
@@ -169,6 +173,11 @@ def _poller_loop() -> None:
 
 @app.on_event("startup")
 def _startup() -> None:
+    # Restore persisted caches (boards/routes/search) from Upstash
+    # off the request path, then flush snapshots debounced. No env
+    # vars / Upstash down => memory-only, exactly as before.
+    _cache_persister.load_all_async()
+    _cache_persister.start()
     thread = threading.Thread(target=_poller_loop, daemon=True)
     thread.start()
 
@@ -180,6 +189,26 @@ def health():
     return {"ok": True, "service": "uk-train-tracker"}
 
 
+
+@app.get("/api/debug")
+def api_debug():
+    """Ring-buffer log + cache/upstream/persistence status.
+    No secrets: host/path only, scrubbed (src/debug_log.py)."""
+    caches = {}
+    for name, cache in (("boards", _board_cache),
+                        ("europe_upstream", europe._upstream_cache),
+                        ("routes", route._response_cache)):
+        try:
+            caches[name] = cache.stats()
+        except Exception:
+            caches[name] = {}
+    try:
+        persistence = {"configured": bool(_cache_persister.configured())}
+    except Exception:
+        persistence = {"configured": False}
+    return debug_log.snapshot(cache_stats=caches,
+                              persistence=persistence)
+
 @app.get("/api/status")
 def status():
     return {
@@ -187,6 +216,8 @@ def status():
         "darwin_configured": darwin.darwin_configured(),
         "history_store": "upstash" if upstash_store.configured() else "local file",
         "upstash_configured": upstash_store.configured(),
+        "cache_persistence": _cache_persister.configured(),
+        "cache_persistence_stats": dict(_cache_persister.stats),
         "history_file": str(history.HISTORY_FILE),
         "watchlist_count": len(_load_watchlist()),
         "note": None if darwin.darwin_configured() else darwin.DEMO_NOTE,
@@ -794,7 +825,7 @@ small{color:#555}
 <p>
 <button onclick="loadBoard('departure')">Departures</button>
 <button onclick="loadBoard('arrival')">Arrivals</button>
-<label><input type="checkbox" id="autoRefresh" checked> Auto-refresh every 30s</label>
+<label><input type="checkbox" id="autoRefresh" checked> Auto-refresh every minute</label>
 </p>
 <p><small>Last updated: <span id="updated">—</span></small></p>
 <div id="board"></div>
@@ -831,7 +862,7 @@ small{color:#555}
 <p>
 <button onclick="countryLoadBoard('it','departure')">Departures</button>
 <button onclick="countryLoadBoard('it','arrival')">Arrivals</button>
-<label><input type="checkbox" id="itAutoRefresh" checked> Auto-refresh every 30s</label>
+<label><input type="checkbox" id="itAutoRefresh" checked> Auto-refresh every minute</label>
 </p>
 <p><small>Italy uses S-codes (e.g. S01700 Milano Centrale, S08409 Roma Termini). Last updated: <span id="itUpdated">—</span></small></p>
 <div id="itBoard"></div>
@@ -851,7 +882,7 @@ small{color:#555}
 <p>
 <button onclick="countryLoadBoard('be','departure')">Departures</button>
 <button onclick="countryLoadBoard('be','arrival')">Arrivals</button>
-<label><input type="checkbox" id="beAutoRefresh" checked> Auto-refresh every 30s</label>
+<label><input type="checkbox" id="beAutoRefresh" checked> Auto-refresh every minute</label>
 </p>
 <p><small>Belgium uses station names (e.g. Brussels-South). Last updated: <span id="beUpdated">—</span></small></p>
 <div id="beBoard"></div>
@@ -871,7 +902,7 @@ small{color:#555}
 <p>
 <button onclick="countryLoadBoard('de','departure')">Departures</button>
 <button onclick="countryLoadBoard('de','arrival')">Arrivals</button>
-<label><input type="checkbox" id="deAutoRefresh" checked> Auto-refresh every 30s</label>
+<label><input type="checkbox" id="deAutoRefresh" checked> Auto-refresh every minute</label>
 </p>
 <p><small>Germany uses numeric stop IDs (e.g. 8011160 Berlin Hbf). Last updated: <span id="deUpdated">—</span></small></p>
 <div id="deBoard"></div>
@@ -937,12 +968,18 @@ small{color:#555}
 </div>
 <div id="trackDetails" style="display:none"></div>
 <div id="trackStops" style="display:none"><h3>Stops</h3><div id="stopsList"></div></div>
+<p><small><a href="#" onclick="toggleDebugPanel();return false;">Debug</a></small></p>
+<div id="debugPanel" style="display:none;font-family:monospace;font-size:12px;white-space:pre-wrap"></div>
 <div id="trackNearby"><h3>Other trains nearby</h3><div id="nearbyList"><p>No train selected yet.</p></div></div>
 </div>
 
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
 <script>
 let currentKind = 'departure';
+if (new URLSearchParams(location.search).get('debug') === '1') {
+  const _dp = document.getElementById('debugPanel');
+  if (_dp) _dp.style.display = 'block';
+}
 let refreshTimer = null;
 // The view encoded in the URL hash when this page loaded. Captured
 // BEFORE anything writes the hash (loadBoard/updateHash run at
@@ -1006,7 +1043,31 @@ function maybeShowTrackHint() {
 // First successful selection retires the hint for good.
 function noteSuccessfulSelection() { dismissTrackHint(); }
 
+const debugApiLog = [];
+function noteDebugApi(path, ms, ok, detail) {
+  debugApiLog.push({path: path, ms: Math.round(ms), ok: ok,
+    detail: detail || '', at: new Date().toLocaleTimeString()});
+  if (debugApiLog.length > 50) debugApiLog.shift();
+  renderDebugPanel();
+}
+function renderDebugPanel() {
+  const el = document.getElementById('debugPanel');
+  if (!el || el.style.display === 'none') return;
+  el.innerHTML = '<strong>Debug</strong> · '
+    + '<a href="/api/debug" target="_blank" rel="noopener">'
+    + '/api/debug (server log)</a><br>'
+    + debugApiLog.slice(-15).reverse().map(e =>
+      e.at + ' ' + (e.ok ? 'ok' : 'ERR') + ' ' + e.ms + 'ms '
+      + e.path + (e.detail ? ' — ' + e.detail : '')).join('<br>');
+}
+function toggleDebugPanel() {
+  const el = document.getElementById('debugPanel');
+  if (!el) return;
+  el.style.display = el.style.display === 'none' ? 'block' : 'none';
+  renderDebugPanel();
+}
 async function api(path, timeoutMs, onCtrl) {
+  const _dbgT0 = performance.now();
   // Upstreams can hang (cold Render instance, flaky ViaggiaTreno):
   // time out instead of leaving the panel on "Loading…" for ever.
   // Default 25s; the /api/nearby call gets 45s because it fans out
@@ -1041,6 +1102,7 @@ async function api(path, timeoutMs, onCtrl) {
       throw err;
     }
     noteServerAwake();
+    noteDebugApi(path, performance.now() - _dbgT0, true);
     return j;
   } catch (e) {
     if (e.name === 'AbortError' && timedOut) {
@@ -1055,6 +1117,8 @@ async function api(path, timeoutMs, onCtrl) {
     // Diagnostics (Lecce "happens a lot"): distinguish client
     // timeout vs upstream 502 vs network in the console, with
     // the path, so a screenshot report can be pinned down.
+    noteDebugApi(path, performance.now() - _dbgT0, false,
+      e.kind + ' ' + (e.status || '') + ' ' + e.message);
     if (e.kind !== 'aborted' && window.console) {
       console.warn('[tracker] api failed', e.kind,
         e.status || '', path, e.message);
@@ -1168,9 +1232,14 @@ function sanitizeOthers(others, trackedId) {
 // match the server caches; the route payload's generated_at keeps
 // the Updated line honest. Concurrent identical fetches coalesce
 // into one request. Caps prune oldest-first.
-const ROUTE_CACHE_TTL_MS = 60000;
-const NEARBY_CACHE_TTL_MS = 90000;
-const BOARD_CACHE_TTL_MS = 60000;
+const ROUTE_CACHE_TTL_MS = 90000;
+const NEARBY_CACHE_TTL_MS = 120000;
+const BOARD_CACHE_TTL_MS = 90000;
+// Adaptive polling cadence (scheduler at page bottom).
+const POLL_BASE_MS = 60000;
+const POLL_MAX_MS = 240000;
+const NEARBY_POLL_MS = 240000;
+const GRAPH_POLL_MS = 300000;
 const routeCache = new Map();
 const nearbyCache = new Map();
 const boardCache = new Map();
@@ -1315,6 +1384,7 @@ function prefetchRoute(country, serviceId, idle) {
     routeCacheKey(country, serviceId, replayAtParam()),
     ROUTE_CACHE_TTL_MS);
   if (hit && hit.fresh && !hit.value._slim) return;
+  if (idle && !hit) return;  // idle: cached-only revalidation
   queuePrefetch('route:' + country + ':' + serviceKey(serviceId),
     () => fetchRoute(country, serviceId, replayAtParam()), idle);
 }
@@ -1334,6 +1404,7 @@ function prefetchBoards(country, key, idle) {
     const hit = cacheLookup(boardCache,
       boardCacheKey(country, key, kind, 30), BOARD_CACHE_TTL_MS);
     if (hit && hit.fresh) return;
+    if (idle && !hit) return;  // idle: cached-only revalidation
     queuePrefetch('board:' + country + ':' + key + ':' + kind,
       () => fetchBoard(country, key, kind, 30), idle);
   });
@@ -2927,10 +2998,10 @@ function currentSearchStation() {
 // first), already-shown results never reorder under the user's
 // finger (later arrivals append below), and after 2s the box
 // names the countries still being checked. Final results are
-// cached per query for 5 minutes.
+// cached per query for 10 minutes.
 const SEARCH_COUNTRY_TIMEOUT_MS = 4000;
 const SEARCH_SLOW_NOTE_MS = 2000;
-const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const SEARCH_CACHE_TTL_MS = 10 * 60 * 1000;
 const stationSearchCache = new Map();
 registerPersistedCache(stationSearchCache, 'search', 24);
 function stationSearchNorm(v) {
@@ -3984,10 +4055,19 @@ function positionAt(route, clockMs) {
   if (t0 != null && t1 != null && t1 > t0) frac = Math.max(0, Math.min(1, (clock - t0) / (t1 - t0)));
   const pc = coords(nextIdx - 1);
   const nc = coords(nextIdx);
-  return {lat: pc[0] == null || nc[0] == null ? pc[0]
-      : pc[0] + (nc[0] - pc[0]) * frac,
-    lon: pc[1] == null || nc[1] == null ? pc[1]
-      : pc[1] + (nc[1] - pc[1]) * frac, source: 'estimated',
+  // Along the drawn corridor geometry, not the straight
+  // station-to-station chord: the map line bends through
+  // corridor hubs, and the triangle must sit ON it (arrows
+  // all over the place, James 14:20).
+  let lat = pc[0], lon = pc[1];
+  if (pc[0] != null && nc[0] != null) {
+    let hubs = [];
+    try { hubs = corridorHubPoints(pc, nc); } catch (e) { hubs = []; }
+    const seg = [pc].concat(hubs, [nc]);
+    const at = polylinePointAt(seg, frac);
+    if (at) { lat = at[0]; lon = at[1]; }
+  }
+  return {lat: lat, lon: lon, source: 'estimated',
     between: [prev.name, nxt.name], at_station: null,
     progress: n > 1 ? ((nextIdx - 1) + frac) / (n - 1) : 0, status: 'running'};
 }
@@ -4001,6 +4081,10 @@ function displayPosition(route) {
     return p || route.position;
   }
   const pos = route.position;
+  if (pos && pos.source === 'estimated' && pos.between) {
+    const along = positionAt(route, Date.now());
+    if (along && validLatLon([along.lat, along.lon])) return along;
+  }
   if (pos && validLatLon([pos.lat, pos.lon])) return pos;
   // No usable server position (missing, or lat/lon null for an
   // unmapped stretch): derive from the timetable at the live
@@ -4727,8 +4811,17 @@ function renderLoadedRoute(r, fit, myKey) {
 // 45s and the section would flip between "Loading…" and
 // "unavailable" for ever. A fresh cached list still applies after
 // a failure (it is a previous SUCCESS, just not this attempt's).
+const nearbyLastLoadAt = new Map();
 function maybeLoadNearby(myKey) {
   if (nearbyInFlightKey === myKey) return;
+  // Adaptive polling: nearby is expensive and changes slowly —
+  // revalidate at most every NEARBY_POLL_MS (4min); the cached
+  // list stays on screen meanwhile. First load always runs.
+  const lastNearby = nearbyLastLoadAt.get(myKey) || 0;
+  if (lastNearby && Date.now() - lastNearby < NEARBY_POLL_MS
+      && cacheLookup(nearbyCache,
+        nearbyCacheKey(trackCurrent.country, trackCurrent.serviceId),
+        NEARBY_POLL_MS)) return;
   if (nearbyFailed) {
     const hit = cacheLookup(nearbyCache,
       nearbyCacheKey(trackCurrent.country, trackCurrent.serviceId),
@@ -4783,6 +4876,7 @@ async function loadRoute(fit, force) {
       trackCurrent.serviceId, atParam, refreshing ? 12000 : 25000);
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     routeRefreshFailures = 0;
+    notePollData(routePollSignature(r));
     renderLoadedRoute(r, fit, myKey);
     if (refreshing) setUpdating(-1);
   } catch (e) {
@@ -4913,6 +5007,7 @@ async function loadNearby(myKey, force) {
   }
   const seq = ++nearbySeq;
   nearbyInFlightKey = myKey;
+  nearbyLastLoadAt.set(myKey, Date.now());
   let myCtrl = null;
   try {
     // Anchored to the tracked train's time (replay clock, or its
@@ -5561,6 +5656,52 @@ const stationComputeInFlight = new Map();
 // (Roma live check) — and the fallback when routes fail
 // (Ancona hub-only, James 12:55). Real routes replace them
 // as chunks land; never an empty hub-only diagram.
+
+// Corridor waypoints (James 14:23): a board spine must not be
+// one long straight chord Lecce->Milano across sea/land. Infer
+// intermediate hubs from the dots dataset: major stations near
+// the straight path, monotonic progress along it. Routed
+// calling points replace spines wholesale when they land.
+function corridorWaypoints(country, from, to) {
+  if (!stationDotsData || !from || !to
+      || from.lat == null || to.lat == null) return [];
+  const dLat = to.lat - from.lat, dLon = to.lon - from.lon;
+  const len2 = dLat * dLat + dLon * dLon;
+  if (len2 < 0.49) return [];  // <0.7deg: direct is fine
+  const len = Math.sqrt(len2);
+  const cands = stationDotsData
+    .filter(d => d.country === country && dotImportance(d) <= 3)
+    .map(d => {
+      const t = ((d.lat - from.lat) * dLat
+        + (d.lon - from.lon) * dLon) / len2;
+      const dist = Math.hypot(d.lat - (from.lat + t * dLat),
+        d.lon - (from.lon + t * dLon));
+      return {t: t, dist: dist, imp: dotImportance(d), d: d};
+    })
+    .filter(x => x.t > 0.02 && x.t < 0.98
+      && x.dist < Math.max(0.32, 0.20 * len))
+    .sort((a, b) => a.t - b.t);
+  // Greedy monotonic pick, min progress gap, prefer majors when
+  // two candidates sit at nearly the same progress.
+  const picked = [];
+  const minGap = Math.min(0.16, 0.42 / len);
+  cands.forEach(x => {
+    const last = picked[picked.length - 1];
+    if (last && x.t - last.t < minGap) {
+      if (x.imp < last.imp) picked[picked.length - 1] = x;
+      return;
+    }
+    picked.push(x);
+  });
+  return picked.slice(0, 9).map(x => ({
+    name: x.d.name, code: x.d.code || '', lat: x.d.lat,
+    lon: x.d.lon, mapped: true, _waypoint: true}));
+}
+function spineStations(country, hubStation, endStation, inbound) {
+  const wps = corridorWaypoints(country, hubStation, endStation);
+  const out = [hubStation].concat(wps, [endStation]);
+  return inbound ? out.slice().reverse() : out;
+}
 function boardSpineLines(country, key, name, depsBoard, arrsBoard) {
   if (!stationDotsData || !stationDotsData.length) return [];
   const norm = v => String(v || '').toLowerCase()
@@ -5605,13 +5746,13 @@ function boardSpineLines(country, key, name, depsBoard, arrsBoard) {
       if (!dot) return null;
       const end = {name: g.place, code: dot.code || '',
         lat: dot.lat, lon: dot.lon, mapped: true};
-      const stations = g.inbound ? [end, hubStation]
-        : [hubStation, end];
+      const stations = spineStations(country, hubStation, end,
+        g.inbound);
       return {count: g.count, route: {
         service_id: 'stub:' + country + ':' + key + ':'
           + norm(g.place), uid: '', country: country,
         origin: stations[0].name,
-        destination: stations[1].name, operator: '',
+        destination: stations[stations.length - 1].name, operator: '',
         status: 'scheduled', stations: stations, _stub: true}};
     }).filter(Boolean);
 }
@@ -5688,19 +5829,56 @@ function boardSpineTrainRoute(country, key, hubName, train,
       ? hubTs - travelSecs : hubTs + travelSecs,
     expected_ts: train.kind === 'arrival'
       ? hubTs - travelSecs : hubTs + travelSecs};
-  const stations = train.kind === 'arrival'
-    ? [atEnd, atHub] : [atHub, atEnd];
+  const spine = spineStations(country, hubStation, endStation,
+    train.kind === 'arrival');
+  const totalKm = Math.max(1, Math.hypot(dxKm, dyKm));
+  let accKm = 0;
+  const stations = spine.map((st, i) => {
+    if (i > 0) {
+      const prev = spine[i - 1];
+      accKm += Math.hypot((st.lon - prev.lon) * 111.32
+        * Math.cos(st.lat * Math.PI / 180),
+        (st.lat - prev.lat) * 110.57);
+    }
+    const f = Math.min(1, accKm / Math.max(totalKm, accKm));
+    const ts = train.kind === 'arrival'
+      ? hubTs - Math.round(travelSecs * (1 - f))
+      : hubTs + Math.round(travelSecs * f);
+    if (st === hubStation || (st.lat === hubStation.lat
+        && st.lon === hubStation.lon)) return atHub;
+    if (st === endStation || (st.lat === endStation.lat
+        && st.lon === endStation.lon)) return atEnd;
+    return {...st, scheduled_ts: ts, expected_ts: ts};
+  });
   return {
     service_id: s.service_id, uid: s.uid || '', country: country,
     origin: s.origin || stations[0].name,
-    destination: s.destination || stations[1].name,
+    destination: s.destination || stations[stations.length - 1].name,
     operator: s.operator || '', status: s.status || 'scheduled',
     scheduled: s.scheduled || '', expected: s.expected || '',
     delay_minutes: s.delay_minutes, cancelled: !!s.cancelled,
     stations: stations, _boardSpine: true};
 }
+const stationGraphLastComputeAt = new Map();
 function computeStationLines(country, key, name, depsBoard, arrsBoard,
                              opts) {
+  const graphKey = country + ':' + key;
+  const retainedGraph = stationLinesByStation.get(graphKey);
+  const lastGraph = stationGraphLastComputeAt.get(graphKey) || 0;
+  if (!(opts && opts.prefetch) && retainedGraph
+      && retainedGraph.complete && lastGraph
+      && Date.now() - lastGraph < GRAPH_POLL_MS
+      && trackMode === 'station' && trackSelected
+      && trackSelected.key === key
+      && trackSelected.country === country) {
+    // Adaptive polling: boards revalidate every minute, the
+    // route graph only every GRAPH_POLL_MS (5min) — retained
+    // graph stays on screen, no station-routes fan-out.
+    stationLines = retainedGraph.lines;
+    stationLinesKey = graphKey;
+    return Promise.resolve();
+  }
+  stationGraphLastComputeAt.set(graphKey, Date.now());
   const sig = country + ':' + key + '@'
     + (replay ? 'r' + Math.floor(replay.atMs / 60000) : 'live') + '|'
     + ((depsBoard && depsBoard.services) || [])
@@ -7466,7 +7644,7 @@ function renderTrackMap(r, fit, others) {
   })();
   const spread = spreadTrainPositions(displayPos.map((p, i) =>
     ({position: p || {lat: 0, lon: 0}, isTracked: trains[i].isTracked})),
-    Math.max(0.0022, mapSpanLat / 50));
+    mapSpanLat / 60);
   document.getElementById('trackSpreadNote').style.display = spread.spread ? 'block' : 'none';
   trains.forEach((t, i) => {
     const pos = displayPos[i];
@@ -7675,7 +7853,7 @@ function renderStationLinesMap(fit) {
       ? viewBounds.getNorth() - viewBounds.getSouth() : 0.1;
     const spread = spreadTrainPositions(displayPos.map(
       p => ({position: p || {lat: 0, lon: 0}})),
-      Math.max(0.0022, spanLat / 50));
+      spanLat / 60);
     document.getElementById('trackSpreadNote').style.display =
       spread.spread ? 'block' : 'none';
     let drawnTrains = 0;
@@ -8283,8 +8461,9 @@ function renderLineView(r, others) {
     spread = true;
     const centroid = idx.reduce((sum, i) => sum + trains[i].initial.x, 0)
       / idx.length;
+    const slotStep = Math.min(26, 48 / Math.max(1, idx.length - 1));
     let targets = idx.map((trainIdx, k) =>
-      centroid + (k - (idx.length - 1) / 2) * 26);
+      centroid + (k - (idx.length - 1) / 2) * slotStep);
     let shift = 0;
     if (Math.min(...targets) < 13) shift = 13 - Math.min(...targets);
     if (Math.max(...targets) + shift > width - 13) {
@@ -8619,7 +8798,8 @@ function renderStationLinesLine() {
     idx.forEach((trainIdx, k) => {
       const o = trainObjs[trainIdx];
       const rad = (o.initial.angleDeg || 0) * Math.PI / 180;
-      const off = (k - (idx.length - 1) / 2) * 16;
+      const step = Math.min(12, 22 / Math.max(1, idx.length - 1));
+      const off = (k - (idx.length - 1) / 2) * step;
       o.spreadX = -Math.sin(rad) * off;
       o.spreadY = Math.cos(rad) * off;
     });
@@ -8685,7 +8865,16 @@ function renderStationLinesLine() {
       {dx: -width / 2, dy: -h - 40}, {dx: -width / 2, dy: 40},
     ];
     let chosen = null;
+    if (n.isHub) {
+      const c = candidates[0];
+      chosen = {
+        l: Math.max(2, Math.min(p.x + c.dx, W - width - 2)),
+        t: Math.max(2, Math.min(p.y + c.dy, height - h - 2))};
+      chosen.r = chosen.l + width;
+      chosen.b = chosen.t + h;
+    }
     for (const c of candidates) {
+      if (chosen) break;
       const box = {
         l: Math.max(2, Math.min(p.x + c.dx, W - width - 2)),
         t: Math.max(2, Math.min(p.y + c.dy, height - h - 2)),
@@ -9266,6 +9455,7 @@ async function showStationDetails(country, station, nameArg, force) {
   } finally {
     if (refreshing) setUpdating(-1);
   }
+  notePollData(boardPollSignature(deps, arrs));
   render();
 }
 // ------------------------------------------------------------ shareable URL
@@ -9604,7 +9794,61 @@ updateReplayControls();
 replayClockTimer = setInterval(updateReplayControls, 1000);
 maybeLoadBeDisturbances();
 loadStatus(); loadBoard('departure'); loadWatchlist();
-refreshTimer = setInterval(() => {
+// Adaptive polling (James, 6 Dec 2026: check periodically if
+// trains are late/on time, don't pull all the time). Base poll
+// 60s (was 30s): only the tracked train / station board
+// revalidates, and server+client caches (board 90s, route 90s,
+// nearby 120s, details 300s) mean most polls are cache hits
+// upstream. Unchanged delay/status signature backs off
+// 60->90->135->180->240s; a change resets to 60s, so a delay
+// change surfaces within about a minute of the poll that sees
+// it. Hidden tab: no polling at all (checked again shortly,
+// and immediately on return if due). Nearby revalidates every
+// 4min, station graph every 5min (gates above).
+let pollDelayMs = POLL_BASE_MS;
+let pollSignature = null;
+let pollDueAt = 0;
+function nextPollDelay(changed) {
+  pollDelayMs = changed ? POLL_BASE_MS
+    : Math.min(POLL_MAX_MS, Math.round(pollDelayMs * 1.5));
+  return pollDelayMs;
+}
+function routePollSignature(r) {
+  if (!r) return '';
+  const pos = r.position || {};
+  const next = r.next_stop || {};
+  return 'route:' + (r.service_id || '') + '|' + r.delay_minutes
+    + '|' + (r.status || '') + '|' + (next.name || '') + '@'
+    + (next.expected || '') + '|' + (pos.at_station || '')
+    + '|' + ((pos.between || []).join('>'));
+}
+function boardPollSignature(deps, arrs) {
+  const sig = b => ((b && b.services) || []).map(svc =>
+    svc.uid + ':' + svc.delay_minutes + ':' + (svc.platform || '')
+    + ':' + (svc.status || '')).join(',');
+  return 'board:' + sig(deps) + '|' + sig(arrs);
+}
+function notePollData(sig) {
+  if (!sig) return;
+  if (pollSignature === null) { pollSignature = sig; return; }
+  if (sig !== pollSignature) {
+    pollSignature = sig;
+    pollDelayMs = POLL_BASE_MS;
+    if (pollDueAt - Date.now() > POLL_BASE_MS) {
+      schedulePoll(POLL_BASE_MS);
+    }
+  }
+}
+function schedulePoll(ms) {
+  clearTimeout(refreshTimer);
+  pollDueAt = Date.now() + ms;
+  refreshTimer = setTimeout(pollTick, ms);
+}
+function pollTick() {
+  if (document.hidden) {
+    schedulePoll(15000);
+    return false;
+  }
   if (document.getElementById('autoRefresh').checked
       && document.getElementById('pane-live').classList.contains('active')) loadBoard();
   for (const c of ['it', 'be', 'de']) {
@@ -9618,7 +9862,15 @@ refreshTimer = setInterval(() => {
         trackSelected.name, true);
     }
   }
-}, 30000);
+  schedulePoll(nextPollDelay(false));
+  return true;
+}
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && pollDueAt && pollDueAt <= Date.now()) {
+    pollTick();
+  }
+});
+schedulePoll(POLL_BASE_MS);
 let resizeTimer = null;
 let lastResizeWidth = window.innerWidth;
 window.addEventListener('resize', () => {

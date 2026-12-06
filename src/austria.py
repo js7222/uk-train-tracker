@@ -86,6 +86,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from src.cache import TTLCache
+from src.persistent_cache import register_cache as _register_persistent
 from src.journey_model import filter_departures
 from src.journey_model import journey as _journey
 from src.journey_model import leg as _leg
@@ -99,9 +100,9 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
 MGATE_URL = "https://fahrplan.oebb.at/bin/mgate.exe"
 AID = "OWDL4fE4ixNiPBBm"
 
-BOARD_CACHE_TTL_SECONDS = 60.0
+BOARD_CACHE_TTL_SECONDS = 90.0
 DETAILS_CACHE_TTL_SECONDS = 60.0
-SEARCH_CACHE_TTL_SECONDS = 300.0
+SEARCH_CACHE_TTL_SECONDS = 600.0
 PLAN_CACHE_TTL_SECONDS = 60.0
 
 # UIC prefix -> country, fallback when a TripSearch locL entry
@@ -112,6 +113,7 @@ _COUNTRY_BY_PREFIX = {
     "84": "nl", "88": "be", "71": "es", "70": "gb",
 }
 _cache = TTLCache(max_entries=400)
+_register_persistent("austria", _cache)
 
 AT_NOTE = (
     "ÖBB Scotty (fahrplan.oebb.at) — unofficial HAFAS endpoint, "
