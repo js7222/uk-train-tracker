@@ -5237,6 +5237,13 @@ function buildStationGraph(hub, lines, trains, maxNodes, tier) {
     if (node.lat == null && station.lat != null) {
       node.lat = station.lat; node.lon = station.lon;
     }
+    if (node.lat == null && typeof dotCoordsForStation === 'function') {
+      // Unmapped in payload but seeded in dots (Melito, Bova,
+      // Locri...): without this the Reggio south/east edges
+      // vanished and only a dashed fan/chord showed.
+      const dc = dotCoordsForStation(station, hub.country);
+      if (dc) { node.lat = dc[0]; node.lon = dc[1]; }
+    }
     if ((station.name || '').length > (node.name || '').length) {
       node.name = station.name;
     }
@@ -5807,7 +5814,7 @@ function corridorWaypoints(country, from, to) {
   if (!stationDotsData) return ferry;
   const dLat = to.lat - from.lat, dLon = to.lon - from.lon;
   const len2 = dLat * dLat + dLon * dLon;
-  if (len2 < 0.09) return ferry;  // <0.3deg: direct is fine
+  if (len2 < 0.018) return ferry;  // <~15km: direct is fine
   const len = Math.sqrt(len2);
   const cands = stationDotsData
     .filter(d => d.country === country)
@@ -5818,11 +5825,18 @@ function corridorWaypoints(country, from, to) {
         d.lon - (from.lon + t * dLon));
       return {t: t, dist: dist, imp: dotImportance(d), d: d};
     })
-    .filter(x => x.t > 0.02 && x.t < 0.98
-      && x.dist < Math.max(0.34, 0.22 * len)
+    .filter(x => x.t > 0.005 && x.t < 0.995
+      && x.dist < (len > 2 ? Math.min(1.6, 0.22 * len)
+        : Math.min(0.95, Math.max(0.34, 0.38 * len)))
       && straitCandidateOk(from.lat, from.lon, to.lat, to.lon,
         x.d.lat, x.d.lon));
-  const picked = pickCorridorCandidates(cands, len, 14)
+  const chain = (typeof corridorChain === 'function')
+    ? corridorChain([from.lat, from.lon], [to.lat, to.lon], cands)
+    : null;
+  const picked = (chain && chain.length ? chain
+      : pickCorridorCandidates(cands.filter(x =>
+          x.t > 0.02 && x.t < 0.98
+          && x.dist < Math.max(0.34, 0.22 * len)), len, 14))
     .map(x => ({name: x.d.name, code: x.d.code || '',
       lat: x.d.lat, lon: x.d.lon, mapped: true,
       _waypoint: true, _t: x.t}));
@@ -7654,6 +7668,153 @@ function scheduleOtherStationDots() {
   clearTimeout(otherDotsTimer);
   otherDotsTimer = setTimeout(renderOtherStationDots, 120);
 }
+
+// ---- universal segment guard (Reggio dashed fan, 6 Dec 2026) --
+// EVERY drawn map segment, whatever its source (routed edge,
+// other-train branch, board spine, station-graph edge), goes
+// through expandCorridor + guardRuns: a segment longer than
+// ~15km must corridor-expand through intermediate/coastal
+// waypoints; a long segment that still crosses a sea box and
+// cannot expand is suppressed (a gap reads honestly, a dashed
+// chord across the sea does not); dashed "approximate" styling
+// is only for short genuinely-uncertain segments, never long
+// chords. The Messina ferry subsegment is the one exception.
+function segKm(a, b) {
+  return Math.hypot((b[0] - a[0]) * 110.57,
+    (b[1] - a[1]) * 111.32 * Math.cos(a[0] * Math.PI / 180));
+}
+// Sea boxes where a long straight chord is certainly wrong:
+// Tyrrhenian west of Calabria, Ionian east of Sicily / south
+// of the strait, Gulf of Trieste, northern Adriatic. Coastal
+// segments expanded through their stops stay short and are
+// never suppressed; only >40km unexpanded chords are.
+const SEA_BOXES = [
+  [38.30, 39.60, 14.90, 15.45],   // Tyrrhenian, W Calabria
+  [37.40, 38.20, 15.30, 15.62],   // Ionian, E Sicily / strait S
+  [37.85, 38.30, 15.35, 15.60],   // strait W/SW of Reggio
+  [45.52, 45.78, 13.50, 13.78],   // Gulf of Trieste
+  [43.40, 45.65, 12.30, 13.75],   // N Adriatic
+];
+function segmentCrossesSea(a, b) {
+  if (isFerryCrossing(a[0], a[1], b[0], b[1])) return false;
+  for (let t = 0.08; t < 1; t += 0.08) {
+    const lat = a[0] + (b[0] - a[0]) * t;
+    const lon = a[1] + (b[1] - a[1]) * t;
+    if (SEA_BOXES.some(x => lat > x[0] && lat < x[1]
+        && lon > x[2] && lon < x[3])) return true;
+  }
+  return false;
+}
+// Split a polyline into drawable runs, dropping any subsegment
+// that is a long (>40km) sea chord. Returns array of runs.
+function guardRuns(pts) {
+  const runs = [];
+  let run = [];
+  const flush = () => { if (run.length >= 2) runs.push(run); run = []; };
+  (pts || []).forEach((pt, i) => {
+    if (i > 0) {
+      const prev = pts[i - 1];
+      if (segKm(prev, pt) > 40 && segmentCrossesSea(prev, pt)) {
+        flush();
+        run = [pt];
+        return;
+      }
+    }
+    run.push(pt);
+  });
+  flush();
+  return runs;
+}
+// Coordinates for a station that arrived unmapped: dots dataset
+// by code/name (Melito/Bova/Locri... are seeded server-side so
+// they are in dots even when an older route payload has nulls).
+function dotCoordsForStation(station, country) {
+  if (!station || !stationDotsData || !stationDotsData.length) {
+    return null;
+  }
+  const dot = findDotForPlace(stationDotsData,
+    country || station.country || null,
+    station.name, station.code || '');
+  return dot ? [dot.lat, dot.lon] : null;
+}
+// Station sequence -> drawable points: own coords, else dots,
+// else interpolate the unmapped stop between its mapped
+// neighbours (Reggio suburban halts Pellaro/Aeroporto/OMECA
+// between Reggio Centrale and San Gregorio/Melito) so the
+// line hugs the coast through every stop instead of chord-
+// ing endpoint to endpoint. Leading/trailing unmapped stops
+// with no anchor on one side are dropped, never invented.
+function filledStationPoints(stations, country) {
+  const pts = (stations || []).map(st => {
+    if (st && st.lat != null && st.lon != null) return [st.lat, st.lon];
+    return dotCoordsForStation(st, country);
+  });
+  const known = pts.map((pt, i) => pt ? i : -1).filter(i => i >= 0);
+  if (known.length < 2) return pts.filter(Boolean);
+  const first = known[0], last = known[known.length - 1];
+  for (let i = first; i <= last; i++) {
+    if (pts[i]) continue;
+    const a = Math.max(...known.filter(k => k < i));
+    const b = Math.min(...known.filter(k => k > i));
+    const f = (i - a) / (b - a);
+    pts[i] = [pts[a][0] + (pts[b][0] - pts[a][0]) * f,
+              pts[a][1] + (pts[b][1] - pts[a][1]) * f];
+  }
+  return pts.slice(first, last + 1);
+}
+// Greedy coastal chain: from the current point hop to the best
+// candidate within ~50km that makes progress toward the target.
+// L-shaped coasts (Reggio->Catanzaro via Melito/Bova/Locri/
+// Soverato) deviate 0.3deg+ from the chord, so deviation-capped
+// corridor picks chose inland Vibo/Lamezia instead; chaining
+// hop-by-hop follows the coast. Accepted only if it reaches
+// the target without a >50km hop and is not a wild detour.
+function corridorChain(p, q, cands) {
+  const total = segKm(p, q);
+  if (total < 15) return null;
+  // Dijkstra over candidate waypoints, cost = hop^2 so many
+  // short coastal hops beat one long inland hop (greedy chose
+  // Reggio->Villa->Rosarno->Catanzaro, 61km final hop, over
+  // the Ionian coast via Melito/Bova/Locri/Soverato).
+  const pool = cands.filter(x => x.t > 0.005 && x.t < 0.995);
+  const nodes = [{pt: p, t: 0, x: null}]
+    .concat(pool.map(x => ({pt: [x.d.lat, x.d.lon], t: x.t, x: x})))
+    .concat([{pt: q, t: 1, x: null}]);
+  const dist = nodes.map(() => Infinity);
+  const prev = nodes.map(() => -1);
+  const done = nodes.map(() => false);
+  dist[0] = 0;
+  for (let iter = 0; iter < nodes.length; iter++) {
+    let u = -1, best = Infinity;
+    nodes.forEach((n, i) => {
+      if (!done[i] && dist[i] < best) { best = dist[i]; u = i; }
+    });
+    if (u < 0) break;
+    done[u] = true;
+    if (u === nodes.length - 1) break;
+    nodes.forEach((n, v) => {
+      if (done[v] || v === u) return;
+      if (n.t <= nodes[u].t + 0.003 && v !== nodes.length - 1) return;
+      const hop = segKm(nodes[u].pt, n.pt);
+      if (hop < 1.5 || hop > 70) return;
+      const cost = Math.pow(hop, 2)
+        + (n.x ? n.x.dist * 10 : 0);
+      if (dist[u] + cost < dist[v]) {
+        dist[v] = dist[u] + cost;
+        prev[v] = u;
+      }
+    });
+  }
+  const last = nodes.length - 1;
+  if (!isFinite(dist[last]) || prev[last] < 0) return null;
+  const picked = [];
+  let travelled = 0;
+  for (let v = last; v > 0; v = prev[v]) {
+    travelled += segKm(nodes[prev[v]].pt, nodes[v].pt);
+    if (nodes[prev[v]].x) picked.unshift(nodes[prev[v]].x);
+  }
+  return travelled < total * 1.75 ? picked : null;
+}
 // A long straight segment between sparse stops (Firenze->Roma
 // on a Frecciarossa stopping pattern) reads as a chord cutting
 // across country — James: "It shouldn't be straight. It should
@@ -7670,8 +7831,9 @@ function corridorHubPoints(p, q) {
   const len2 = dLat * dLat + dLon * dLon;
   // Short coastal segments bend too: Trieste->Monfalcone is
   // 0.27deg and chorded the gulf; Sistiana sits 0.03deg off
-  // that chord on the real coastal line.
-  if (len2 < 0.04) return ferry.map(w => [w.lat, w.lon]);
+  // that chord on the real coastal line. Universal rule:
+  // anything over ~15km corridor-expands.
+  if (len2 < 0.018) return ferry.map(w => [w.lat, w.lon]);
   const len = Math.sqrt(len2);
   const cands = stationDotsData
     .map(d => {
@@ -7680,19 +7842,25 @@ function corridorHubPoints(p, q) {
       const dist = Math.hypot(d.lat - projLat, d.lon - projLon);
       return {t: t, dist: dist, imp: dotImportance(d), d: d};
     })
-    .filter(x => x.t > (len > 2 ? 0.02 : 0.08) && x.t < 0.92
+    .filter(x => x.t > 0.005 && x.t < 0.995
       // Long sparse segments (Reggio->Roma) bend far from the
       // chord along the coast; a 0.28deg cap excluded every
-      // Calabria hub and chorded the Tyrrhenian.
-      && x.dist < (len > 2
-        ? Math.min(0.95, 0.22 * len)
-        // Short coastal segments bend hard (Messina->Taormina
-        // via Ali Terme sits 0.09deg off a 0.44deg chord);
-        // 0.18*len excluded it and chorded the Ionian.
-        : Math.min(0.28, Math.max(0.10, 0.25 * len)))
+      // Calabria hub and chorded the Tyrrhenian. L-shaped
+      // coasts (Reggio->Catanzaro) deviate 0.3deg+; the chain
+      // below, not the deviation cap, keeps picks coastal.
+      && x.dist < (len > 2 ? Math.min(1.6, 0.22 * len)
+        : Math.min(0.95, Math.max(0.34, 0.38 * len)))
       && straitCandidateOk(p[0], p[1], q[0], q[1],
         x.d.lat, x.d.lon));
-  const picked = pickCorridorCandidates(cands, len, 16)
+  const chain = corridorChain(p, q, cands);
+  const picked = (chain && chain.length
+      ? chain
+      : pickCorridorCandidates(cands.filter(x =>
+          x.t > (len > 2 ? 0.02 : 0.08) && x.t < 0.92
+          && x.dist < (len > 2
+            ? Math.min(0.95, 0.22 * len)
+            : Math.min(0.28, Math.max(0.10, 0.25 * len)))),
+        len, 16))
     .map(x => ({pt: [x.d.lat, x.d.lon], t: x.t}));
   ferry.forEach(w => picked.push({pt: [w.lat, w.lon],
     t: ((w.lat - p[0]) * dLat + (w.lon - p[1]) * dLon) / len2}));
@@ -7721,8 +7889,11 @@ function expandCorridor(pts) {
       const ferry = seq.some((pt, j) => j > 0
         && isFerryCrossing(seq[j - 1][0], seq[j - 1][1],
           pt[0], pt[1]));
+      // Dashed approximate only for short uncertain legs;
+      // a long unexpandable leg is never a dashed chord
+      // (guardRuns suppresses it if it crosses sea).
       const approx = !ferry && !hubs.length
-        && Math.hypot(p[0] - q[0], p[1] - q[1]) > 1.2;
+        && segKm(q, p) > 15 && segKm(q, p) <= 40;
       if (approx) approximate = true;
       segments.push({pts: [q].concat(hubs, [p]),
         approximate: approx, ferry: ferry,
@@ -7766,7 +7937,10 @@ function drawRouteSegments(expanded, style, group) {
     : [{pts: expanded.pts, approximate: expanded.approximate}])
     .forEach(seg => {
       if (seg.pts.length < 2) return;
-      let run = [seg.pts[0]], runFerry = null;
+      // Universal guard: long sea chords suppressed, whatever
+      // the source (main route, branch, spine pseudo-route).
+      guardRuns(seg.pts).forEach(guarded => {
+      let run = [guarded[0]], runFerry = null;
       const flush = () => {
         if (run.length < 2) return;
         L.polyline(run, {...style,
@@ -7778,17 +7952,18 @@ function drawRouteSegments(expanded, style, group) {
           .addTo(group);
         if (runFerry) addFerryLabel(group);
       };
-      for (let i = 1; i < seg.pts.length; i++) {
-        const ferry = isFerryCrossing(seg.pts[i - 1][0],
-          seg.pts[i - 1][1], seg.pts[i][0], seg.pts[i][1]);
+      for (let i = 1; i < guarded.length; i++) {
+        const ferry = isFerryCrossing(guarded[i - 1][0],
+          guarded[i - 1][1], guarded[i][0], guarded[i][1]);
         if (runFerry !== null && ferry !== runFerry) {
           flush();
-          run = [seg.pts[i - 1]];
+          run = [guarded[i - 1]];
         }
         runFerry = ferry;
-        run.push(seg.pts[i]);
+        run.push(guarded[i]);
       }
       flush();
+      });
     });
 }
 function renderTrackMap(r, fit, others) {
@@ -7800,7 +7975,12 @@ function renderTrackMap(r, fit, others) {
   trackLayerGroup.clearLayers(); trackLayerGroup._ferryLabel = null;
   trackMapTrainMarkers = [];
   trackMapStationMarkers = [];
-  const poly = r.polyline;
+  // Through every stop: unmapped stops resolve via dots or
+  // interpolate between mapped neighbours (Reggio->Catanzaro
+  // 5536 arrived with only endpoints mapped and chorded
+  // inland); server polyline is the fallback.
+  const filledPoly = filledStationPoints(r.stations, r.country);
+  const poly = filledPoly.length >= 2 ? filledPoly : r.polyline;
   // A fit (new train) resets LOD to the default tier; that fit
   // zoom becomes the base the user's zoom steps are measured from.
   const routeKey = r.country + ':' + r.service_id;
@@ -7832,10 +8012,11 @@ function renderTrackMap(r, fit, others) {
       // hubs on any long sparse segment — never one straight
       // chord across country. No hub on the corridor = faded
       // dashed approximate.
-      const rawPts = (run.dir === 'after'
-        ? [[forkStation.lat, forkStation.lon]].concat(runStations.map(s => [s.lat, s.lon]))
-        : runStations.map(s => [s.lat, s.lon]).concat([[forkStation.lat, forkStation.lon]]))
-        .filter(validLatLon);
+      const branchStations = run.dir === 'after'
+        ? [forkStation].concat(runStations)
+        : runStations.concat([forkStation]);
+      const rawPts = filledStationPoints(branchStations,
+        c.route.country).filter(validLatLon);
       const expanded = expandCorridor(rawPts);
       if (expanded.pts.length >= 2) {
         drawRouteSegments(expanded,
@@ -8078,10 +8259,16 @@ function renderStationLinesMap(fit) {
     const b = graph.nodeById.get(e.b);
     // Through every intermediate stop of the trains using this
     // segment (e.via), never a sparse-stop chord skipping them.
-    const pts = expandCorridor([[a.lat, a.lon]]
-      .concat((e.via || []).map(s => [s.lat, s.lon]))
-      .concat([[b.lat, b.lon]])
-      .filter(p => p[0] != null && p[1] != null)).pts;
+    // Through every intermediate stop, unmapped ones resolved
+    // via dots or interpolated between mapped neighbours —
+    // never a sparse-stop chord skipping them (Reggio south
+    // via Pellaro/Aeroporto, east via Melito/Bova/Locri).
+    const edgeStations = [{name: a.name, code: a.code,
+        lat: a.lat, lon: a.lon}]
+      .concat(e.via || [])
+      .concat([{name: b.name, code: b.code, lat: b.lat, lon: b.lon}]);
+    const pts = expandCorridor(
+      filledStationPoints(edgeStations, hub.country)).pts;
     if (pts.length < 2) return;
     const far = pts.some(p => !inView(p));
     e.far = far;
@@ -8105,8 +8292,12 @@ function renderStationLinesMap(fit) {
     // (live 15:47, 6 Dec 2026; routed-payload harness). The
     // solid edge clipped at the viewport already shows the
     // direction continuing off-map.
-    const clipped = clipPts(0.05);
-    if (clipped.length < 2) return;
+    const clippedAll = clipPts(0.05);
+    if (clippedAll.length < 2) return;
+    // Universal guard on station edges too: a long segment
+    // crossing sea that corridor expansion could not fix is
+    // suppressed, not dashed across the water.
+    guardRuns(clippedAll).forEach(clipped => {
     // Only the strait subsegment is dashed + labelled; the
     // rest of a Reggio->Palermo edge stays solid coastal.
     let run = [clipped[0]], runFerry = null;
@@ -8137,6 +8328,7 @@ function renderStationLinesMap(fit) {
       run.push(clipped[i]);
     }
     flushEdge();
+    });
   });
   // Ferry label is a geographic feature of the strait: show it
   // whenever the hub is near Messina/Reggio, even if this

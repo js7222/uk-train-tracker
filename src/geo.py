@@ -169,6 +169,44 @@ SEED_BY_NAME: dict[str, dict[str, tuple[float, float]]] = {
         "rosarno": (38.488699, 15.9701018),
         "vibo valentia pizzo": (38.7146678, 16.1398896),
         "amantea": (39.1342924, 16.0684033),
+        # Ionian coast Reggio->Catanzaro + Reggio suburban +
+        # Tyrrhenian coast Villa->Lamezia (Nominatim railway
+        # results, 6 Dec 2026): every stop on 5536/5639/
+        # 21555 (Reggio<->Catanzaro Lido) and 21947/21955
+        # (Melito<->Villa) was unmapped, so the station map
+        # drew a dashed fan / straight inland chord instead
+        # of the coastal line through Melito, Bova, Locri,
+        # Soverato. Remaining suburban halts (Pellaro,
+        # Aeroporto, OMECA, Lido, Pentimele, Archi, Scilla,
+        # Zambrone) have no Nominatim railway result and
+        # stay honestly unmapped; the client interpolates
+        # them between mapped neighbours.
+        "melito di porto salvo": (37.916705, 15.7814603),
+        "bova marina": (37.930254, 15.9239253),
+        "brancaleone": (37.9654601, 16.1033188),
+        "bianco": (38.0890649, 16.1532938),
+        "bovalino": (38.1490806, 16.180564),
+        "locri": (38.2331919, 16.264793),
+        "siderno": (38.2707944, 16.3020084),
+        "gioiosa jonica": (38.3000373, 16.3309736),
+        "roccella jonica": (38.3220326, 16.4068881),
+        "monasterace stilo": (38.4374793, 16.5743362),
+        "soverato": (38.6842741, 16.549437),
+        "reggio di calabria s gregorio": (38.0587304, 15.6509279),
+        "reggio calabria san gregorio": (38.0587304, 15.6509279),
+        "reggio di calabria gallico": (38.1652583, 15.6507409),
+        "reggio di calabria catona": (38.185699, 15.6411968),
+        "bagnara": (38.2827249, 15.8003178),
+        "palmi": (38.3649618, 15.8444046),
+        "mileto": (38.5770976, 16.0599638),
+        "pizzo": (38.726357, 16.1506026),
+        "vibo marina": (38.7137134, 16.1202384),
+        "briatico": (38.7253877, 16.0253572),
+        "parghelia": (38.6833153, 15.9250253),
+        "tropea": (38.6722638, 15.894614),
+        "ricadi capo vaticano": (38.6306607, 15.839866),
+        "joppolo": (38.5803246, 15.8970675),
+        "nicotera": (38.5493415, 15.9337481),
     },
     "be": {
         "brussels south": (50.836, 4.336),

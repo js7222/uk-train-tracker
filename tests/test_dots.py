@@ -79,6 +79,26 @@ class TestStationDots(unittest.TestCase):
             self.assertIn(name, by_name)
             self.assertEqual(by_name[name]["imp"], 3, name)
 
+    def test_ionian_coast_stops_seeded(self):
+        # Reggio dashed fan (live 16:00, 6 Dec 2026): every
+        # stop on Reggio<->Catanzaro Lido and Melito<->Villa
+        # arrived unmapped, so south/east edges vanished or
+        # chorded inland/across the sea. Nominatim railway
+        # coords seeded; ViaggiaTreno spellings must resolve
+        # local-only (no network in route builds).
+        for name, lat, lon in [
+                ("Melito DI PORTO SALVO", 37.916705, 15.7814603),
+                ("BOVA Marina", 37.930254, 15.9239253),
+                ("LOCRI", 38.2331919, 16.264793),
+                ("Soverato", 38.6842741, 16.549437),
+                ("Reggio DI Calabria S.gregorio",
+                 38.0587304, 15.6509279),
+                ("PALMI", 38.3649618, 15.8444046),
+                ("Tropea", 38.6722638, 15.894614)]:
+            self.assertEqual(
+                geo.geocode_station(name, "it", network=False),
+                (lat, lon), name)
+
     def test_messina_strait_dots_carry_codes(self):
         # Reggio/Villa/Messina map hang (6 Dec 2026): dots had
         # no code and board names are abbreviated, so hub
