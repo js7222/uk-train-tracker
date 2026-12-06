@@ -156,6 +156,12 @@ SEED_BY_NAME: dict[str, dict[str, tuple[float, float]]] = {
         "cefalu": (38.0328026, 14.0195567),
         "termini imerese": (37.9798582, 13.7041153),
         "taormina giardini": (37.8453997, 15.2827301),
+        # East Sicily coast between Messina and Taormina
+        # (Nominatim railway, 6 Dec 2026): routed 1962 edge
+        # Messina->Taormina chorded the Ionian without them.
+        "scaletta zanclea": (38.0455908, 15.4629156),
+        "ali terme": (38.0051941, 15.4235186),
+        "letojanni": (37.8774550, 15.3032790),
         "giarre riposto": (37.7302567, 15.1936463),
         "acireale": (37.5957062, 15.1617566),
         "augusta": (37.2433481, 15.2185858),

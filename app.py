@@ -7686,7 +7686,10 @@ function corridorHubPoints(p, q) {
       // Calabria hub and chorded the Tyrrhenian.
       && x.dist < (len > 2
         ? Math.min(0.95, 0.22 * len)
-        : Math.min(0.28, Math.max(0.06, 0.18 * len)))
+        // Short coastal segments bend hard (Messina->Taormina
+        // via Ali Terme sits 0.09deg off a 0.44deg chord);
+        // 0.18*len excluded it and chorded the Ionian.
+        : Math.min(0.28, Math.max(0.10, 0.25 * len)))
       && straitCandidateOk(p[0], p[1], q[0], q[1],
         x.d.lat, x.d.lon));
   const picked = pickCorridorCandidates(cands, len, 16)
@@ -8097,19 +8100,11 @@ function renderStationLinesMap(fit) {
       }
       return out;
     };
-    if (far) {
-      // Direction continuing off-map: faded dashed underlay,
-      // clipped just past the viewport — the unclipped version
-      // drew faint dashes the whole way to Roma/Palermo across
-      // the Tyrrhenian (live Reggio map, 6 Dec 2026).
-      const under = clipPts(0.35);
-      if (under.length >= 2) {
-        L.polyline(under, {color: e.color, weight: weight,
-          opacity: 0.3, dashArray: '4 6',
-          className: 'station-graph-edge station-graph-edge-far'})
-          .addTo(trackLayerGroup);
-      }
-    }
+    // NO far-edge dashed underlay: even clipped at pad 0.35 it
+    // fanned dashed chords west/SW across the sea from Reggio
+    // (live 15:47, 6 Dec 2026; routed-payload harness). The
+    // solid edge clipped at the viewport already shows the
+    // direction continuing off-map.
     const clipped = clipPts(0.05);
     if (clipped.length < 2) return;
     // Only the strait subsegment is dashed + labelled; the
@@ -8143,6 +8138,13 @@ function renderStationLinesMap(fit) {
     }
     flushEdge();
   });
+  // Ferry label is a geographic feature of the strait: show it
+  // whenever the hub is near Messina/Reggio, even if this
+  // board has no Sicily train or the ferry edge is tier-pruned
+  // / clipped — live Reggio showed no label at all (15:47).
+  if (hubPt && Math.hypot(hubPt[0] - 38.20, hubPt[1] - 15.60) < 0.45) {
+    addFerryLabel(trackLayerGroup);
+  }
   graph.nodes.forEach(n => {
     if (n.lat == null || n.lon == null) return;
     if (!showStations && !n.isHub) return;
