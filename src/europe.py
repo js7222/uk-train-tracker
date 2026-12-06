@@ -1088,8 +1088,12 @@ class ItalyProvider:
             # DATE (midnight), not departure: never present it
             # as a 00:00 departure (RJ 84 live check). Origin
             # name falls back to the seeded station list by
-            # code; category from the query is preserved so
-            # cross-country dedupe can match ÖBB's "RJ 84".
+            # code. uid is the bare number from the source —
+            # NEVER echo the query category: "RJ 84" resolving
+            # to regional 84 Laveno->Milano Cadorna was
+            # mislabelled "RJ 84" (James, 6 Dec 2026). A real
+            # cross-border RJ keeps its category via the ÖBB
+            # row / same-train enrichment in the page.
             if not origin_name:
                 origin_name = next(
                     (s["stationName"] for s in IT_FALLBACK
@@ -1097,8 +1101,7 @@ class ItalyProvider:
             sched = _hhmm(dep) if dep else ""
             if sched == "00:00":
                 sched = ""
-            cat = str(number or "").strip().upper()
-            uid = cat if re.match(r"^[A-Z]+ \d+$", cat) else bare
+            uid = bare
             out.append({
                 "service_id": sid, "uid": uid, "country": "it",
                 "operator": "Trenitalia",

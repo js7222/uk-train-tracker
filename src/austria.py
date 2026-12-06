@@ -525,7 +525,9 @@ class AustriaProvider:
             origin_loc = loc_by_id.get(origin_id) or {}
             dest_loc = loc_by_id.get(dest_id) or {}
             out.append({
-                "service_id": sid, "uid": _uid(prod) or query,
+                # uid from the source product only; never echo
+                # the typed query as a category.
+                "service_id": sid, "uid": _uid(prod) or num,
                 "country": group_country, "operator": "ÖBB",
                 "origin": _clean_name(origin_loc.get("name") or "")
                 or _known_names.get(origin_id) or "",

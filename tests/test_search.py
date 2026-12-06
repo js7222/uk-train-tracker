@@ -70,7 +70,7 @@ class TestItalyDirectTrainSearch(unittest.TestCase):
         europe._upstream_cache.clear()
         self.italy = europe.PROVIDERS["it"]
 
-    def test_rj84_no_midnight_departure_category_kept(self):
+    def test_rj84_no_midnight_departure_uid_not_echoed(self):
         payload = [{"codOrigine": "S02593",
                     "dataPartenza": 1796511600000,
                     "origine": "", "destinazione": ""}]
@@ -78,7 +78,9 @@ class TestItalyDirectTrainSearch(unittest.TestCase):
                                return_value=payload) as get:
             out = self.italy.search_train("RJ 84")
         self.assertEqual(len(out), 1)
-        self.assertEqual(out[0]["uid"], "RJ 84")
+        # uid/category from source only: ViaggiaTreno gives a
+        # bare number, never echo the query's "RJ" prefix.
+        self.assertEqual(out[0]["uid"], "84")
         self.assertEqual(out[0]["scheduled"], "")  # never 00:00
         self.assertEqual(out[0]["origin"], "Venezia S. Lucia")
         # Direct lookup only: cercaNumeroTreno (+ andamento route
@@ -130,6 +132,20 @@ class TestItalyDirectTrainSearch(unittest.TestCase):
             out = self.italy.search_train("1588")
         self.assertEqual(out[0]["origin"],
                          "Reggio di Calabria Centrale")
+
+    def test_regional_84_not_mislabelled_rj(self):
+        # Live 6 Dec 2026: "RJ 84" IT lookup resolves regional
+        # 84 Laveno -> Milano Cadorna; it must stay bare "84".
+        payload = [{"codOrigine": "S01301",
+                    "dataPartenza": 1796511600000,
+                    "origine": "LAVENO",
+                    "destinazione": "MILANO CADORNA"}]
+        with mock.patch.object(europe, "_get_json",
+                               return_value=payload):
+            out = self.italy.search_train("RJ 84")
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["uid"], "84")
+        self.assertNotIn("RJ", out[0]["uid"])
 
     def test_dedupe_same_service(self):
         payload = [{"codOrigine": "S02593",

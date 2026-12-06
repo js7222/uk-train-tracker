@@ -2212,7 +2212,7 @@ function applyLineTransform() {
 // Called at the end of every line render with the focus point
 // (hub / tracked train). New selection = fit; same selection
 // keeps the user's scale/pan across refreshes and tier redraws.
-function fitLineViewport(focusX, focusY, focusKey, maxHeight) {
+function fitLineViewport(focusX, focusY, focusKey, maxHeight, opts) {
   initLineZoomGestures();
   const container = document.getElementById('trackLine');
   const inner = document.getElementById('trackLineInner');
@@ -2221,14 +2221,29 @@ function fitLineViewport(focusX, focusY, focusKey, maxHeight) {
   const cw = container.clientWidth || 390;
   const W = parseFloat(inner.style.width) || cw;
   const H = parseFloat(inner.style.height) || 340;
-  const viewH = Math.max(220, Math.min(H, maxHeight || 560));
+  const maxH = maxHeight || 560;
+  // Train view passes a fit floor: fitting a 23-stop route
+  // whole on a phone scaled labels to ~6px (Roma->Pisa,
+  // James 17:21 6 Dec 2026). Below the floor the diagram
+  // instead centres on the tracked train at readable size
+  // and pans/zooms; zoom-out still reaches the whole route.
+  const minFit = (opts && opts.minFitScale) || 0;
+  lineZoom.fitScale = Math.max(minFit,
+    Math.min(1, cw / W, maxH / H));
+  // Height adapts to the fitted content: no huge empty area
+  // below a short diagram (same screenshot).
+  const viewH = Math.max(220,
+    Math.min(maxH, Math.ceil(H * lineZoom.fitScale)));
   container.style.height = viewH + 'px';
-  lineZoom.fitScale = Math.min(1, cw / W, viewH / H);
   if (lineZoom.key !== focusKey) {
     lineZoom.key = focusKey;
     lineZoom.scale = lineZoom.fitScale;
-    lineZoom.tx = (cw - W * lineZoom.scale) / 2;
-    lineZoom.ty = (viewH - H * lineZoom.scale) / 2;
+    lineZoom.tx = W * lineZoom.scale <= cw
+      ? (cw - W * lineZoom.scale) / 2
+      : cw / 2 - lineFocus.x * lineZoom.scale;
+    lineZoom.ty = H * lineZoom.scale <= viewH
+      ? (viewH - H * lineZoom.scale) / 2
+      : viewH / 2 - lineFocus.y * lineZoom.scale;
     diagramZoom = 0;
   }
   applyLineTransform();
@@ -3364,6 +3379,14 @@ async function searchTrainDirect(number, seq) {
   // row in its own group — never dedupe a country away.
   // Dedupe merges only within the same country group.
   const fillGaps = (dst, src) => {
+    // Category only from a source row for the SAME train,
+    // proven by an overlapping place BEFORE any filling —
+    // never from a blank route or the typed query (regional
+    // 84 Laveno->Milano Cadorna must not become "RJ 84").
+    const places = s => [normPlace(s.origin),
+      normPlace(s.destination)].filter(Boolean);
+    const overlap = places(dst).some(x => places(src).some(y =>
+      x === y || x.includes(y) || y.includes(x)));
     ['origin', 'destination', 'scheduled', 'operator'].forEach(k => {
       if ((!dst[k] || dst[k] === '00:00') && src[k]
           && src[k] !== '00:00') dst[k] = src[k];
@@ -3371,7 +3394,9 @@ async function searchTrainDirect(number, seq) {
     if (dst.delay_minutes == null) {
       dst.delay_minutes = src.delay_minutes;
     }
-    if (!trainCat(dst) && trainCat(src)) dst.uid = src.uid;
+    if (!trainCat(dst) && trainCat(src) && overlap) {
+      dst.uid = src.uid;
+    }
   };
   const addFound = s => {
     found.forEach(f => {
@@ -3431,8 +3456,18 @@ async function searchTrainDirect(number, seq) {
       }
       return 0;
     }));
+    // Category query ("RJ 84"): the group holding the
+    // exact-category train ranks first (ÖBB RJ above
+    // Trenitalia regional 84), then the usual country order.
+    const queryCat = cat.toUpperCase();
+    const groupRank = c => {
+      if (!queryCat) return 1;
+      return groups.get(c).some(s => trainCat(s) === queryCat)
+        ? 0 : 1;
+    };
     const present = GROUP_ORDER.filter(c => groups.has(c))
-      .concat([...groups.keys()].filter(c => !GROUP_ORDER.includes(c)));
+      .concat([...groups.keys()].filter(c => !GROUP_ORDER.includes(c)))
+      .sort((a, b) => groupRank(a) - groupRank(b));
     if (countryFilter !== 'all' && !groups.has(countryFilter)) {
       countryFilter = 'all';
     }
@@ -8738,15 +8773,18 @@ function renderLineView(r, others) {
     const sideBranches = branches.filter(c => c.side === side);
     const rows = [...new Set(sideBranches.map(c => c.row))]
       .sort((a, b) => a - b);
-    // Short stub lanes: fixed modest offsets, never a
-    // full-height vertical drop to a distant lane.
+    // Short stub lanes: fixed modest offsets, capped so the
+    // connector vertical is a stub, never a full-height line
+    // (Roma->Pisa screenshot: pale verticals spanning the
+    // whole diagram). Rows beyond the cap share the outer
+    // lane; their stubs are short and x-separated.
     rows.forEach(row => {
       const inRow = sideBranches.filter(c => c.row === row);
-      const offset = 58 + row * 38;
+      const offset = 54 + Math.min(row, 2) * 24;
       inRow.forEach(c => { c.offset = offset; });
       const extent = Math.max(...inRow.map(c => c.extent));
       branchTotal[side] = Math.max(branchTotal[side],
-        offset + Math.min(extent, 44));
+        offset + Math.min(extent, 40));
     });
   });
   // Main label in its own band at the very top, wrapped/clamped
@@ -8755,10 +8793,17 @@ function renderLineView(r, others) {
   const mainLabelWidth = Math.max(56, Math.min(width - 4,
     Math.ceil(mainLabelText.length * 6.7) + 10));
   const mainLabelHeight = labelBoxHeight(mainLabelText, mainLabelWidth, true);
-  const mainY = mainLabelHeight + 10
+  const aboveExtent = mainLabelHeight + 10
     + Math.max(mainPlan.aboveH, branchTotal.above) + 6;
-  const height = mainY
-    + Math.max(mainPlan.belowH, branchTotal.below) + 10;
+  const belowExtent = Math.max(mainPlan.belowH,
+    branchTotal.below) + 10;
+  // Centre the main route vertically: pad the shallower side
+  // so mainY sits at mid-height instead of near the top with
+  // a huge empty area below (Roma->Pisa screenshot).
+  const mainY = aboveExtent
+    + Math.max(0, (belowExtent - aboveExtent) / 2);
+  const height = mainY + belowExtent
+    + Math.max(0, (aboveExtent - belowExtent) / 2);
   branches.forEach(c => {
     c.y = mainY + (c.side === 'above' ? -c.offset : c.offset);
     c.segments.forEach(seg => { seg.y = c.y; });
@@ -9125,7 +9170,7 @@ function renderLineView(r, others) {
   fitLineViewport(
     trackedDot ? parseFloat(trackedDot.el.style.left) : width / 2,
     trackedDot ? parseFloat(trackedDot.el.style.top) : 80,
-    'train:' + r.service_id, 620);
+    'train:' + r.service_id, 620, {minFitScale: 0.92});
 }
 // Station graph, line view: one network diagram. Shared
 // segments are single edges, branches fork at shared stations,
