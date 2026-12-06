@@ -226,6 +226,27 @@ are encoded in the URL hash (`others=on|off`,
 `stations=on|off`) and restored on load. The toggles win over
 zoom at every level.
 
+**Loading feedback.** Every wait says so in plain words inside
+the box itself, from the instant of search/selection until data
+lands — never a blank box. Search shows "Looking for
+'treviso'…" and results stream in per country as they arrive
+(4s budget each; after 2s the box names the countries still
+being checked, e.g. "Still checking France, Germany…"), with
+already-shown results never reordering. Typing is debounced;
+final results are cached per query for 5 minutes. Station open
+shows the heading at once, "Looking for trains at Treviso
+Centrale…" in the board box, departures/arrivals filling
+progressively, and "Drawing the routes…" over the diagram
+("Found departures — still drawing routes…" while stages
+complete). Train open shows "Loading train… / stops… / other
+trains…" placeholders. Refreshes keep existing data visible
+with an "Updating…" note; a slow first fetch (cold Render
+instance) shows "Waking up the server…" after 3s. Errors are
+plain words with a Try again button; timeouts are named. The
+search placeholder teaches by example ("Station or train
+number — e.g. Treviso or RJ 84") with a one-line dismissible
+hint under the box that retires after the first selection.
+
 **Zoom level-of-detail.** Zooming in shows more trains, zooming
 out fewer — always the most relevant first. Five detail tiers
 (0 furthest out … 4 closest in); tier 2 is the default and

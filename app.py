@@ -481,6 +481,14 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .line-train-label{position:absolute;transform:translateX(-50%);font-size:11px;line-height:13px;font-weight:bold;text-align:center;width:72px;white-space:nowrap;color:#b45309}
 #trackSearchResults div{padding:6px 4px;cursor:pointer}
 #trackSearchResults div:hover{background:#eef}
+#trackSearchResults div.search-status{cursor:default;color:#555;font-size:14px}
+#trackSearchResults div.search-status:hover{background:none}
+#trackHint{display:flex;gap:8px;align-items:flex-start;margin:6px 0;color:#334155;font-size:14px}
+#trackHint button{padding:0 6px;line-height:1.4}
+#wakeNote,#trackUpdating,#diagramStatus{margin:6px 0;color:#475569;font-size:14px}
+.loading-note{color:#475569}
+.skeleton-row{height:14px;margin:8px 0;border-radius:4px;background:linear-gradient(90deg,#e2e8f0,#f1f5f9,#e2e8f0);background-size:200% 100%;animation:skeleton-pulse 1.2s ease-in-out infinite}
+@keyframes skeleton-pulse{0%{background-position:100% 0}100%{background-position:-100% 0}}
 .track-mode-toggle{display:flex;gap:0;margin:12px 0 8px}
 .track-mode-toggle button{flex:1;padding:9px 14px;border:1px solid #888;background:#eee;font-size:16px}
 .track-mode-toggle button:first-child{border-radius:6px 0 0 6px}
@@ -651,10 +659,12 @@ small{color:#555}
 <button id="stationModeBtn" aria-pressed="false" onclick="setTrackMode('station')">Station</button>
 </div>
 <form id="trackSearch" class="track-search" onsubmit="submitTrackSearch(event)">
-<input id="trackSearchInput" placeholder="Station or train number" size="28" autocomplete="off" oninput="trackUnifiedSearch()">
+<input id="trackSearchInput" placeholder="Station or train number — e.g. Treviso or RJ 84" size="28" autocomplete="off" oninput="trackSearchInputChanged()">
 <button type="submit">Search</button>
 </form>
-<div id="trackSearchResults"></div>
+<div id="trackHint" style="display:none"><span>Type a station (Treviso) or a train number with its station (RJ 84 Venezia), then tap a result.</span><button type="button" aria-label="Dismiss hint" onclick="dismissTrackHint()">×</button></div>
+<div id="wakeNote" style="display:none" aria-live="polite">Waking up the server…</div>
+<div id="trackSearchResults" aria-live="polite"></div>
 <div class="track-controls">
 <span>View: <button id="mapViewBtn" class="viewbtn active" onclick="setTrackView('map')">Map</button>
 <button id="lineViewBtn" class="viewbtn" onclick="setTrackView('line')">Line</button></span>
@@ -677,9 +687,11 @@ small{color:#555}
 </div>
 </div>
 <div id="beDisturbances" style="display:none"><h3>Disruptions in Belgium</h3><div id="beDisturbancesList"></div></div>
-<div id="trackInfo"><p>Search for a station or train number.</p></div>
+<div id="trackInfo"><p>Search for a station or train number — e.g. Treviso, or RJ 84 Venezia.</p></div>
+<p id="trackUpdating" style="display:none" aria-live="polite"><small>Updating…</small></p>
 <p id="lodHint" style="display:none" aria-live="polite"><small></small></p>
 <div id="trackDiagram">
+<p id="diagramStatus" style="display:none" aria-live="polite"></p>
 <div id="trackMap"></div>
 <div id="trackLine" style="display:none"><div id="trackLineInner"></div></div>
 <p id="trackSpreadNote" style="display:none"><small>Overlapping trains spread apart.</small></p>
@@ -716,6 +728,49 @@ let applyingHash = false;
 // UK data source from /api/status: 'demo', 'darwin', or null until
 // known. The banner is shown only for UK demo data on screen.
 let ukDataSource = null;
+// Loading feedback (end-user report, 6 Dec 2026: "I need a clear
+// message, in the box, to say it is looking for data"). Plain
+// words inside the box itself, from the instant of search or
+// selection until data lands — never a blank box, never only a
+// spinner. The helpers below own the shared indicators:
+//   #wakeNote      first fetch slow (Render cold start)
+//   #trackUpdating refresh over data already on screen
+//   #diagramStatus graph/train diagram still being drawn
+//   #trackHint     one-line guidance under the search box
+let serverAwake = false;  // any api() call has succeeded
+let wakeTimer = null;
+function noteServerAwake() {
+  serverAwake = true;
+  if (wakeTimer) { clearTimeout(wakeTimer); wakeTimer = null; }
+  const el = document.getElementById('wakeNote');
+  if (el) el.style.display = 'none';
+}
+let updatingCount = 0;
+function setUpdating(delta) {
+  updatingCount = Math.max(0, updatingCount + delta);
+  const el = document.getElementById('trackUpdating');
+  if (el) el.style.display = updatingCount > 0 ? 'block' : 'none';
+}
+function setDiagramStatus(text) {
+  const el = document.getElementById('diagramStatus');
+  if (!el) return;
+  el.textContent = text || '';
+  el.style.display = text ? 'block' : 'none';
+}
+function dismissTrackHint() {
+  const el = document.getElementById('trackHint');
+  if (el) el.style.display = 'none';
+  try { localStorage.setItem('ttHintDismissed', '1'); } catch (e) {}
+}
+function maybeShowTrackHint() {
+  let dismissed = false;
+  try { dismissed = localStorage.getItem('ttHintDismissed') === '1'; }
+  catch (e) {}
+  const el = document.getElementById('trackHint');
+  if (el) el.style.display = dismissed ? 'none' : 'flex';
+}
+// First successful selection retires the hint for good.
+function noteSuccessfulSelection() { dismissTrackHint(); }
 
 async function api(path, timeoutMs, onCtrl) {
   // Upstreams can hang (cold Render instance, flaky ViaggiaTreno):
@@ -728,10 +783,22 @@ async function api(path, timeoutMs, onCtrl) {
   const ctrl = new AbortController();
   if (onCtrl) onCtrl(ctrl);
   const timer = setTimeout(() => ctrl.abort(), limit);
+  // Cold Render instance: if nothing has answered yet and this
+  // first fetch is still pending after 3s, say so in plain words
+  // instead of leaving a blank box.
+  if (!serverAwake && !wakeTimer) {
+    wakeTimer = setTimeout(() => {
+      wakeTimer = null;
+      if (serverAwake) return;
+      const el = document.getElementById('wakeNote');
+      if (el) el.style.display = 'block';
+    }, 3000);
+  }
   try {
     const r = await fetch(path, {signal: ctrl.signal});
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    noteServerAwake();
     return j;
   } catch (e) {
     if (e.name === 'AbortError') throw new Error('Request timed out — the data source did not respond in ' + (limit / 1000) + ' seconds');
@@ -999,6 +1066,7 @@ function trackTrain(a, b) {
   // serviceId) from the older disabled panes.
   const serviceId = b || a;
   const country = b ? a : countryFromServiceId(serviceId);
+  noteSuccessfulSelection();
   showPane('track', document.getElementById('tab-track'));
   startTracking(country, serviceId);
 }
@@ -1620,7 +1688,7 @@ function setTrackMode(mode) {
       if (st) showStationDetails(r.country, st);
     } else {
       document.getElementById('trackInfo').innerHTML =
-        '<p>Search for a station.</p>';
+        '<p>Search for a station — e.g. Treviso.</p>';
       clearTrackRender();
     }
   } else if (trackCurrent) {
@@ -1638,7 +1706,7 @@ function setTrackMode(mode) {
     loadRoute(false);
   } else {
     document.getElementById('trackInfo').innerHTML =
-      '<p>Search for a station or train number.</p>';
+      '<p>Search for a station or train number — e.g. Treviso, or RJ 84 Venezia.</p>';
     document.getElementById('nearbyList').innerHTML =
       '<p>No train selected yet.</p>';
     clearTrackRender();
@@ -1661,7 +1729,7 @@ function closeStationPanel() {
   trackMode = 'station';
   applyTrackModeVisibility();
   document.getElementById('trackInfo').innerHTML =
-    '<p>Search for a station.</p>';
+    '<p>Search for a station — e.g. Treviso.</p>';
   clearTrackRender();
   updateHash();
 }
@@ -1698,7 +1766,7 @@ function startTracking(countryArg, serviceIdArg) {
     trackMode = 'train';
     applyTrackModeVisibility();
     document.getElementById('trackInfo').innerHTML =
-      '<p>Search for a station or train number.</p>';
+      '<p>Search for a station or train number — e.g. Treviso, or RJ 84 Venezia.</p>';
     return;
   }
   const country = countryArg || countryFromServiceId(serviceId);
@@ -1732,6 +1800,15 @@ function startTracking(countryArg, serviceIdArg) {
     document.getElementById('nearbyList').innerHTML =
       '<p>Loading other trains…</p>';
     document.getElementById('trackInfo').innerHTML = '<p>Loading train…</p>';
+    // Stops placeholder in its own box, replaced when the route
+    // lands; nearby fills independently with its label above.
+    const stopsList = document.getElementById('stopsList');
+    if (stopsList) {
+      stopsList.innerHTML = '<p class="loading-note">Loading stops…</p>'
+        + '<div class="skeleton-row"></div>'
+        + '<div class="skeleton-row"></div>';
+    }
+    applyTrackModeVisibility();
   }
   updateReplayControls();
   updateHash();
@@ -1769,7 +1846,7 @@ function stopTracking() {
     trackMode = 'train';
     applyTrackModeVisibility();
     document.getElementById('trackInfo').innerHTML =
-      '<p>Search for a station or train number.</p>';
+      '<p>Search for a station or train number — e.g. Treviso, or RJ 84 Venezia.</p>';
     clearTrackRender();
     updateHash();
     updateBanner();
@@ -1840,70 +1917,140 @@ function currentSearchStation() {
   }
   return null;
 }
-async function fetchStationSearchResults(q) {
-  const one = (path, country, mapFn) => api(path).then(r =>
-    (r.stations || []).map(mapFn).map(s => ({...s, country: country}))).catch(() => []);
-  const perCountry = await Promise.all([
-    one('/api/stations?q=' + encodeURIComponent(q), 'uk',
-        s => ({name: s.stationName, code: s.crsCode})),
-    one('/api/europe/stations?country=it&q=' + encodeURIComponent(q), 'it',
-        s => ({name: s.stationName, code: s.stationId})),
-    one('/api/europe/stations?country=be&q=' + encodeURIComponent(q), 'be',
-        s => ({name: s.stationName, code: s.stationId})),
-    one('/api/europe/stations?country=de&q=' + encodeURIComponent(q), 'de',
-        s => ({name: s.stationName, code: s.stationId})),
-    one('/api/europe/stations?country=at&q=' + encodeURIComponent(q), 'at',
-        s => ({name: s.stationName, code: s.stationId})),
-    one('/api/europe/stations?country=es&q=' + encodeURIComponent(q), 'es',
-        s => ({name: s.stationName, code: s.stationId})),
-    one('/api/europe/stations?country=fr&q=' + encodeURIComponent(q), 'fr',
-        s => ({name: s.stationName, code: s.stationId})),
-    one('/api/europe/stations?country=ch&q=' + encodeURIComponent(q), 'ch',
-        s => ({name: s.stationName, code: s.stationId})),
-  ]);
-  // Exact/prefix name matches first across the merged list, so
-  // searching "Venezia" puts Venezia S.lucia and Venezia Mestre
-  // at the top; identical normalised names from different
-  // sources dedupe to one result. (Providers filter their own
-  // international station lists to domestic stations, so the
-  // country tag says where the station actually is.)
-  // Diacritic/apostrophe-insensitive, with San/Santa/Santo/Sant
-  // folded to "s" so "San Dona di Piave" ranks ViaggiaTreno's
+// Station search fans out to eight countries. It used to wait
+// for ALL of them (Promise.all) before showing anything, so one
+// slow source — Germany's upstream can hang to its 20s timeout —
+// left a blank box under "Searching…" long after Italy had
+// answered (Treviso report, 6 Dec 2026). Now: each country gets
+// a 4s budget, results render as they land (fast countries
+// first), already-shown results never reorder under the user's
+// finger (later arrivals append below), and after 2s the box
+// names the countries still being checked. Final results are
+// cached per query for 5 minutes.
+const SEARCH_COUNTRY_TIMEOUT_MS = 4000;
+const SEARCH_SLOW_NOTE_MS = 2000;
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const stationSearchCache = new Map();
+function stationSearchNorm(v) {
+  // Diacritic/apostrophe-insensitive, San/Santa/Santo/Sant folded
+  // to "s" so "San Dona di Piave" ranks ViaggiaTreno's
   // abbreviated "S.dona` Di Piave-jesolo" as a prefix match.
-  const norm = v => String(v || '').toLowerCase()
+  return String(v || '').toLowerCase()
     .normalize('NFD').replace(/[\\u0300-\\u036f]/g, '')
     .replace(/[^a-z0-9]+/g, ' ').trim().split(' ')
     .map(w => ['san', 'santa', 'santo', 'sant'].includes(w) ? 's' : w)
     .join(' ');
-  const needle = norm(q);
+}
+function rankStationResults(list, q) {
+  const needle = stationSearchNorm(q);
   const rank = name => {
-    const n = norm(name);
+    const n = stationSearchNorm(name);
     if (n === needle) return 0;
     if (n.indexOf(needle) === 0) return 1;
     if (n.split(' ').some(w => w.indexOf(needle) === 0)) return 2;
     return 3;
   };
-  const seen = new Set();
-  return perCountry.flat()
-    .map((s, i) => ({s: s, i: i, rank: rank(s.name)}))
+  return list.map((s, i) => ({s: s, i: i, rank: rank(s.name)}))
     .sort((a, b) => a.rank - b.rank || a.i - b.i)
-    .filter(({s}) => {
-      const k = norm(s.name);
-      if (!k || seen.has(k)) return false;
-      seen.add(k);
-      return true;
-    })
-    .map(({s}) => s)
-    .slice(0, 8);
+    .map(({s}) => s);
+}
+// onProgress(shown, pendingCountries, failedCountries) fires as
+// each country lands. Resolves {results, failed} when all settle
+// (or time out). `shown` only ever grows by appending.
+async function fetchStationSearchResults(q, onProgress) {
+  const cacheKey = q.trim().toLowerCase();
+  const hit = stationSearchCache.get(cacheKey);
+  if (hit && Date.now() - hit.at < SEARCH_CACHE_TTL_MS) {
+    if (onProgress) onProgress(hit.results, [], hit.failed);
+    return {results: hit.results, failed: hit.failed};
+  }
+  const sources = [
+    ['uk', '/api/stations?q=', s => ({name: s.stationName, code: s.crsCode})],
+    ['it', '/api/europe/stations?country=it&q=', s => ({name: s.stationName, code: s.stationId})],
+    ['be', '/api/europe/stations?country=be&q=', s => ({name: s.stationName, code: s.stationId})],
+    ['de', '/api/europe/stations?country=de&q=', s => ({name: s.stationName, code: s.stationId})],
+    ['at', '/api/europe/stations?country=at&q=', s => ({name: s.stationName, code: s.stationId})],
+    ['es', '/api/europe/stations?country=es&q=', s => ({name: s.stationName, code: s.stationId})],
+    ['fr', '/api/europe/stations?country=fr&q=', s => ({name: s.stationName, code: s.stationId})],
+    ['ch', '/api/europe/stations?country=ch&q=', s => ({name: s.stationName, code: s.stationId})],
+  ];
+  const pending = new Set(sources.map(([c]) => c));
+  const failed = [];
+  const shown = [];
+  const seen = new Set();
+  const emit = () => {
+    if (onProgress) onProgress(shown.slice(), [...pending], failed.slice());
+  };
+  await Promise.all(sources.map(([country, path, mapFn]) =>
+    api(path + encodeURIComponent(q), SEARCH_COUNTRY_TIMEOUT_MS)
+      .then(r => {
+        const batch = rankStationResults(
+          (r.stations || []).map(mapFn)
+            .map(s => ({...s, country: country})), q);
+        batch.forEach(s => {
+          const k = stationSearchNorm(s.name);
+          if (!k || seen.has(k) || shown.length >= 10) return;
+          seen.add(k);
+          shown.push(s);
+        });
+      })
+      .catch(() => { failed.push(country); })
+      .finally(() => { pending.delete(country); emit(); })));
+  // Never cache a total failure: Try again must really retry.
+  if (shown.length || failed.length < sources.length) {
+    stationSearchCache.set(cacheKey,
+      {results: shown, failed: failed, at: Date.now()});
+  }
+  while (stationSearchCache.size > 24) {
+    stationSearchCache.delete(stationSearchCache.keys().next().value);
+  }
+  return {results: shown, failed: failed};
 }
 function renderSearchMessage(text) {
   const box = document.getElementById('trackSearchResults');
   box.innerHTML = '';
   const p = document.createElement('p');
+  p.className = 'loading-note';
   p.textContent = text;
   box.appendChild(p);
 }
+// Error in the box, in plain words, with a way to retry — never
+// a blank box. Timeouts are named as timeouts.
+function renderSearchError(text, retryFn) {
+  const box = document.getElementById('trackSearchResults');
+  box.innerHTML = '';
+  const p = document.createElement('p');
+  p.style.color = '#c00';
+  p.textContent = text;
+  box.appendChild(p);
+  if (retryFn) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = 'Try again';
+    btn.addEventListener('click', retryFn);
+    box.appendChild(btn);
+  }
+}
+let trackSearchDebounce = null;
+function trackSearchInputChanged() {
+  // Typing searches, debounced: one fan-out per pause, not one
+  // per keystroke. The "Looking for…" message still appears at
+  // once, so the box is never blank while typing.
+  const value = document.getElementById('trackSearchInput').value.trim();
+  if (value.length >= 2) {
+    renderSearchMessage('Looking for “' + value + '”…');
+  }
+  if (trackSearchDebounce) clearTimeout(trackSearchDebounce);
+  trackSearchDebounce = setTimeout(() => {
+    trackSearchDebounce = null;
+    trackUnifiedSearch();
+  }, 250);
+}
 async function trackUnifiedSearch() {
+  if (trackSearchDebounce) {
+    clearTimeout(trackSearchDebounce);
+    trackSearchDebounce = null;
+  }
   const input = document.getElementById('trackSearchInput');
   const box = document.getElementById('trackSearchResults');
   const parsed = parseTrackSearch(input.value);
@@ -1924,35 +2071,75 @@ async function trackUnifiedSearch() {
     await searchTrainNumber(parsed.number, station, seq);
     return;
   }
-  renderSearchMessage('Searching…');
-  const results = await fetchStationSearchResults(parsed.stationQuery);
+  // Clear words in the box from this instant until data lands.
+  renderSearchMessage('Looking for “' + parsed.stationQuery + '”…');
+  const startedAt = Date.now();
+  let slowTimer = null;
+  const renderResults = (results, pending, failed) => {
+    if (seq !== trackSearchSeq) return;
+    trackStationSearchResults = results;
+    box.innerHTML = '';
+    if (!results.length && pending.length) {
+      renderSearchMessage('Looking for “' + parsed.stationQuery + '”…');
+    }
+    results.forEach(s => {
+      const el = document.createElement('div');
+      el.textContent = parsed.kind === 'train'
+        ? 'Train ' + parsed.number + ' at ' + s.name
+          + ' (' + COUNTRY_NAMES[s.country] + ')'
+        : s.name + ' (' + COUNTRY_NAMES[s.country] + ')';
+      el.addEventListener('click', () => {
+        if (parsed.kind === 'train') {
+          const station = {country: s.country,
+            key: stationKeyFor(s.country, s), name: s.name};
+          trackSearchStation = station;
+          searchTrainNumber(parsed.number, station, ++trackSearchSeq);
+        } else {
+          trackPickStation(s.country, s.name, s.code);
+        }
+      });
+      box.appendChild(el);
+    });
+    if (pending.length && Date.now() - startedAt >= SEARCH_SLOW_NOTE_MS) {
+      const note = document.createElement('div');
+      note.className = 'search-status';
+      note.textContent = 'Still checking '
+        + pending.map(c => COUNTRY_NAMES[c]).join(', ') + '…';
+      box.appendChild(note);
+    }
+  };
+  // Re-render once the slow threshold passes even if nothing new
+  // has landed, so the still-checking note appears on time.
+  slowTimer = setTimeout(() => {
+    if (seq === trackSearchSeq && lastSearchProgress) {
+      renderResults(lastSearchProgress.results,
+        lastSearchProgress.pending, lastSearchProgress.failed);
+    }
+  }, SEARCH_SLOW_NOTE_MS + 50);
+  let lastSearchProgress = null;
+  const {results, failed} = await fetchStationSearchResults(
+    parsed.stationQuery, (shown, pending, failedCountries) => {
+      lastSearchProgress = {results: shown, pending: pending,
+        failed: failedCountries};
+      renderResults(shown, pending, failedCountries);
+    });
+  if (slowTimer) clearTimeout(slowTimer);
   if (seq !== trackSearchSeq) return;
   trackStationSearchResults = results;
   if (!results.length) {
-    renderSearchMessage('No stations matching “' + parsed.stationQuery
-      + '”. Try the start of the station name, e.g. “Venezia” '
-      + 'or “S.dona”.');
+    if (failed.length >= 8) {
+      renderSearchError('Search timed out — no data source answered. '
+        + 'Check your connection and try again.',
+        () => trackUnifiedSearch());
+    } else {
+      renderSearchMessage('No stations matching “' + parsed.stationQuery
+        + '”. Try the start of the station name, e.g. “Treviso” '
+        + 'or “Venezia”, or a train number with its station, '
+        + 'e.g. “RJ 84 Venezia”.');
+    }
     return;
   }
-  box.innerHTML = '';
-  results.forEach(s => {
-    const el = document.createElement('div');
-    el.textContent = parsed.kind === 'train'
-      ? 'Train ' + parsed.number + ' at ' + s.name
-        + ' (' + COUNTRY_NAMES[s.country] + ')'
-      : s.name + ' (' + COUNTRY_NAMES[s.country] + ')';
-    el.addEventListener('click', () => {
-      if (parsed.kind === 'train') {
-        const station = {country: s.country,
-          key: stationKeyFor(s.country, s), name: s.name};
-        trackSearchStation = station;
-        searchTrainNumber(parsed.number, station, ++trackSearchSeq);
-      } else {
-        trackPickStation(s.country, s.name, s.code);
-      }
-    });
-    box.appendChild(el);
-  });
+  renderResults(results, [], failed);
 }
 function submitTrackSearch(event) {
   if (event) event.preventDefault();
@@ -1964,6 +2151,7 @@ function trackPickStation(country, name, code) {
     key: stationKeyFor(country, st), name: name};
   document.getElementById('trackSearchInput').value = name;
   document.getElementById('trackSearchResults').innerHTML = '';
+  noteSuccessfulSelection();
   showStationDetails(country, st);
 }
 async function searchTrainNumber(number, station, seq) {
@@ -2108,7 +2296,8 @@ async function searchTrainNumber(number, station, seq) {
   };
   if (!depHit && !arrHit
       || !render(depHit && depHit.value, arrHit && arrHit.value, false)) {
-    renderSearchMessage('Searching trains at ' + station.name + '…');
+    renderSearchMessage('Looking for train ' + number + ' at '
+      + station.name + '…');
   }
   if (wideDep && wideDep.fresh && wideArr && wideArr.fresh) {
     await finish(wideDep.value, wideArr.value);
@@ -2128,7 +2317,8 @@ async function searchTrainNumber(number, station, seq) {
     await finish(deps, arrs);
   } catch (e) {
     if (!depHit && !arrHit) {
-      renderSearchMessage('Train search failed: ' + e.message);
+      renderSearchError('Train search failed: ' + e.message,
+        () => searchTrainNumber(number, station, ++trackSearchSeq));
     }
   }
 }
@@ -3169,6 +3359,10 @@ async function loadRoute(fit) {
     renderLoadedRoute(cached.value, fit, myKey);
     if (cached.fresh) return;
   }
+  // Refreshing over a train already on screen: keep it visible,
+  // say "Updating…" instead of blanking.
+  const refreshing = !!cached;
+  if (refreshing) setUpdating(1);
   try {
     // Route FIRST, on its own: /api/route is the only thing the map
     // needs, and it must never wait for the other trains. Nearby
@@ -3177,7 +3371,9 @@ async function loadRoute(fit) {
       trackCurrent.serviceId, atParam);
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     renderLoadedRoute(r, fit, myKey);
+    if (refreshing) setUpdating(-1);
   } catch (e) {
+    if (refreshing) setUpdating(-1);
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     // A failed REFRESH must not wipe the train: if a route for this
     // same service is already on screen (including a stale cached
@@ -3212,8 +3408,16 @@ async function loadRoute(fit) {
     clearStopsList();
     if (trackMode === 'train') {
       clearTrackRender();
-      info.innerHTML = '<p style="color:#c00">Error loading route: '
-        + e.message + '</p>';
+      info.innerHTML = '';
+      const p = document.createElement('p');
+      p.style.color = '#c00';
+      p.textContent = 'Could not load this train: ' + e.message;
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.textContent = 'Try again';
+      retry.addEventListener('click', () => loadRoute(true));
+      info.appendChild(p);
+      info.appendChild(retry);
       renderNearbyList([]);
     }
   }
@@ -3814,6 +4018,7 @@ async function computeStationLines(country, key, name, depsBoard, arrsBoard) {
   if (stationLines && stationLinesSignature === signature
       && stationLines.hub.key === key
       && stationLines.hub.country === country) {
+    setDiagramStatus('');
     renderTrackView(null, false, []);
     return;
   }
@@ -3881,6 +4086,7 @@ async function computeStationLines(country, key, name, depsBoard, arrsBoard) {
   stationLines.graph = stationGraphForTier(LOD_DEFAULT_TIER).graph;
   stationLinesKey = myKey;
   stationLinesSignature = signature;
+  setDiagramStatus('');
   renderTrackView(null, false, []);
 }
 // ------------------------------------------------- other-train model
@@ -5600,9 +5806,19 @@ function boardRowHtml(country, s, kind) {
 function stationBoardTable(board, kind, error) {
   const state = stationBoardState;
   if (!state || state.noPastBoards) return '';
+  if (!board && (kind === 'departure' ? state.loadingDeps
+      : state.loadingArrs)) {
+    // Clear words in the box while this board is still loading,
+    // with skeleton rows so the shape of what's coming is clear.
+    return '<p class="loading-note">Loading ' + kind + 's…</p>'
+      + '<div class="skeleton-row"></div>'
+      + '<div class="skeleton-row"></div>'
+      + '<div class="skeleton-row"></div>';
+  }
   if (!board) {
     return '<p style="color:#c00">Could not load ' + kind + 's: '
-      + error + '</p>';
+      + error + '</p>'
+      + '<button type="button" class="board-retry">Try again</button>';
   }
   const filter = (kind === 'departure'
     ? stationToFilter : stationFromFilter).trim().toLowerCase();
@@ -5635,6 +5851,10 @@ function renderStationTables() {
     state.deps, 'departure', state.depErr);
   if (arrBox) arrBox.innerHTML = stationBoardTable(
     state.arrs, 'arrival', state.arrErr);
+  document.querySelectorAll('.board-retry').forEach(btn => {
+    btn.addEventListener('click',
+      () => showStationDetails(state.country, state.key, state.name, true));
+  });
 }
 function setStationBoardFilter(kind, value) {
   if (kind === 'departure') stationToFilter = value;
@@ -5644,7 +5864,7 @@ function setStationBoardFilter(kind, value) {
   renderStationTables();
 }
 function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
-                            noPastBoards) {
+                            noPastBoards, loading) {
   const box = trackDetailsBox();
   const titleName = (deps && deps.station_name && deps.station_name !== key
       ? deps.station_name : null)
@@ -5653,6 +5873,8 @@ function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
   stationBoardState = {country: country, key: key, name: name,
     titleName: titleName, deps: deps, arrs: arrs,
     depErr: depErr || '', arrErr: arrErr || '',
+    loadingDeps: !!(loading && loading.dep),
+    loadingArrs: !!(loading && loading.arr),
     noPastBoards: !!noPastBoards};
   if (trackSelected && trackSelected.key === key
       && trackSelected.country === country) {
@@ -5661,7 +5883,9 @@ function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
   }
   renderStationHeading();
   updateBanner();
-  const bothFailed = !deps && !arrs && !noPastBoards;
+  const stillLoading = stationBoardState.loadingDeps
+    || stationBoardState.loadingArrs;
+  const bothFailed = !deps && !arrs && !noPastBoards && !stillLoading;
   const activeId = document.activeElement && document.activeElement.id;
   const activeSelection = document.activeElement
     && document.activeElement.selectionStart;
@@ -5683,6 +5907,23 @@ function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
       + COUNTRY_NAMES[country] + '.';
     box.appendChild(p);
   } else {
+    if (stillLoading && !(deps && arrs)) {
+      // The clear in-box message, updated as stages complete.
+      // (Both boards already on screen = a refresh; the
+      // Updating… indicator covers that, no status line.)
+      const status = document.createElement('p');
+      status.id = 'stationStatus';
+      status.className = 'loading-note';
+      status.setAttribute('aria-live', 'polite');
+      status.textContent = !deps && !arrs
+        ? 'Looking for trains at ' + titleName + '…'
+        : deps && stationBoardState.loadingArrs
+          ? 'Found departures — still looking for arrivals…'
+          : arrs && stationBoardState.loadingDeps
+            ? 'Found arrivals — still looking for departures…'
+            : 'Looking for trains at ' + titleName + '…';
+      box.appendChild(status);
+    }
     const filters = document.createElement('div');
     filters.className = 'board-filters';
     const makeFilter = (label, id, value, kind, placeholder) => {
@@ -5726,8 +5967,20 @@ function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
     }
   }
   // The station graph is part of Station view whether or not a
-  // train is retained in Train view.
-  if (deps || arrs) computeStationLines(country, key, titleName, deps, arrs);
+  // train is retained in Train view. Boards render first and
+  // never wait for it; the diagram area says what it is doing.
+  if (deps || arrs) {
+    if (!stationLines || !stationLines.hub
+        || stationLines.hub.key !== key
+        || stationLines.hub.country !== country) {
+      setDiagramStatus(deps && stationBoardState.loadingArrs
+        ? 'Found departures — still drawing routes…'
+        : 'Drawing the routes…');
+    }
+    computeStationLines(country, key, titleName, deps, arrs);
+  } else if (stillLoading) {
+    setDiagramStatus('Looking for trains at ' + titleName + '…');
+  }
 }
 async function showStationDetails(country, station, nameArg, force) {
   // A route station on a merged cross-border journey carries its
@@ -5792,30 +6045,50 @@ async function showStationDetails(country, station, nameArg, force) {
     boardCacheKey(country, key, 'arrival', rows), BOARD_CACHE_TTL_MS);
   let deps = depsHit ? depsHit.value : null;
   let arrs = arrsHit ? arrsHit.value : null;
-  if (deps || arrs) {
-    renderStationPanel(country, key, name, deps, arrs, '', '', false);
-    if (!force && depsHit && depsHit.fresh && arrsHit && arrsHit.fresh) return;
-  } else if (!stationBoardState || stationBoardState.key !== key) {
-    box.innerHTML = '<p>Loading departures and arrivals…</p>';
-    applyTrackModeVisibility();
-  }
+  const needDeps = force || !depsHit || !depsHit.fresh;
+  const needArrs = force || !arrsHit || !arrsHit.fresh;
   const stillSelected = () => trackSelected
     && trackSelected.kind === 'station' && trackSelected.key === key
     && trackSelected.country === country;
+  // Heading is already up. Boards render progressively: cached
+  // boards at once, otherwise the panel skeleton with clear
+  // "Looking for trains at …" wording in the box from this
+  // instant — never a blank box while the boards load, and
+  // departures never wait for arrivals (or the graph).
+  const render = () => {
+    if (!stillSelected()) return;
+    renderStationPanel(country, key, name, deps, arrs,
+      deps ? '' : depErr, arrs ? '' : arrErr, false,
+      {dep: needDeps && !depsSettled, arr: needArrs && !arrsSettled});
+  };
   let depErr = '', arrErr = '';
+  let depsSettled = !needDeps, arrsSettled = !needArrs;
+  if (deps || arrs || !stationBoardState
+      || stationBoardState.key !== key || changedStation) {
+    render();
+  }
+  if (!needDeps && !needArrs) return;
+  // Refresh over boards already on screen: keep them visible,
+  // say "Updating…" instead of blanking.
+  const refreshing = !!(deps || arrs);
+  if (refreshing) setUpdating(1);
   const jobs = [];
-  if (force || !depsHit || !depsHit.fresh) {
+  if (needDeps) {
     jobs.push(fetchBoard(country, key, 'departure', rows)
-      .then(b => { deps = b; }, e => { depErr = e.message; }));
+      .then(b => { deps = b; }, e => { depErr = e.message; })
+      .finally(() => { depsSettled = true; render(); }));
   }
-  if (force || !arrsHit || !arrsHit.fresh) {
+  if (needArrs) {
     jobs.push(fetchBoard(country, key, 'arrival', rows)
-      .then(b => { arrs = b; }, e => { arrErr = e.message; }));
+      .then(b => { arrs = b; }, e => { arrErr = e.message; })
+      .finally(() => { arrsSettled = true; render(); }));
   }
-  await Promise.all(jobs);
-  if (!stillSelected()) return;
-  renderStationPanel(country, key, name, deps, arrs,
-    deps ? '' : depErr, arrs ? '' : arrErr, false);
+  try {
+    await Promise.all(jobs);
+  } finally {
+    if (refreshing) setUpdating(-1);
+  }
+  render();
 }
 // ------------------------------------------------------------ shareable URL
 // The current view is encoded in the URL hash, e.g.
@@ -6035,7 +6308,7 @@ function applyHashState(hashString, initial) {
           trackSelected.name);
       } else {
         document.getElementById('trackInfo').innerHTML =
-          '<p>Search for a station.</p>';
+          '<p>Search for a station — e.g. Treviso.</p>';
         clearTrackRender();
       }
       // Retained train loads in the background for an instant
@@ -6057,7 +6330,7 @@ function applyHashState(hashString, initial) {
       applyTrackModeVisibility();
       setTrackView(trackView);
       document.getElementById('trackInfo').innerHTML =
-        '<p>Search for a station or train number.</p>';
+        '<p>Search for a station or train number — e.g. Treviso, or RJ 84 Venezia.</p>';
       clearTrackRender();
     }
     if (desiredMode === 'train' && showOthers && trackData
@@ -6116,6 +6389,7 @@ document.getElementById('histDate').value = new Date().toISOString().slice(0, 10
     {passive: true});
 })();
 updateZoomButtons();
+maybeShowTrackHint();
 restoreFromHash();
 updateReplayControls();
 // One-second clock for the live thumb/readout and the advancing
