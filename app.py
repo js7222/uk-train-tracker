@@ -5516,6 +5516,90 @@ function boardSpineLines(country, key, name, depsBoard, arrsBoard) {
         status: 'scheduled', stations: stations, _stub: true}};
     }).filter(Boolean);
 }
+// Board train whose route fetch failed / has not landed: place
+// it on its corridor spine instead of dropping it (Ancona
+// 13:36, 6 Dec 2026: spines + populated board, no triangles on
+// line or map). A two-station pseudo-route hub<->endpoint with
+// estimated timestamps lets the existing position machinery
+// (positionAt / displayPosition / anchor interpolation) place
+// the triangle on both views: departures sit at the hub until
+// their expected time, then travel out along the spine;
+// arrivals approach the hub along it. Travel time is estimated
+// from spine distance at ~100km/h, clamped. Routed geometry
+// replaces this wholesale when it lands (enrichment).
+function boardSpineTrainRoute(country, key, hubName, train,
+                              spineLines) {
+  const s = train && train.service;
+  if (!s) return null;
+  const norm = v => String(v || '').toLowerCase()
+    .replace(/[^a-z0-9]/g, '');
+  const bare = v => norm(String(v || '')
+    .replace(/\s+(centrale|central|hbf)$/i, ''));
+  const place = train.kind === 'arrival' ? s.origin : s.destination;
+  if (!place || norm(place) === norm(hubName)) return null;
+  let hubStation = null, endStation = null;
+  for (const line of spineLines || []) {
+    const sts = (line.route && line.route.stations) || [];
+    if (sts.length < 2) continue;
+    const hubEnd = sts.find(x => norm(x.name) === norm(hubName)
+      || (key && x.code === key));
+    const farEnd = sts.find(x => x !== hubEnd
+      && (norm(x.name) === norm(place) || bare(x.name) === bare(place)));
+    if (hubEnd && farEnd) { hubStation = hubEnd; endStation = farEnd; break; }
+  }
+  if (!hubStation || !endStation) {
+    // Endpoint beyond the top-8 spines (or spines not drawn):
+    // resolve hub + endpoint straight from the dots dataset so
+    // the train still draws; the graph adds its corridor edge.
+    const dots = (stationDotsData || [])
+      .filter(d => d.country === country);
+    const findDot = (name, code) => dots.find(d =>
+      (code && d.code === code) || norm(d.name) === norm(name)
+      || bare(d.name) === bare(name)) || null;
+    const hubDot = findDot(hubName, key);
+    const endDot = findDot(place, '');
+    const selPt = trackSelected && trackSelected.key === key
+      && validLatLon([trackSelected.lat, trackSelected.lon])
+      ? trackSelected : null;
+    if ((hubDot || selPt) && endDot) {
+      hubStation = {name: hubName, code: key,
+        lat: selPt ? selPt.lat : hubDot.lat,
+        lon: selPt ? selPt.lon : hubDot.lon, mapped: true};
+      endStation = {name: place, code: endDot.code || '',
+        lat: endDot.lat, lon: endDot.lon, mapped: true};
+    }
+  }
+  if (!hubStation || !endStation
+      || hubStation.lat == null || endStation.lat == null) return null;
+  const hubTs = s.expected_ts != null ? s.expected_ts
+    : s.scheduled_ts != null ? s.scheduled_ts
+    : Math.floor(replayClockMs() / 1000)
+      + (train.soonMins != null ? train.soonMins * 60 : 0);
+  const dxKm = (endStation.lon - hubStation.lon) * 111.32
+    * Math.cos(hubStation.lat * Math.PI / 180);
+  const dyKm = (endStation.lat - hubStation.lat) * 110.57;
+  const travelSecs = Math.round(Math.max(25 * 60, Math.min(7 * 3600,
+    Math.hypot(dxKm, dyKm) / 100 * 3600)));
+  const atHub = {...hubStation, name: hubName,
+    scheduled: s.scheduled || '', expected: s.expected || '',
+    scheduled_ts: hubTs, expected_ts: hubTs};
+  const atEnd = {...endStation,
+    name: place,
+    scheduled_ts: train.kind === 'arrival'
+      ? hubTs - travelSecs : hubTs + travelSecs,
+    expected_ts: train.kind === 'arrival'
+      ? hubTs - travelSecs : hubTs + travelSecs};
+  const stations = train.kind === 'arrival'
+    ? [atEnd, atHub] : [atHub, atEnd];
+  return {
+    service_id: s.service_id, uid: s.uid || '', country: country,
+    origin: s.origin || stations[0].name,
+    destination: s.destination || stations[1].name,
+    operator: s.operator || '', status: s.status || 'scheduled',
+    scheduled: s.scheduled || '', expected: s.expected || '',
+    delay_minutes: s.delay_minutes, cancelled: !!s.cancelled,
+    stations: stations, _boardSpine: true};
+}
 function computeStationLines(country, key, name, depsBoard, arrsBoard,
                              opts) {
   const sig = country + ':' + key + '@'
@@ -5552,7 +5636,8 @@ async function computeStationLinesInner(country, key, name, depsBoard,
   const selectedHere = () => trackMode === 'station' && trackSelected
     && trackSelected.kind === 'station'
     && trackSelected.key === key && trackSelected.country === country;
-  if (retainedCurrent && retained.lines.stubFallback
+  if (retainedCurrent && (retained.lines.stubFallback
+      || retained.lines.partialFallback)
       && Date.now() - (retained.at || 0) < 60000) {
     if (!prefetch && selectedHere()) {
       stationLines = retained.lines;
@@ -5623,10 +5708,19 @@ async function computeStationLinesInner(country, key, name, depsBoard,
   // draw in the first frame; only the missing ids are fetched.
   const routeByKey = new Map();
   if (retained && retained.bucket === stationLinesBucket()) {
-    (retained.lines.lines || []).forEach(l =>
-      routeByKey.set(serviceKey(l.route.service_id), l.route));
-    (retained.lines.trains || []).forEach(t =>
-      routeByKey.set(serviceKey(t.route.service_id), t.route));
+    // Never seed board-spine pseudo-routes as if routed: that
+    // would stop the real route ever being fetched (enrichment
+    // blocked) and mislabel fallback triangles as routed.
+    (retained.lines.lines || []).forEach(l => {
+      if (!l.route._stub && !l.route._boardSpine) {
+        routeByKey.set(serviceKey(l.route.service_id), l.route);
+      }
+    });
+    (retained.lines.trains || []).forEach(t => {
+      if (!t.route._stub && !t.route._boardSpine) {
+        routeByKey.set(serviceKey(t.route.service_id), t.route);
+      }
+    });
   }
   const atParam = replayAtParam();
   wantedList.forEach(w => {
@@ -5635,7 +5729,8 @@ async function computeStationLinesInner(country, key, name, depsBoard,
     const hit = cacheLookup(routeCache,
       routeCacheKey(countryFromServiceId(w.serviceId) || country,
         w.serviceId, atParam), ROUTE_CACHE_TTL_MS);
-    if (hit && hit.fresh && hit.value.stations) {
+    if (hit && hit.fresh && hit.value.stations
+        && !hit.value._boardSpine && !hit.value._stub) {
       routeByKey.set(k, hit.value);
     }
   });
@@ -5665,10 +5760,17 @@ async function computeStationLinesInner(country, key, name, depsBoard,
       if (w.trainIndex != null) routeByTrainIndex[w.trainIndex] = route;
     });
     const trains = boardTrains.map((t, i) => {
-      const route = routeByTrainIndex[i];
+      // Routed geometry when it has landed; otherwise the
+      // board-spine pseudo-route, so fallback spines still
+      // carry triangles (Ancona 13:36). Enrichment is just
+      // this map picking the real route on a later chunk.
+      const routed = routeByTrainIndex[i];
+      const route = routed || boardSpineTrainRoute(
+        country, key, hub.name, t, spineLines);
       if (!route) return null;
       return {route: route, kind: t.kind, service: t.service,
         traffic: t.traffic, soonMins: t.soonMins,
+        fallback: !routed,
         label: t.service.uid || trackLabel(country, route.service_id)};
     }).filter(Boolean);
     const realLines = lines.filter(Boolean);
@@ -5686,9 +5788,15 @@ async function computeStationLinesInner(country, key, name, depsBoard,
           || (l.route.destination === hub.name
             && !covered.has(l.route.origin)));
     const makeObj = linesArr => {
+      // Any spine-placed train means routed geometry is still
+      // missing: not complete, retry after the 60s guard so
+      // enrichment can land instead of freezing the fallback.
+      const anyFallback = trains.some(t => t.fallback);
       const o = {hub: hub, lines: linesArr, trains: trains,
-        graphCache: {}, complete: !!complete && !useSpines,
-        stubFallback: !!useSpines && !!complete};
+        graphCache: {},
+        complete: !!complete && !useSpines && !anyFallback,
+        stubFallback: !!useSpines && !!complete,
+        partialFallback: !!complete && anyFallback && !useSpines};
       // Lazy: building the graph on every chunk (even when the
       // redraw is coalesced away) was pure waste; render builds
       // it once via stationGraphForTier, dots check via getter.
@@ -7471,9 +7579,11 @@ function renderStationLinesMap(fit) {
       Math.max(0.0022, spanLat / 50));
     document.getElementById('trackSpreadNote').style.display =
       spread.spread ? 'block' : 'none';
+    let drawnTrains = 0;
     trains.forEach((t, i) => {
       const pos = displayPos[i];
       if (!pos || !validLatLon([pos.lat, pos.lon])) return;
+      drawnTrains++;
       const display = spread.positions[i];
       const marker = L.marker(display,
         {icon: mapTrainIcon(t.route, pos.progress, false),
@@ -7485,17 +7595,20 @@ function renderStationLinesMap(fit) {
         .on('click', guardedMarkerClick(() => trackTrain(t.route.service_id, null,
         hintFromRoute(t.route))))
         .addTo(trackLayerGroup);
+      const markerEl = marker.getElement && marker.getElement();
+      if (markerEl) {
+        markerEl.dataset.serviceId = t.route.service_id;
+        if (t.fallback) markerEl.dataset.fallback = 'board-spine';
+      }
       trackMapTrainMarkers.push({marker: marker, route: t.route,
         isTracked: false,
         spread: [display[0] - pos.lat, display[1] - pos.lon]});
     });
-  } else {
-    document.getElementById('trackSpreadNote').style.display = 'none';
-  }
-  if (showOthers) {
-    setLodHint(tierGraph.trains.length,
+    // Truthful count: triangles actually drawn, not tier pool.
+    setLodHint(drawnTrains,
       (stationLines.trains || []).length, 'trains');
   } else {
+    document.getElementById('trackSpreadNote').style.display = 'none';
     clearLodHint();
   }
   if (fresh) trackMap.invalidateSize();
@@ -8352,12 +8465,6 @@ function renderStationLinesLine() {
   // interpolate between the neighbouring anchors by station
   // index, so a triangle travels along the compressed edge.
   const trains = showOthers ? tierGraph.trains : [];
-  if (showOthers) {
-    setLodHint(tierGraph.trains.length,
-      (stationLines.trains || []).length, 'trains');
-  } else {
-    clearLodHint();
-  }
   const clock = replayClockMs();
   const trainObjs = trains.map(t => {
     const anchors = [];
@@ -8391,6 +8498,13 @@ function renderStationLinesLine() {
     obj.initial = obj.place(clock);
     return obj;
   }).filter(o => o.initial);
+  // Truthful count: triangles actually placed, not tier pool.
+  if (showOthers) {
+    setLodHint(trainObjs.length,
+      (stationLines.trains || []).length, 'trains');
+  } else {
+    clearLodHint();
+  }
   // Spread coincident triangles perpendicular to their segment
   // so each stays visible and clickable.
   const groups = {};
@@ -8567,6 +8681,7 @@ function renderStationLinesLine() {
     dot.title = o.label + ' → ' + o.route.destination;
     dot.dataset.serviceId = o.route.service_id;
     dot.dataset.kind = o.train.kind;
+    if (o.train.fallback) dot.dataset.fallback = 'board-spine';
     addDotClick(dot, () => trackTrain(o.route.service_id, null,
         hintFromRoute(o.route)));
     let lab = null;
