@@ -106,29 +106,24 @@ DARWIN_API_KEY=<your key> .venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
 | `GET /api/service?serviceId=...` | Calling points for one service |
 | `GET /api/route?country=uk\|it\|be\|de&serviceId=...` | Route polyline + train position for the map (see below) |
 | `GET /api/nearby?country=uk\|it\|be\|de&serviceId=...` | Tracked route + up to 12 other trains (LOD superset; 8 drawn at default zoom), each with a `match` field (see below) |
-| `GET /api/journey?from_country=it&from_id=S02593&to_country=it&to_id=S02712` | Journey planner: trains from/to with times, platforms, direct or changes (see below) |
+| `GET /api/journey?from_country=it&from_id=S02593&to_country=it&to_id=S02712` | Journey planner backend (UI removed 6 Dec 2026, endpoint retained): trains from/to with times, platforms, direct or changes (see below) |
 | `GET /api/history?station=HRH&date=YYYY-MM-DD` | Stored snapshots |
 | `GET /api/stats?station=HRH&days=7` | Punctuality stats from history |
 | `GET/POST/DELETE /api/watchlist` | Stations polled automatically |
 
-## Journey planner
+## Journey planner (backend only; UI removed)
 
-The Track tab's third mode, **Journey**, answers "departure station
-to destination station — which trains, when, and what platform".
-The joined "Departing from / Going to" field (swap circle on the
-join, clear × per side; halves stack on phones) reuses the
-unified station search (all countries, country-tagged,
-progressive results), with a date + "Departing after" + time row
-and a "Get train times" button; results are direct trains
-first, then by arrival, each leg showing its departure platform
-prominently, delay/cancellation, and "Direct" or "1 change at X ·
-wait N min". Tapping a leg tracks that train. Depart-after
-defaults to now in the departure station's timezone (the replay
-clock when replay is active), re-defaults when the From country
-changes until the user edits it, and edited times are read in
-that timezone too — a London phone planning Venezia→Treviso
-sees Rome time, with a hint naming it. Links
-share as `#pane=track&mode=journey&from_country=uk&from=LBG&to_country=uk&to=TBD`.
+The Journey mode UI was removed on 6 Dec 2026 — James meant the
+National Rail "Plan a Journey" screenshot as inspiration for
+restyling the existing station/train search (now one joined
+bordered field with a small "Station or train number" label
+inside the top, clear ×, and a full-width Search button), not
+as a new mode. The Track tab is back to **Train | Station**.
+Old `#pane=track&mode=journey&from=…&to=…` links degrade
+gracefully to Train view, ignoring the journey params, and
+`DEMO-J1-…` leg ids still resolve in Train view. The
+`GET /api/journey` endpoint and provider `plan()` code below
+are retained dormant in case the UI returns.
 
 `GET /api/journey` (src/journey.py, 60s cache, minute-bucketed
 anchor) routes each query to the provider that can answer it:

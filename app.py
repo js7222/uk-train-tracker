@@ -379,7 +379,10 @@ def journey_endpoint(from_country: str = Query(...),
                      from_name: str | None = Query(None, max_length=120),
                      to_name: str | None = Query(None, max_length=120)):
     """Journey planner: from/to stations -> trains, times,
-    platforms, direct or with changes (see src/journey.py)."""
+    platforms, direct or with changes (see src/journey.py).
+    The Journey UI was removed 6 Dec 2026 (James: restyle the
+    existing search instead); the endpoint is retained dormant
+    in case it returns."""
     tz_name = journey.TIMEZONES.get((from_country or "").strip().lower(),
                                     "Europe/London")
     try:
@@ -520,63 +523,21 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .track-mode-toggle button:first-child{border-radius:6px 0 0 6px}
 .track-mode-toggle button:last-child{border-radius:0 6px 6px 0}
 .track-mode-toggle button + button{border-left:none}
-/* Journey planner: joined Departing from / Going to field with a
-   swap circle on the join (layout inspiration: National Rail
-   "Plan a Journey", our own palette), date + departing-after +
-   time row, one big action button, results with the platform
-   impossible to miss (end user in Venice could not find which
-   platform his train went from). */
-.journey-form{display:flex;flex-direction:column;gap:8px;margin:8px 0}
-.journey-joined{position:relative;display:flex;border:1px solid #888;border-radius:8px;background:#fff}
-.journey-half{flex:1;min-width:0;position:relative;padding:6px 36px 7px 10px}
-.journey-half-from{border-right:1px solid #cbd5e1}
-.journey-half label{display:block;font-size:12px;color:#475569}
-.journey-half input{width:100%;box-sizing:border-box;border:none;padding:1px 0;font-size:16px;background:transparent;color:inherit}
-.journey-half input:focus{outline:none}
-.journey-half:focus-within{box-shadow:inset 0 0 0 2px #2563eb}
-.journey-half-from:focus-within{border-radius:8px 0 0 8px}
-.journey-half-to:focus-within{border-radius:0 8px 8px 0}
-.journey-clear{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:28px;height:28px;padding:0;border:none;border-radius:50%;background:transparent;color:#475569;font-size:18px;line-height:1;cursor:pointer}
-.journey-clear:hover{background:#eef}
-.journey-swap{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2;width:38px;height:38px;padding:0;border:1px solid #888;border-radius:50%;background:#fff;color:#2563eb;font-size:18px;line-height:1;cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,.2)}
-.journey-swap:hover{background:#eef}
-.journey-when{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-.journey-when input{font-size:16px;box-sizing:border-box;padding:6px 8px}
-.journey-when input[type="date"]{flex:2 1 180px;min-width:180px}
-.journey-when input[type="time"]{flex:1 1 110px;min-width:105px}
-.journey-when-label{color:#334155;white-space:nowrap}
-.journey-when-hint{color:#64748b;font-size:13px}
-.journey-action{padding:12px 18px;border:1px solid #2563eb;border-radius:8px;background:#2563eb;color:#fff;font-size:17px;font-weight:bold;cursor:pointer}
-.journey-action:hover{background:#1d4ed8}
-/* Phone: halves stack, swap circle sits on the horizontal join
-   (arrows rotate to point up/down), clear of the text. */
-@media (max-width:600px){
-.journey-joined{flex-direction:column}
-.journey-half-from{border-right:none;border-bottom:1px solid #cbd5e1;padding-right:88px}
-.journey-half-to{padding-right:88px}
-.journey-clear{right:52px}
-.journey-half-from:focus-within{border-radius:8px 8px 0 0}
-.journey-half-to:focus-within{border-radius:0 0 8px 8px}
-.journey-swap{left:auto;right:10px;transform:translateY(-50%) rotate(90deg)}
-.journey-when input[type="date"]{flex:1 1 180px;min-width:180px}
-.journey-when input[type="time"]{flex:0 1 115px;min-width:105px}
-}
-.journey-results-box div{padding:6px 4px;cursor:pointer}
-.journey-results-box div:hover{background:#eef}
-.journey-results-box div.search-status{cursor:default;color:#555;font-size:14px}
-.journey-card{border:1px solid #cbd5e1;border-radius:8px;padding:10px 12px;margin:8px 0;background:#fff}
-.journey-head{font-size:18px;font-weight:bold}
-.journey-sub{color:#475569;font-size:14px;margin:2px 0 8px}
-.journey-direct{color:#15803d}
-.journey-change{color:#b45309}
-.journey-leg{padding:7px 10px;margin:5px 0;border-left:3px solid #2563eb;border-radius:0 6px 6px 0;background:#f8fafc;cursor:pointer;line-height:1.45}
-.journey-leg:hover{background:#eef}
-.journey-platform{font-weight:bold;background:#dbeafe;border-radius:4px;padding:1px 6px;white-space:nowrap}
-.journey-platform-missing{color:#64748b;font-style:italic}
-.journey-demo{font-weight:bold;color:#92400e}
 .track-mode-toggle button.active{background:#2563eb;color:#fff;border-color:#2563eb;font-weight:bold}
-.track-search{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
-.track-search input{flex:1;min-width:210px;font-size:16px}
+/* Search field (layout inspiration: National Rail "Plan a
+   Journey", our own palette): one joined bordered rounded
+   field, small label inside the top, borderless input, clear
+   × when text is present, one big action button below. */
+.track-search{display:flex;flex-direction:column;gap:8px;margin:8px 0}
+.track-search-field{position:relative;border:1px solid #888;border-radius:8px;background:#fff;padding:6px 40px 7px 10px}
+.track-search-field label{display:block;font-size:12px;color:#475569}
+.track-search-field input{width:100%;box-sizing:border-box;border:none;padding:1px 0;font-size:16px;background:transparent;color:inherit}
+.track-search-field input:focus{outline:none}
+.track-search-field:focus-within{box-shadow:inset 0 0 0 2px #2563eb}
+.track-search-clear{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:32px;height:32px;padding:0;border:none;border-radius:50%;background:transparent;color:#475569;font-size:20px;line-height:1;cursor:pointer}
+.track-search-clear:hover{background:#eef}
+.track-search-action{padding:12px 18px;border:1px solid #2563eb;border-radius:8px;background:#2563eb;color:#fff;font-size:17px;font-weight:bold;cursor:pointer}
+.track-search-action:hover{background:#1d4ed8}
 .track-controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:8px 0}
 .track-controls .spacer{flex:1}
 .zoom-controls{display:inline-flex;gap:4px;align-items:center}
@@ -737,37 +698,15 @@ small{color:#555}
 </div>
 
 <div id="pane-track" class="pane active">
-<div class="track-mode-toggle" role="group" aria-label="Train, station or journey view">
+<div class="track-mode-toggle" role="group" aria-label="Train or station view">
 <button id="trainModeBtn" class="active" aria-pressed="true" onclick="setTrackMode('train')">Train</button>
 <button id="stationModeBtn" aria-pressed="false" onclick="setTrackMode('station')">Station</button>
-<button id="journeyModeBtn" aria-pressed="false" onclick="setTrackMode('journey')">Journey</button>
-</div>
-<div id="journeyPanel" style="display:none">
-<form class="journey-form" onsubmit="submitJourneySearch(event)">
-<div class="journey-joined">
-<div class="journey-half journey-half-from"><label for="journeyFromInput">Departing from</label>
-<input id="journeyFromInput" placeholder="e.g. Venezia" autocomplete="off" oninput="journeyInputChanged('from')">
-<button type="button" id="journeyFromClear" class="journey-clear" style="display:none" onclick="clearJourneyStation('from')" aria-label="Clear departure station">×</button></div>
-<div class="journey-half journey-half-to"><label for="journeyToInput">Going to</label>
-<input id="journeyToInput" placeholder="e.g. Treviso" autocomplete="off" oninput="journeyInputChanged('to')">
-<button type="button" id="journeyToClear" class="journey-clear" style="display:none" onclick="clearJourneyStation('to')" aria-label="Clear destination station">×</button></div>
-<button type="button" class="journey-swap" onclick="swapJourneyStations()" aria-label="Swap departure and destination" title="Swap departure and destination">⇄</button>
-</div>
-<div id="journeyFromResults" class="journey-results-box" aria-live="polite"></div>
-<div id="journeyToResults" class="journey-results-box" aria-live="polite"></div>
-<div class="journey-when">
-<input type="date" id="journeyDate" aria-label="Departure date" onchange="journeyWhenChanged()">
-<span class="journey-when-label">Departing after</span>
-<input type="time" id="journeyTime" aria-label="Departing after time" onchange="journeyWhenChanged()">
-</div>
-<div class="journey-when-hint" id="journeyWhenHint">Times are in the departure station's local time.</div>
-<button type="submit" class="journey-action">Get train times →</button>
-</form>
-<div id="journeyResults" aria-live="polite"><p>Choose departure and destination stations — e.g. Venezia to Treviso, or London Bridge to Three Bridges.</p></div>
 </div>
 <form id="trackSearch" class="track-search" onsubmit="submitTrackSearch(event)">
-<input id="trackSearchInput" placeholder="Station or train number — e.g. Treviso or RJ 84" size="28" autocomplete="off" oninput="trackSearchInputChanged()">
-<button type="submit">Search</button>
+<div class="track-search-field"><label for="trackSearchInput">Station or train number</label>
+<input id="trackSearchInput" placeholder="e.g. Treviso or RJ 84" autocomplete="off" oninput="trackSearchInputChanged()">
+<button type="button" id="trackSearchClear" class="track-search-clear" style="display:none" onclick="clearTrackSearch()" aria-label="Clear search">×</button></div>
+<button type="submit" class="track-search-action">Search</button>
 </form>
 <div id="trackHint" style="display:none"><span>Type a station (Treviso) or a train number with its station (RJ 84 Venezia), then tap a result.</span><button type="button" aria-label="Dismiss hint" onclick="dismissTrackHint()">×</button></div>
 <div id="wakeNote" style="display:none" aria-live="polite">Waking up the server…</div>
@@ -1794,7 +1733,6 @@ function clearTrackSelection() {
 function applyTrackModeVisibility() {
   const trainBtn = document.getElementById('trainModeBtn');
   const stationBtn = document.getElementById('stationModeBtn');
-  const journeyBtn = document.getElementById('journeyModeBtn');
   if (trainBtn) {
     trainBtn.classList.toggle('active', trackMode === 'train');
     trainBtn.setAttribute('aria-pressed', trackMode === 'train' ? 'true' : 'false');
@@ -1802,28 +1740,6 @@ function applyTrackModeVisibility() {
   if (stationBtn) {
     stationBtn.classList.toggle('active', trackMode === 'station');
     stationBtn.setAttribute('aria-pressed', trackMode === 'station' ? 'true' : 'false');
-  }
-  if (journeyBtn) {
-    journeyBtn.classList.toggle('active', trackMode === 'journey');
-    journeyBtn.setAttribute('aria-pressed', trackMode === 'journey' ? 'true' : 'false');
-  }
-  // Journey mode is its own panel: From/To + results replace the
-  // station/train search, diagram controls and diagram. The
-  // replay panel stays: its clock is the depart-after default.
-  const journey = trackMode === 'journey';
-  const panel = document.getElementById('journeyPanel');
-  if (panel) panel.style.display = journey ? 'block' : 'none';
-  ['trackSearch', 'trackSearchResults', 'trackControls', 'trackInfo',
-   'lodHint', 'trackDiagram'].forEach(id => {
-    const el = document.getElementById(id);
-    if (el) el.style.display = journey ? 'none' : '';
-  });
-  if (journey) {
-    document.getElementById('trackNearby').style.display = 'none';
-    document.getElementById('trackStops').style.display = 'none';
-    document.getElementById('trackDetails').style.display = 'none';
-    document.getElementById('beDisturbances').style.display = 'none';
-    return;
   }
   // The Other trains toggle controls the diagram only. The nearby
   // list is data, so it stays visible in Train view either way.
@@ -1999,23 +1915,9 @@ async function openTrainFromStationToggle(station) {
 // throws away the train, its nearby list, the station boards, or
 // the station graph; cached data renders immediately on the way back.
 function setTrackMode(mode) {
-  if (mode !== 'train' && mode !== 'station' && mode !== 'journey') return;
+  if (mode !== 'train' && mode !== 'station') return;
   trackMode = mode;
   applyTrackModeVisibility();
-  if (mode === 'journey') {
-    // Prefill From with the station on screen; selections and
-    // results are retained across the toggle like Train/Station.
-    if (!journeyFrom && trackSelected) {
-      setJourneyStation('from', {country: trackSelected.country,
-        key: trackSelected.key, name: trackSelected.name});
-    }
-    ensureJourneyWhenDefault();
-    syncJourneyClearButtons();
-    updateBanner();
-    updateReplayControls();
-    updateHash();
-    return;
-  }
   if (mode === 'station') {
     if (trackSelected) {
       showStationDetails(trackSelected.country, trackSelected.key,
@@ -2120,6 +2022,7 @@ function startTracking(countryArg, serviceIdArg) {
     const searchInput = document.getElementById('trackSearchInput');
     if (searchInput && document.activeElement !== searchInput) {
       searchInput.value = trackLabel(country, serviceId);
+      syncTrackSearchClear();
     }
   }
   trackMode = 'train';
@@ -2382,7 +2285,28 @@ function renderSearchError(text, retryFn) {
   }
 }
 let trackSearchDebounce = null;
+// The clear × shows whenever the search field holds text,
+// whether typed or set programmatically (picked station/train).
+function syncTrackSearchClear() {
+  const input = document.getElementById('trackSearchInput');
+  const btn = document.getElementById('trackSearchClear');
+  if (input && btn) btn.style.display = input.value ? '' : 'none';
+}
+function clearTrackSearch() {
+  if (trackSearchDebounce) {
+    clearTimeout(trackSearchDebounce);
+    trackSearchDebounce = null;
+  }
+  trackSearchSeq++;  // in-flight results must not reappear
+  const input = document.getElementById('trackSearchInput');
+  input.value = '';
+  document.getElementById('trackSearchResults').innerHTML = '';
+  trackStationSearchResults = [];
+  syncTrackSearchClear();
+  input.focus();
+}
 function trackSearchInputChanged() {
+  syncTrackSearchClear();
   // Typing searches, debounced: one fan-out per pause, not one
   // per keystroke. The "Looking for…" message still appears at
   // once, so the box is never blank while typing.
@@ -2500,6 +2424,7 @@ function trackPickStation(country, name, code) {
   trackSearchStation = {country: country,
     key: stationKeyFor(country, st), name: name};
   document.getElementById('trackSearchInput').value = name;
+  syncTrackSearchClear();
   document.getElementById('trackSearchResults').innerHTML = '';
   noteSuccessfulSelection();
   showStationDetails(country, st);
@@ -2683,428 +2608,6 @@ async function trackSearchTrain() {
   }
   return trackUnifiedSearch();
 }
-// ------------------------------------------------------- journey planner
-// "Departure station to destination station — which trains and
-// when and what platform" (end user, Venice platform hunt).
-// From/To reuse the unified station search (progressive results,
-// clear Looking-for wording); results come from /api/journey,
-// direct first, platform prominent, tap a leg to track it.
-let journeyFrom = null;  // {country, key, name}
-let journeyTo = null;
-let journeySeq = 0;
-let journeySearchSeq = {from: 0, to: 0};
-let journeyDebounce = {from: null, to: null};
-let journeyDemoOnScreen = false;
-// True once the user (or a shared link) sets date/time explicitly;
-// until then the fields track today/now (replay clock if active)
-// and no `when` is written to the hash, as before.
-let journeyWhenEdited = false;
-// Mirrors DEPARTURE_GRACE_SECONDS in src/journey_model.py: a
-// train up to 2 minutes before the requested moment may still
-// be boarding; older departures are past trains, never results.
-const JOURNEY_DEPARTURE_GRACE_MS = 120000;
-const JOURNEY_TIMEZONES = {uk: 'Europe/London', it: 'Europe/Rome',
-  be: 'Europe/Brussels', de: 'Europe/Berlin', at: 'Europe/Vienna',
-  es: 'Europe/Madrid', fr: 'Europe/Paris', ch: 'Europe/Zurich'};
-function journeyInputId(which) {
-  return which === 'from' ? 'journeyFromInput' : 'journeyToInput';
-}
-function journeyResultsId(which) {
-  return which === 'from' ? 'journeyFromResults' : 'journeyToResults';
-}
-function syncJourneyClearButtons() {
-  const fromBtn = document.getElementById('journeyFromClear');
-  const toBtn = document.getElementById('journeyToClear');
-  if (fromBtn) fromBtn.style.display = journeyFrom ? '' : 'none';
-  if (toBtn) toBtn.style.display = journeyTo ? '' : 'none';
-}
-function setJourneyStation(which, station) {
-  if (which === 'from') journeyFrom = station;
-  else journeyTo = station;
-  const input = document.getElementById(journeyInputId(which));
-  if (input && station) input.value = station.name;
-  document.getElementById(journeyResultsId(which)).innerHTML = '';
-  syncJourneyClearButtons();
-  // Depart-after defaults to now in the departure station's
-  // timezone, and re-defaults when the From country changes
-  // (until the user edits date/time themselves).
-  if (which === 'from') ensureJourneyWhenDefault();
-}
-function clearJourneyStation(which) {
-  if (which === 'from') journeyFrom = null;
-  else journeyTo = null;
-  const input = document.getElementById(journeyInputId(which));
-  input.value = '';
-  document.getElementById(journeyResultsId(which)).innerHTML = '';
-  // Results belonged to the cleared pair — back to the prompt.
-  journeySeq++;
-  journeyDemoOnScreen = false;
-  updateBanner();
-  document.getElementById('journeyResults').innerHTML =
-    '<p>Choose departure and destination stations — e.g. Venezia '
-    + 'to Treviso, or London Bridge to Three Bridges.</p>';
-  syncJourneyClearButtons();
-  if (which === 'from') ensureJourneyWhenDefault();
-  updateHash();
-  input.focus();
-}
-function swapJourneyStations() {
-  const a = journeyFrom, b = journeyTo;
-  journeyFrom = b; journeyTo = a;
-  document.getElementById('journeyFromInput').value = b ? b.name : '';
-  document.getElementById('journeyToInput').value = a ? a.name : '';
-  syncJourneyClearButtons();
-  ensureJourneyWhenDefault();
-  if (journeyFrom && journeyTo) runJourneySearch();
-  else updateHash();
-}
-function journeyInputChanged(which) {
-  const input = document.getElementById(journeyInputId(which));
-  const value = input.value.trim();
-  // Typing a new name invalidates the picked station for that end.
-  const picked = which === 'from' ? journeyFrom : journeyTo;
-  if (picked && picked.name !== value) {
-    if (which === 'from') journeyFrom = null;
-    else journeyTo = null;
-    syncJourneyClearButtons();
-  }
-  const box = document.getElementById(journeyResultsId(which));
-  if (value.length >= 2) {
-    box.innerHTML = '';
-    const p = document.createElement('p');
-    p.className = 'loading-note';
-    p.textContent = 'Looking for “' + value + '”…';
-    box.appendChild(p);
-  } else {
-    box.innerHTML = '';
-  }
-  if (journeyDebounce[which]) clearTimeout(journeyDebounce[which]);
-  journeyDebounce[which] = setTimeout(() => {
-    journeyDebounce[which] = null;
-    journeyStationSearch(which);
-  }, 250);
-}
-async function journeyStationSearch(which) {
-  const value = document.getElementById(journeyInputId(which)).value.trim();
-  const box = document.getElementById(journeyResultsId(which));
-  const seq = ++journeySearchSeq[which];
-  if (value.length < 2) { box.innerHTML = ''; return; }
-  const startedAt = Date.now();
-  const render = (results, pending) => {
-    if (seq !== journeySearchSeq[which]) return;
-    box.innerHTML = '';
-    if (!results.length && pending.length) {
-      const p = document.createElement('p');
-      p.className = 'loading-note';
-      p.textContent = 'Looking for “' + value + '”…';
-      box.appendChild(p);
-    }
-    results.forEach(s => {
-      const el = document.createElement('div');
-      el.textContent = s.name + ' (' + COUNTRY_NAMES[s.country] + ')';
-      el.addEventListener('click', () => {
-        setJourneyStation(which, {country: s.country,
-          key: stationKeyFor(s.country, s), name: s.name});
-        noteSuccessfulSelection();
-        if (journeyFrom && journeyTo) runJourneySearch();
-        else updateHash();
-      });
-      box.appendChild(el);
-    });
-    if (pending.length && Date.now() - startedAt >= SEARCH_SLOW_NOTE_MS) {
-      const note = document.createElement('div');
-      note.className = 'search-status';
-      note.textContent = 'Still checking '
-        + pending.map(c => COUNTRY_NAMES[c]).join(', ') + '…';
-      box.appendChild(note);
-    }
-  };
-  const {results, failed} = await fetchStationSearchResults(value, render);
-  if (seq !== journeySearchSeq[which]) return;
-  if (!results.length) {
-    box.innerHTML = '';
-    const p = document.createElement('p');
-    p.className = 'loading-note';
-    p.textContent = failed.length >= 8
-      ? 'Search timed out — no data source answered. Try again.'
-      : 'No stations matching “' + value + '”. Try the start of '
-        + 'the station name, e.g. “Venezia” or “London Bridge”.';
-    box.appendChild(p);
-    return;
-  }
-  render(results, []);
-}
-function journeyWhenValue() {
-  // Hash `when` stays the old datetime-local shape, composed
-  // from the separate date and time fields; only written when
-  // the user/link set it explicitly.
-  if (!journeyWhenEdited) return '';
-  const date = document.getElementById('journeyDate');
-  const time = document.getElementById('journeyTime');
-  if (date && date.value && time && time.value) {
-    return date.value + 'T' + time.value;
-  }
-  return '';
-}
-function journeyTimeZone() {
-  // Depart-after is read in the departure station's timezone:
-  // a phone in London planning Venezia -> Treviso defaults to
-  // Rome time, not device time (device 10:43 was read as Italy
-  // time and offered trains already gone at 11:43 Rome).
-  const country = journeyFrom && journeyFrom.country;
-  if (country && JOURNEY_TIMEZONES[country]) {
-    return JOURNEY_TIMEZONES[country];
-  }
-  try {
-    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
-  } catch (e) { return 'UTC'; }
-}
-function updateJourneyWhenHint() {
-  const hint = document.getElementById('journeyWhenHint');
-  if (!hint) return;
-  const country = journeyFrom && journeyFrom.country;
-  hint.textContent = country && JOURNEY_TIMEZONES[country]
-    ? 'Times are in ' + (COUNTRY_NAMES[country] || country)
-      + ' time (' + JOURNEY_TIMEZONES[country] + ').'
-    : "Times are in the departure station's local time.";
-}
-function setJourneyWhenInputs(ms) {
-  const pad = n => String(n).padStart(2, '0');
-  const date = document.getElementById('journeyDate');
-  const time = document.getElementById('journeyTime');
-  let year, month, day, hour, minute;
-  try {
-    const parts = {};
-    new Intl.DateTimeFormat('en-GB', {
-      timeZone: journeyTimeZone(), year: 'numeric',
-      month: '2-digit', day: '2-digit', hour: '2-digit',
-      minute: '2-digit', hourCycle: 'h23',
-    }).formatToParts(new Date(ms)).forEach(part => {
-      if (part.type !== 'literal') {
-        parts[part.type] = parseInt(part.value, 10);
-      }
-    });
-    year = parts.year; month = parts.month; day = parts.day;
-    hour = parts.hour % 24; minute = parts.minute;
-  } catch (e) {
-    const d = new Date(ms);
-    year = d.getFullYear(); month = d.getMonth() + 1;
-    day = d.getDate(); hour = d.getHours(); minute = d.getMinutes();
-  }
-  if (date) {
-    date.value = year + '-' + pad(month) + '-' + pad(day);
-  }
-  if (time) time.value = pad(hour) + ':' + pad(minute);
-}
-function ensureJourneyWhenDefault() {
-  // Fields show today/now (replay clock if active) in the
-  // departure station's timezone until the user changes them;
-  // refreshed on entering Journey and whenever the From
-  // country changes, so the shown time is the search's time.
-  if (!journeyWhenEdited) {
-    setJourneyWhenInputs(replay ? replay.atMs : Date.now());
-  }
-  updateJourneyWhenHint();
-}
-function journeyWhenChanged() {
-  journeyWhenEdited = true;
-  if (journeyFrom && journeyTo) runJourneySearch();
-  else updateHash();
-}
-function journeyDepartAfterMs() {
-  const value = journeyWhenValue();
-  if (value) {
-    // Edited fields are wall time at the departure station,
-    // not device time: interpret them in that timezone.
-    const m = value.match(/^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/);
-    if (m && typeof zonedDateTimeToMs === 'function') {
-      return zonedDateTimeToMs(
-        parseInt(m[1], 10), parseInt(m[2], 10),
-        parseInt(m[3], 10), parseInt(m[4], 10),
-        parseInt(m[5], 10), 0, journeyTimeZone());
-    }
-    const ms = Date.parse(value);
-    if (!isNaN(ms)) return ms;
-  }
-  // Default: now, or the replay clock when replay is active.
-  return replay ? replay.atMs : Date.now();
-}
-function submitJourneySearch(event) {
-  if (event) event.preventDefault();
-  runJourneySearch();
-}
-async function runJourneySearch() {
-  const box = document.getElementById('journeyResults');
-  if (!journeyFrom || !journeyTo) {
-    box.innerHTML = '<p>Choose both stations first — type a name '
-      + 'and tap the matching station.</p>';
-    return;
-  }
-  ensureJourneyWhenDefault();
-  const seq = ++journeySeq;
-  const from = journeyFrom, to = journeyTo;
-  box.innerHTML = '';
-  const p = document.createElement('p');
-  p.className = 'loading-note';
-  p.textContent = 'Looking for trains from ' + from.name
-    + ' to ' + to.name + '…';
-  box.appendChild(p);
-  updateHash();
-  const departAfterMs = journeyDepartAfterMs();
-  const when = new Date(departAfterMs).toISOString();
-  const path = '/api/journey?from_country=' + from.country
-    + '&from_id=' + encodeURIComponent(from.key)
-    + '&from_name=' + encodeURIComponent(from.name)
-    + '&to_country=' + to.country
-    + '&to_id=' + encodeURIComponent(to.key)
-    + '&to_name=' + encodeURIComponent(to.name)
-    + '&when=' + encodeURIComponent(when);
-  try {
-    const r = await api(path, 45000);
-    if (seq !== journeySeq) return;
-    renderJourneyResults(r, departAfterMs);
-  } catch (e) {
-    if (seq !== journeySeq) return;
-    box.innerHTML = '';
-    const err = document.createElement('p');
-    err.style.color = '#c00';
-    err.textContent = 'Journey search failed: ' + e.message;
-    box.appendChild(err);
-    const btn = document.createElement('button');
-    btn.type = 'button';
-    btn.textContent = 'Try again';
-    btn.addEventListener('click', runJourneySearch);
-    box.appendChild(btn);
-  }
-}
-function journeyTime(ts, country) {
-  if (ts == null) return '—';
-  // Station-local time, like the boards: an Italian train viewed
-  // from London reads in Rome time, not browser time (which made
-  // upcoming Venezia departures look already departed).
-  const timeZone = JOURNEY_TIMEZONES[country];
-  if (timeZone && typeof formatZonedTime === 'function') {
-    return formatZonedTime(ts * 1000, timeZone, false);
-  }
-  const d = new Date(ts * 1000);
-  return String(d.getHours()).padStart(2, '0') + ':'
-    + String(d.getMinutes()).padStart(2, '0');
-}
-function renderJourneyResults(r, departAfterMs) {
-  const box = document.getElementById('journeyResults');
-  box.innerHTML = '';
-  journeyDemoOnScreen = !!r.demo;
-  updateBanner();
-  // Defensive past-departure guard (the API filters too): never
-  // render a train that left before the requested moment minus
-  // the just-departing grace, whatever slice produced it.
-  const earliestMs = (departAfterMs != null
-    ? departAfterMs : journeyDepartAfterMs())
-    - JOURNEY_DEPARTURE_GRACE_MS;
-  const journeys = (r.journeys || []).filter(j =>
-    j.depart_ts != null && j.depart_ts * 1000 >= earliestMs);
-  if (!journeys.length) {
-    const p = document.createElement('p');
-    p.textContent = 'No trains found from ' + r.from.name + ' to '
-      + r.to.name + ' after that time.'
-      + (r.note ? ' ' + r.note : '');
-    box.appendChild(p);
-    return;
-  }
-  if (r.note) {
-    const note = document.createElement('p');
-    note.innerHTML = '<small></small>';
-    note.querySelector('small').textContent = r.note;
-    box.appendChild(note);
-  }
-  journeys.forEach(j => {
-    const card = document.createElement('div');
-    card.className = 'journey-card';
-    const head = document.createElement('div');
-    head.className = 'journey-head';
-    head.textContent = journeyTime(j.depart_ts, j.from.country)
-      + ' → ' + journeyTime(j.arrive_ts, j.to.country);
-    if (j.demo) {
-      const demo = document.createElement('span');
-      demo.className = 'journey-demo';
-      demo.textContent = ' DEMO';
-      head.appendChild(demo);
-    }
-    card.appendChild(head);
-    const sub = document.createElement('div');
-    sub.className = 'journey-sub';
-    const duration = j.duration_min != null
-      ? j.duration_min + ' min · ' : '';
-    if (j.changes === 0) {
-      sub.innerHTML = duration
-        + '<span class="journey-direct"><strong>Direct</strong></span>';
-    } else {
-      const waits = [];
-      for (let i = 1; i < j.legs.length; i++) {
-        const wait = Math.round(
-          (j.legs[i].dep_ts - j.legs[i - 1].arr_ts) / 60);
-        waits.push('change at ' + j.legs[i].from.name
-          + ' · wait ' + wait + ' min');
-      }
-      sub.innerHTML = duration
-        + '<span class="journey-change"><strong>'
-        + (j.changes === 1 ? '1 change' : j.changes + ' changes')
-        + '</strong></span> · ';
-      sub.appendChild(document.createTextNode(waits.join(' · ')));
-    }
-    card.appendChild(sub);
-    j.legs.forEach(leg => {
-      const el = document.createElement('div');
-      el.className = 'journey-leg';
-      const title = document.createElement('div');
-      title.innerHTML = '<strong></strong> ';
-      title.querySelector('strong').textContent =
-        (leg.uid || 'Train') + ' · ' + (leg.operator || '');
-      if (leg.cancelled) {
-        const c = document.createElement('span');
-        c.className = 'cancelled';
-        c.textContent = 'Cancelled';
-        title.appendChild(c);
-      } else if (leg.delay_minutes) {
-        title.appendChild(document.createTextNode(
-          delayLabel(leg.delay_minutes)));
-      }
-      el.appendChild(title);
-      const route = document.createElement('div');
-      route.textContent = journeyTime(leg.dep_ts, leg.from.country)
-        + ' ' + leg.from.name + ' → '
-        + journeyTime(leg.arr_ts, leg.to.country) + ' '
-        + leg.to.name;
-      el.appendChild(route);
-      const plat = document.createElement('div');
-      if (leg.dep_platform) {
-        plat.innerHTML = '';
-        plat.appendChild(document.createTextNode(leg.from.name + ' · '));
-        const badge = document.createElement('span');
-        badge.className = 'journey-platform';
-        badge.textContent = 'platform ' + leg.dep_platform;
-        plat.appendChild(badge);
-        if (leg.arr_platform) {
-          plat.appendChild(document.createTextNode(
-            ' · arrive platform ' + leg.arr_platform));
-        }
-      } else {
-        plat.className = 'journey-platform-missing';
-        plat.textContent = leg.from.name + ' · '
-          + (leg.platform_note || 'platform shown at station');
-      }
-      el.appendChild(plat);
-      if (leg.service_id) {
-        el.title = 'Tap to track this train';
-        el.addEventListener('click', () =>
-          trackTrain(leg.service_country
-            || countryFromServiceId(leg.service_id), leg.service_id));
-      }
-      card.appendChild(el);
-    });
-    box.appendChild(card);
-  });
-}
 function setTrackToggles() {
   showOthers = document.getElementById('showOthersToggle').checked;
   showStations = document.getElementById('showStationsToggle').checked;
@@ -3186,11 +2689,7 @@ function updateBanner() {
   const active = document.querySelector('.pane.active');
   const pane = active ? active.id.replace('pane-', '') : '';
   let demoOnScreen = false;
-  if (pane === 'track' && trackMode === 'journey') {
-    demoOnScreen = journeyDemoOnScreen
-      || (journeyFrom && journeyFrom.country === 'uk'
-        && ukDataSource === 'demo');
-  } else if (pane === 'track' && trackMode === 'train' && trackCurrent
+  if (pane === 'track' && trackMode === 'train' && trackCurrent
       && trackCurrent.country === 'uk') {
     demoOnScreen = ukDataSource === 'demo'
       || trackCurrent.serviceId.indexOf('DEMO-') === 0
@@ -6936,6 +6435,7 @@ async function showStationDetails(country, station, nameArg, force) {
   const searchInput = document.getElementById('trackSearchInput');
   if (searchInput && document.activeElement !== searchInput) {
     searchInput.value = name;
+    syncTrackSearchClear();
   }
   document.getElementById('trackSearchResults').innerHTML = '';
   applyTrackModeVisibility();
@@ -7030,24 +6530,6 @@ function updateHash() {
     } else if (pane === 'it' || pane === 'be' || pane === 'de') {
       const st = document.getElementById(pane + 'Station').value.trim();
       if (st) p.set('station', st);
-    } else if (pane === 'track' && trackMode === 'journey') {
-      p.set('mode', 'journey');
-      if (journeyFrom) {
-        p.set('from_country', journeyFrom.country);
-        p.set('from', journeyFrom.key);
-        p.set('from_name', journeyFrom.name);
-      }
-      if (journeyTo) {
-        p.set('to_country', journeyTo.country);
-        p.set('to', journeyTo.key);
-        p.set('to_name', journeyTo.name);
-      }
-      const whenValue = journeyWhenValue();
-      if (whenValue) p.set('when', whenValue);
-      if (replay) {
-        p.set('replay', new Date(replay.atMs).toISOString());
-        p.set('speed', String(replay.speed));
-      }
     } else if (pane === 'track') {
       p.set('mode', trackMode);
       const c = trackMode === 'station'
@@ -7200,12 +6682,16 @@ function applyHashState(hashString, initial) {
     // from their selection) may change them. A partial hash
     // arriving via hashchange must never flip Map->Line or
     // Station->Train under the user.
-    const desiredMode = (modeParam === 'train' || modeParam === 'station'
-        || modeParam === 'journey')
+    // Old Journey-mode links (mode=journey&from=…&to=…) degrade
+    // gracefully: the journey UI is gone, so they open Train
+    // view and their from/to/when params are ignored.
+    const desiredMode = (modeParam === 'train' || modeParam === 'station')
       ? modeParam
-      : initial
-        ? (serviceId ? 'train' : stationParam ? 'station' : 'train')
-        : trackMode;
+      : modeParam === 'journey'
+        ? 'train'
+        : initial
+          ? (serviceId ? 'train' : stationParam ? 'station' : 'train')
+          : trackMode;
     const view = params.get('view');
     if (view === 'line' || view === 'map') trackView = view;
     if (initial || params.get('others') != null) {
@@ -7223,50 +6709,6 @@ function applyHashState(hashString, initial) {
     hashReady = false;
     showPane('track', document.getElementById('tab-track'));
 
-    if (desiredMode === 'journey') {
-      const fromCountry = params.get('from_country');
-      const toCountry = params.get('to_country');
-      journeyFrom = params.get('from') && fromCountry
-        && HASH_COUNTRIES.indexOf(fromCountry) >= 0
-        ? {country: fromCountry, key: params.get('from'),
-           name: params.get('from_name') || params.get('from')}
-        : null;
-      journeyTo = params.get('to') && toCountry
-        && HASH_COUNTRIES.indexOf(toCountry) >= 0
-        ? {country: toCountry, key: params.get('to'),
-           name: params.get('to_name') || params.get('to')}
-        : null;
-      document.getElementById('journeyFromInput').value =
-        journeyFrom ? journeyFrom.name : '';
-      document.getElementById('journeyToInput').value =
-        journeyTo ? journeyTo.name : '';
-      const whenParam = params.get('when');
-      if (whenParam && whenParam.includes('T')) {
-        // Shared links carry the old datetime-local shape; split
-        // it across the date and time fields.
-        const [whenDate, whenTime] = whenParam.split('T');
-        document.getElementById('journeyDate').value = whenDate;
-        document.getElementById('journeyTime').value =
-          (whenTime || '').slice(0, 5);
-        journeyWhenEdited = true;
-      } else {
-        journeyWhenEdited = false;
-        ensureJourneyWhenDefault();
-      }
-      updateJourneyWhenHint();
-      syncJourneyClearButtons();
-      trackMode = 'journey';
-      hashReady = true;
-      applyTrackModeVisibility();
-      setTrackView(trackView);
-      applyTrackModeVisibility();
-      updateBanner();
-      if (replay) replaySelectionKey = currentSelectionKey();
-      updateReplayControls();
-      updateHash();
-      if (journeyFrom && journeyTo) runJourneySearch();
-      return;
-    }
     if (stationParam && stationCountry) {
       setRetainedStation(stationCountry, stationParam);
     } else if (trackSelected || trackSearchStation) {
