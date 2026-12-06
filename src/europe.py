@@ -5,6 +5,10 @@ Providers (all no account / no key):
   be — iRail (SNCB/NMBS, Belgium), community JSON API
   de — db.transport.rest (Deutsche Bahn / HAFAS, Germany + cross-border),
        community proxy, best-effort
+  at — ÖBB Scotty HAFAS (src/austria.py), unofficial, verified live
+       6 Dec 2026; full cross-border journeys incl. Italian legs
+  es — Renfe official open data GTFS + GTFS-RT JSON (src/spain.py),
+       CC BY 4.0, verified live 6 Dec 2026; Renfe only
 
 Common model — no provider-specific field names leak past this file.
 A service is:
@@ -27,10 +31,13 @@ A board is:
 ``station_id`` is the provider's native identifier.
 
 Timezones: every epoch / ISO time is converted to the station's local
-time (Europe/Rome, Europe/Brussels, Europe/Berlin) for scheduled and
-expected. ``delay_minutes`` is the single source of truth for lateness:
-expected is derived from scheduled + delay_minutes, never copied from
-a provider's own "expected" string.
+time (Europe/Rome, Europe/Brussels, Europe/Berlin, Europe/Vienna,
+Europe/Madrid) for scheduled and expected. ``delay_minutes`` is the
+single source of truth for lateness: expected is derived from
+scheduled + delay_minutes, never copied from a provider's own
+"expected" string. Services also carry ``scheduled_date`` (ISO date
+in station-local time) so the UI can label tonight/tomorrow trains
+on sparse-station boards instead of them reading as last night's.
 """
 from __future__ import annotations
 
@@ -209,6 +216,8 @@ def _service(*, service_id: str, uid: str, operator: str, scheduled: datetime,
         "uid": uid,
         "operator": operator,
         "scheduled": _hhmm(scheduled),
+        "scheduled_date": scheduled.date().isoformat(),
+        "scheduled_ts": int(scheduled.timestamp()),
         "expected": _expected(scheduled, delay_minutes, cancelled),
         "platform": platform or "",
         "status": _status(delay_minutes, cancelled),
@@ -414,17 +423,30 @@ class ItalyProvider:
         merged: dict[str, dict] = {}
         order: list[str] = []
         failures = 0
-        for variant in variants:
-            try:
-                data = _upstream_cache.get_or_fetch(
-                    ("it-search", variant), SEARCH_CACHE_TTL_SECONDS,
-                    lambda variant=variant: _get_json(
-                        f"{self.base}/cercaStazione/"
-                        f"{urllib.parse.quote(variant)}",
-                        self.label, headers={"User-Agent": UA_IT}))
-            except Exception:  # noqa: BLE001 — other variants may work
-                failures += 1
-                continue
+
+        def fetch_variant(variant):
+            return _upstream_cache.get_or_fetch(
+                ("it-search", variant), SEARCH_CACHE_TTL_SECONDS,
+                lambda: _get_json(
+                    f"{self.base}/cercaStazione/"
+                    f"{urllib.parse.quote(variant)}",
+                    self.label, headers={"User-Agent": UA_IT}))
+
+        # Variants in parallel (bounded, cached/coalesced): serial
+        # variant calls were most of the "San Dona is slow" report —
+        # up to 4 sequential upstream round-trips before anything
+        # rendered. Order of results is preserved for ranking.
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(4, len(variants))) as pool:
+            futures = [pool.submit(fetch_variant, v) for v in variants]
+            results = []
+            for fut in futures:
+                try:
+                    results.append(fut.result())
+                except Exception:  # noqa: BLE001 — other variants may work
+                    failures += 1
+                    results.append(None)
+        for data in results:
             for d in data or []:
                 if not isinstance(d, dict) or not d.get("id"):
                     continue
@@ -594,7 +616,19 @@ class ItalyProvider:
                 pass
         upcoming = [p for p in pairs if p[0] >= anchor]
         anchor_is_current = anchor >= datetime.now(self.tz) - timedelta(minutes=30)
-        if len(upcoming) < rows and (pairs or anchor_is_current):
+        # Slice (b) only when upcoming is genuinely near-empty or
+        # it is late evening. The station panel asks for rows=30,
+        # so "fewer than rows" was true all day at sparse stations
+        # and the board padded itself with tonight/tomorrow trains
+        # sitting after the morning ones with no date context —
+        # end user: San Dona di Piave "listed trains around 2300
+        # last night" (6 Dec 2026, 09:51 Rome: 7 morning trains
+        # then 17079 23:58). Tonight's last train from slice (a)
+        # itself is fine — services now carry scheduled_date and
+        # the UI labels it — but never pad a daytime board.
+        late_evening = anchor.hour >= 21
+        if (len(upcoming) < 3 or (late_evening and len(upcoming) < rows)) \
+                and (pairs or anchor_is_current):
             # Slice (b) is best-effort: a failed tomorrow fetch
             # must not break a board that already has services.
             try:
@@ -1169,19 +1203,27 @@ class GermanyProvider:
         }
 
 
+from src.austria import AustriaProvider
+from src.spain import SpainProvider
+
 PROVIDERS = {
     "it": ItalyProvider(),
     "be": BelgiumProvider(),
     "de": GermanyProvider(),
+    "at": AustriaProvider(),
+    # SpainProvider holds timetable state: instantiate once.
+    "es": SpainProvider(),
 }
 
-COUNTRY_NAMES = {"it": "Italy", "be": "Belgium", "de": "Germany"}
+COUNTRY_NAMES = {"it": "Italy", "be": "Belgium", "de": "Germany",
+                 "at": "Austria", "es": "Spain"}
 
 
 def get_provider(country: str):
     provider = PROVIDERS.get((country or "").strip().lower())
     if provider is None:
-        raise ValueError(f"Unknown country: {country!r} (use it, be or de)")
+        raise ValueError(
+            f"Unknown country: {country!r} (use it, be, de, at or es)")
     return provider
 
 

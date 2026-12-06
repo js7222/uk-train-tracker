@@ -32,12 +32,14 @@ from src import darwin, europe
 from src.cache import TTLCache
 from src.geo import geocode_station
 
-COUNTRIES = {"uk", "it", "be", "de"}
+COUNTRIES = {"uk", "it", "be", "de", "at", "es"}
 TZ = {
     "uk": ZoneInfo("Europe/London"),
     "it": ZoneInfo("Europe/Rome"),
     "be": ZoneInfo("Europe/Brussels"),
     "de": ZoneInfo("Europe/Berlin"),
+    "at": ZoneInfo("Europe/Vienna"),
+    "es": ZoneInfo("Europe/Madrid"),
 }
 AT_STATION_WINDOW = 120  # seconds either side of a point's expected time
 MAX_OTHERS = 8  # total cap on other trains shown on the map / in /api/nearby
@@ -258,6 +260,214 @@ def _progress_along_polyline(lat: float, lon: float,
     return best_progress
 
 
+# ------------------------------------------------- cross-border stitching
+# ViaggiaTreno truncates international trains at the border (RJ/EC 84
+# Venezia -> München appears as Venezia -> BRENNERO; Nightjets from
+# Venezia do not appear at all), while ÖBB Scotty carries the full
+# journey including the Italian leg (verified live 6 Dec 2026:
+# RJ 84 Venezia S. Lucia -> München Hbf 18 stops, NJ 40236
+# Venezia -> Wien Hbf 16 stops). Stitching merges the two legs by
+# train number + date into one journey: ViaggiaTreno times/delays
+# win where both providers report a stop (its realtime is richer
+# Italian-side), Scotty supplies the rest. Failure at any step
+# leaves the single-provider route untouched, with an honest note
+# when a border truncation is detected but could not be stitched.
+_BORDER_AT_EXTID = {
+    # normalised name -> Scotty extId (board id; journey stops may
+    # carry the neighbouring administration's id for the same place)
+    "brennero": "8398301", "brenner": "8398301",
+    "brennero brenner": "8398301", "tarvisio boscoverde": "8303915",
+    "villach hbf": "8100147", "villach": "8100147",
+}
+_BORDER_NOTE_ONLY = {
+    # Border endpoints with no provider on the other side yet:
+    # label the truncation honestly instead of implying terminus.
+    "chiasso": "continues into Switzerland (Swiss leg not shown)",
+    "domodossola": "continues into Switzerland (Swiss leg not shown)",
+}
+_IT_ORIGIN_SCODES = {
+    # Only codes verified against live data; anything else is
+    # resolved through Italy station search at stitch time.
+    "venezia s lucia": "S02593", "venezia santa lucia": "S02593",
+    "venezia mestre": "S02589",
+    "verona porta nuova": "S00616",
+}
+
+
+def _point_country(point: dict, default: str) -> str:
+    """Country of one calling point, for per-station boards on a
+    merged cross-border route. Provider-supplied country wins;
+    else infer from the station code shape."""
+    c = str(point.get("country") or "").strip().lower()
+    if c in COUNTRIES or c in ("fr", "pt", "ch"):
+        return c
+    code = str(point.get("crs") or "")
+    if re.fullmatch(r"S\d+", code):
+        return "it"
+    if re.fullmatch(r"8[13]\d{5}", code):
+        return "at" if code.startswith("81") else "it"
+    if re.fullmatch(r"(11|12|13)\d{5}", code):
+        return "at"
+    if re.fullmatch(r"87\d{3}", code):
+        return "fr"
+    if re.fullmatch(r"\d{5}", code):
+        return "es"
+    if re.fullmatch(r"80\d{5}", code):
+        return "de"
+    return default
+
+
+def _merge_calling_points(primary: list[dict], extra: list[dict]) -> list[dict]:
+    """Merge two providers' calling points for one train. Primary
+    (ViaggiaTreno) wins per stop; extra (Scotty) fills the rest.
+    Stops match by normalised name; the border stop appears in
+    both with different codes (S02031 vs 8300092) and name forms
+    (BRENNERO vs Brennero/Brenner), so border aliases fold too."""
+    def key(point: dict) -> str:
+        name = _norm_name(str(point.get("name") or "").split("/")[0])
+        if name in ("brennero", "brenner"):
+            return "brennero"
+        # ViaggiaTreno abbreviates: "Venezia S.lucia" is Scotty's
+        # "Venezia Santa Lucia".
+        name = re.sub(r"\bs lucia\b", "santa lucia", name)
+        name = re.sub(r"\bs maria\b", "santa maria", name)
+        return name
+
+    merged: dict[str, dict] = {}
+    for point in extra:
+        merged[key(point)] = dict(point)
+    for point in primary:
+        k = key(point)
+        existing = merged.get(k)
+        if existing is None:
+            merged[k] = dict(point)
+        else:
+            # Keep primary times/delay/platform; fill gaps (coords,
+            # country, border flag) from the extra leg.
+            combined = {**existing, **point}
+            for field in ("lat", "lon", "country", "border", "platform"):
+                if combined.get(field) in (None, "", False) \
+                        and existing.get(field) not in (None, "", False):
+                    combined[field] = existing[field]
+            merged[k] = combined
+    points = [p for p in merged.values()
+              if _ts(p.get("scheduled_ts")) is not None]
+    points.sort(key=lambda p: _ts(p.get("scheduled_ts")))
+    return points
+
+
+def _stitch_cross_border(country: str, service_id: str,
+                         details: dict) -> dict:
+    """Merge the neighbouring provider's leg into ``details`` when
+    the train crosses the IT/AT border. Best-effort: any failure
+    returns details unchanged (plus a truncation note where the
+    border endpoint is recognised)."""
+    points = details.get("calling_points") or []
+    if not points:
+        return details
+    try:
+        if country == "it":
+            parts = str(service_id).split(":")
+            if len(parts) != 4:
+                return details
+            number = parts[2]
+            origin_ts_ms = int(parts[3])
+            date = datetime.fromtimestamp(
+                origin_ts_ms / 1000, TZ["it"]).strftime("%Y%m%d")
+            endpoints = [points[0], points[-1]]
+            border = None
+            for point in endpoints:
+                name = _norm_name(str(point.get("name") or ""))
+                if name in _BORDER_NOTE_ONLY:
+                    details = {**details, "cross_border_note":
+                        f"This train {_BORDER_NOTE_ONLY[name]}."}
+                    return details
+                if name in _BORDER_AT_EXTID:
+                    border = (name, point)
+                    break
+            if border is None:
+                return details
+            at = europe.get_provider("at")
+            sched = _ts(border[1].get("scheduled_ts"))
+            approx = None
+            if sched:
+                approx = datetime.fromtimestamp(
+                    sched, TZ["at"]).strftime("%H%M")
+            other = at.find_journey(number, date,
+                                    _BORDER_AT_EXTID[border[0]],
+                                    approx_hhmm=approx)
+            if not other or not other.get("calling_points"):
+                details = {**details, "cross_border_note":
+                    "Continues across the border; the Austrian"
+                    " leg could not be loaded."}
+                return details
+            merged = _merge_calling_points(
+                points, other["calling_points"])
+            if len(merged) <= len(points):
+                return details
+            return {**details,
+                    "calling_points": merged,
+                    "origin": merged[0]["name"],
+                    "destination": merged[-1]["name"],
+                    "uid": other.get("uid") or details.get("uid"),
+                    "stitched": {"with": "at", "number": number},
+                    "cross_border_note":
+                        "Cross-border journey stitched from"
+                        " ViaggiaTreno (Italian leg) and ÖBB"
+                        " Scotty (Austrian leg)."}
+        if country == "at":
+            # Scotty already carries the full journey; enrich the
+            # Italian leg with ViaggiaTreno realtime when the train
+            # exists there (Nightjets do not — then Scotty stands).
+            italian = [p for p in points
+                       if _point_country(p, "at") == "it"]
+            if not italian:
+                return details
+            parts = str(service_id).split(":")
+            number = parts[1] if len(parts) == 5 else ""
+            if not number.isdigit():
+                return details
+            origin_name = _norm_name(str(points[0].get("name") or ""))
+            scode = _IT_ORIGIN_SCODES.get(origin_name)
+            if not scode:
+                # Resolve via Italy search (cached); exact-ish match.
+                for hit in europe.get_provider("it").search_stations(
+                        points[0].get("name") or ""):
+                    if _norm_name(hit["stationName"]) == origin_name:
+                        scode = hit["stationId"]
+                        break
+            if not scode:
+                return details
+            first_ts = _ts(points[0].get("scheduled_ts"))
+            if first_ts is None:
+                return details
+            day = datetime.fromtimestamp(first_ts, TZ["it"]).replace(
+                hour=0, minute=0, second=0, microsecond=0)
+            it_id = f"IT:{scode}:{number}:{int(day.timestamp() * 1000)}"
+            try:
+                it_details = europe.get_provider("it") \
+                    .get_service_details(it_id)
+            except Exception:  # noqa: BLE001 — NJ absent from IT feed
+                return {**details, "cross_border_note":
+                    "Full cross-border journey from ÖBB Scotty;"
+                    " this train does not appear in ViaggiaTreno."}
+            merged = _merge_calling_points(
+                it_details.get("calling_points") or [], points)
+            if len(merged) < len(points):
+                return details
+            return {**details,
+                    "calling_points": merged,
+                    "origin": merged[0]["name"],
+                    "destination": merged[-1]["name"],
+                    "stitched": {"with": "it", "number": number},
+                    "cross_border_note":
+                        "Cross-border journey stitched from"
+                        " ÖBB Scotty and ViaggiaTreno (Italian leg)."}
+    except Exception:  # noqa: BLE001 — stitching must never break a route
+        return details
+    return details
+
+
 def build_route(country: str, service_id: str, at: int | None = None) -> dict:
     """Route + position for one service. ``at`` is a unix-seconds
     replay clock: positions, passed/next flags and status are
@@ -267,7 +477,8 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
     live behaviour, unchanged."""
     country = (country or "").strip().lower()
     if country not in COUNTRIES:
-        raise ValueError(f"Unknown country: {country!r} (use uk, it, be or de)")
+        raise ValueError(
+            f"Unknown country: {country!r} (use uk, it, be, de, at or es)")
     tz = TZ[country]
     if at is not None:
         now = datetime.fromtimestamp(at, tz)
@@ -287,6 +498,8 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
         # and Germany ignore it — their ids are already dated.
         details = europe.get_provider(country).get_service_details(
             service_id, when=when)
+        if country in ("it", "at"):
+            details = _stitch_cross_border(country, service_id, details)
 
     live = details.get("live_position") or {}
     live_lat, live_lon = live.get("lat"), live.get("lon")
@@ -299,8 +512,10 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
         lat = point.get("lat")
         lon = point.get("lon")
         if not (isinstance(lat, (int, float)) and isinstance(lon, (int, float))):
-            found = geocode_station(point.get("name") or "",
-                                    country, code=point.get("crs") or None)
+            found = geocode_station(
+                point.get("name") or "",
+                _point_country(point, country),
+                code=point.get("crs") or None)
             if found:
                 lat, lon = found
         if not (isinstance(lat, (int, float)) and isinstance(lon, (int, float))):
@@ -315,6 +530,7 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
         stations.append({
             "name": point.get("name") or "",
             "code": point.get("crs") or "",
+            "country": _point_country(point, country),
             "lat": float(lat),
             "lon": float(lon),
             "scheduled": point.get("scheduled") or "",
@@ -357,7 +573,9 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
             "source": "live", "between": None, "at_station": None,
             "progress": round(progress, 4),
         }
-        note = "Live position reported by iRail."
+        live_source = {"be": "iRail", "at": "ÖBB Scotty",
+                       "es": "Renfe GPS"}.get(country, "the provider")
+        note = f"Live position reported by {live_source}."
     else:
         # At a station? Due within 2 minutes, or arrived but not departed.
         at_idx = None
@@ -410,7 +628,7 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
             }
         if position["source"] != "live":
             note = ("Position estimated from the timetable between stops — "
-                    "Darwin/ViaggiaTreno do not report a live location.")
+                    "no live location is being reported for this train.")
             if position["source"] == "station":
                 note = ("Train shown at the station it is due at now; "
                         "position is from the timetable, not a live feed.")
@@ -443,7 +661,9 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
     public_stations = []
     for s in stations:
         pub = {
-            "name": s["name"], "code": s["code"], "lat": s["lat"], "lon": s["lon"],
+            "name": s["name"], "code": s["code"],
+            "country": s.get("country") or country,
+            "lat": s["lat"], "lon": s["lon"],
             "scheduled": s["scheduled"], "expected": s["expected"],
             "platform": s["platform"], "cancelled": s["cancelled"],
             "passed": s["passed"], "is_next": s["is_next"],
@@ -458,10 +678,14 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
             pub["occupancy"] = s["_occupancy"]
         public_stations.append(pub)
 
+    if details.get("cross_border_note"):
+        note = (note + " " + details["cross_border_note"]).strip()
     return {
         "source": details.get("source", "darwin" if country == "uk" else country),
         "country": country,
         "service_id": details.get("service_id", service_id),
+        "uid": details.get("uid") or "",
+        "stitched": details.get("stitched"),
         "operator": details.get("operator", ""),
         "origin": details.get("origin", stations[0]["name"]),
         "destination": details.get("destination", stations[-1]["name"]),
@@ -497,9 +721,15 @@ def _station_board(country: str, station: dict, kind: str = "departure",
     future boards; Germany has no anchored boards, so the caller
     skips it instead of showing current data as if it were the
     anchor time."""
+    # A merged cross-border route carries per-station countries:
+    # boards for its Austrian stations come from Scotty even when
+    # the tracked train was opened via Italy (and vice versa).
+    country = station.get("country") or country
     if country == "uk":
         return darwin.get_board(station.get("code") or "", rows=20,
                                 kind=kind, when=when)
+    if country not in ("it", "be", "de", "at", "es"):
+        raise ValueError(f"No board provider for {country!r}")
     provider = europe.get_provider(country)
     key = station.get("name") or "" if country == "be" else station.get("code") or ""
     if country == "be":
@@ -515,6 +745,15 @@ def _route_label(country: str, service_id: str) -> str:
         parts = service_id.split(":")
         if len(parts) == 4:
             return parts[2]
+    if country == "at":
+        parts = service_id.split(":")
+        if len(parts) == 5:
+            return parts[1]
+    if country == "es":
+        # ES:<trip_id>; LD trip ids embed the train number first.
+        trip = service_id[3:] if service_id.startswith("ES:") else service_id
+        match = re.match(r"^(\d{4,5})", trip)
+        return match.group(1) if match else trip
     return service_id
 
 
@@ -532,7 +771,9 @@ def _route_summary(route: dict, match: str = "same-route",
         "match": match,
         "direction": direction,
         "shared_stations": shared_stations,
-        "label": _route_label(route["country"], route["service_id"]),
+        "label": route.get("uid") or _route_label(
+            route["country"], route["service_id"]),
+        "country": route["country"],
         "operator": route["operator"],
         "origin": route["origin"],
         "destination": route["destination"],
@@ -691,7 +932,10 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     anchor_ts = int(at) if at is not None else int(time.time())
     anchor_dt = datetime.fromtimestamp(anchor_ts, tz)
     # Which boards can be anchored at ``at`` (see docstring).
-    if at is None or country == "it" \
+    # Austria Scotty boards work past and future (realtime retained
+    # for past boards); Spain boards are timetable-derived for any
+    # anchor in the loaded window — both always anchorable.
+    if at is None or country in ("it", "at", "es") \
             or (country == "uk" and not darwin.darwin_configured()):
         boards_ok = True
     elif country == "be":
@@ -756,13 +1000,30 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
             executor.shutdown(wait=False, cancel_futures=True)
 
         by_code, by_name = _station_index_maps(stations)
+        # Cross-provider self-exclusion: the tracked train opened
+        # via Italy (IT:...:84:...) also appears on Austrian boards
+        # as AT:84:... — same number + same day means same train.
+        def _train_number(c: str, sid: str) -> str | None:
+            parts = str(sid).split(":")
+            if c == "it" and len(parts) == 4:
+                return parts[2]
+            if c == "at" and len(parts) == 5:
+                return parts[1]
+            return None
+
+        tracked_number = _train_number(country, service_id)
         candidates: dict[str, dict] = {}
         for board_idx, kind, board in boards:
+            svc_country = board.get("country") or country
             for svc in board.get("services") or []:
                 sid = svc.get("service_id")
                 if not sid or svc.get("cancelled"):
                     continue
-                key = _service_key(country, sid)
+                if tracked_number and svc_country in ("it", "at") \
+                        and country in ("it", "at") \
+                        and _train_number(svc_country, sid) == tracked_number:
+                    continue
+                key = _service_key(svc_country, sid)
                 if key in seen:
                     continue
                 if kind == "departure":
@@ -801,6 +1062,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                     hint_direction = "other"
                     hint -= 20
                 cand = {"svc": svc, "key": key, "hint": hint,
+                        "country": svc_country,
                         "hint_direction": hint_direction,
                         "board_idx": board_idx, "board_ts": board_ts}
                 existing = candidates.get(key)
@@ -901,7 +1163,8 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
             executor = ThreadPoolExecutor(max_workers=NEARBY_ROUTE_WORKERS)
             try:
                 futures = {executor.submit(
-                    cached_route, country, c["svc"]["service_id"], at): c
+                    cached_route, c.get("country") or country,
+                    c["svc"]["service_id"], at): c
                     for c in wave}
                 pending = set(futures)
                 while pending:
@@ -920,7 +1183,8 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                         # of an id already shown (or of the tracked
                         # train): canonical check before it is listed.
                         routed_key = _service_key(
-                            country, other_route.get("service_id"))
+                            cand.get("country") or country,
+                            other_route.get("service_id"))
                         if routed_key in routed_keys or other_route.get("cancelled"):
                             continue
                         routed_keys.add(routed_key)

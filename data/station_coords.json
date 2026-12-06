@@ -1,4 +1,124 @@
 {
+  "at:graz hbf": [
+    47.0724,
+    15.416518
+  ],
+  "at:innsbruck hbf": [
+    47.263043,
+    11.401019
+  ],
+  "at:jenbach bahnhof": [
+    47.388425,
+    11.778269
+  ],
+  "at:klagenfurt hbf": [
+    46.616044,
+    14.313578
+  ],
+  "at:kufstein bahnhof": [
+    47.582969,
+    12.165731
+  ],
+  "at:linz donau hbf": [
+    48.290241,
+    14.29186
+  ],
+  "at:salzburg hbf": [
+    47.813057,
+    13.045856
+  ],
+  "at:st polten hbf": [
+    48.208277,
+    15.624681
+  ],
+  "at:villach hbf": [
+    46.618616,
+    13.848449
+  ],
+  "at:wels hbf": [
+    48.165947,
+    14.026507
+  ],
+  "at:wien hbf": [
+    48.184986,
+    16.37795
+  ],
+  "at:wien meidling bahnhof": [
+    48.174532,
+    16.333966
+  ],
+  "at:worgl hbf": [
+    47.491513,
+    12.06062
+  ],
+  "at:wr neustadt hbf": [
+    47.81108,
+    16.233656
+  ],
+  "de:munchen hbf": [
+    48.139851,
+    11.55477
+  ],
+  "de:munchen ost": [
+    48.127437,
+    11.604975
+  ],
+  "de:rosenheim in oberbayern": [
+    47.850021,
+    12.119203
+  ],
+  "es:a coru a": [
+    43.3496932,
+    -8.4155629
+  ],
+  "es:barcelona sants": [
+    41.3798632,
+    2.14101688
+  ],
+  "es:bilbao intermod abando indalecio prieto": [
+    43.2601304,
+    -2.9285592
+  ],
+  "es:daimiel": [
+    39.061553,
+    -3.604213
+  ],
+  "es:girona": [
+    41.9793629,
+    2.81693689
+  ],
+  "es:m laga mar a zambrano": [
+    36.7113388,
+    -4.4313888
+  ],
+  "es:madrid atocha cercan as": [
+    40.4066191,
+    -3.6894391
+  ],
+  "es:madrid chamart n clara campoamor": [
+    40.4711789,
+    -3.6829524
+  ],
+  "es:madrid puerta de atocha almudena grandes": [
+    40.406442,
+    -3.690886
+  ],
+  "es:sevilla santa justa": [
+    37.3924955,
+    -5.9749269
+  ],
+  "es:val ncia estaci del nord": [
+    39.4669305,
+    -0.3772239
+  ],
+  "es:val ncia joaqu n sorolla": [
+    39.459051,
+    -0.382923
+  ],
+  "es:zaragoza delicias": [
+    41.6586576,
+    -0.9112693
+  ],
   "it:agropoli castellabate": [
     40.3516086,
     15.0020215
@@ -38,6 +158,18 @@
   "it:bologna c le av": [
     44.507242,
     11.3429171
+  ],
+  "it:bolzano bozen": [
+    46.49638,
+    11.358787
+  ],
+  "it:brennero brenner": [
+    47.002338,
+    11.505428
+  ],
+  "it:bressanone brixen": [
+    46.709892,
+    11.649768
   ],
   "it:brindisi": [
     40.6341644,
@@ -139,6 +271,10 @@
     41.4659207,
     15.5558252
   ],
+  "it:fortezza franzensfeste": [
+    46.788719,
+    11.610081
+  ],
   "it:gorizia centrale": [
     45.9330366,
     13.6068521
@@ -211,6 +347,10 @@
     42.7239959,
     12.1266901
   ],
+  "it:padova": [
+    45.417828,
+    11.88062
+  ],
   "it:paestum": [
     40.4216783,
     15.0148832
@@ -226,6 +366,10 @@
   "it:pescara": [
     42.4686227,
     14.203958
+  ],
+  "it:peschiera del garda": [
+    45.4385747,
+    10.7023089
   ],
   "it:piombino dese": [
     45.6093724,
@@ -275,9 +419,17 @@
     44.0639662,
     12.5738207
   ],
+  "it:roma tiburtina": [
+    41.91119,
+    12.5315602
+  ],
   "it:ronchi dei legionari nord": [
     45.8301585,
     13.5057501
+  ],
+  "it:rovereto": [
+    45.890957,
+    11.033603
   ],
   "it:rovigo": [
     45.076997,
@@ -351,6 +503,10 @@
     45.0715765,
     7.6658551
   ],
+  "it:trento": [
+    46.072287,
+    11.118901
+  ],
   "it:treviso centrale": [
     45.6600557,
     12.2452188
@@ -367,9 +523,21 @@
     40.2294706,
     15.1581373
   ],
+  "it:venezia mestre": [
+    45.481903,
+    12.231901
+  ],
   "it:venezia s lucia": [
     45.4410753,
     12.3210322
+  ],
+  "it:venezia santa lucia": [
+    45.441397,
+    12.320462
+  ],
+  "it:verona porta nuova": [
+    45.42866,
+    10.982742
   ],
   "it:verona porta vescovo": [
     45.4357704,

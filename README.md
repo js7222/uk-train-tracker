@@ -45,10 +45,9 @@ can never be mistaken for live information.
 
 ## Europe — live, no account needed
 
-Italy, Belgium and Germany each have their own dashboard tab
-(Italy / Belgium / Germany — no shared "Europe" pane and no country
-selector), and `GET /api/europe/*` covers them with **no key and no
-registration**. All three go
+Italy, Belgium, Germany, Austria and Spain are covered by
+`GET /api/europe/*` with **no key and no registration**, all through
+the unified Track tab (the per-country tabs stay disabled). All five go
 through one normalised model in `src/europe.py`: every provider
 returns the same service shape
 `{service_id, uid, operator, scheduled "HH:MM", expected "HH:MM" |
@@ -59,18 +58,22 @@ origin_crs}` and the same board shape
 kind, filter_to, services}`. No provider-specific field names leak
 into `app.py`, the dashboard, or history. Times are converted to the
 station's local timezone (Europe/Rome, Europe/Brussels,
-Europe/Berlin); `delay_minutes` is the single source of truth for
+Europe/Berlin, Europe/Vienna, Europe/Madrid); `delay_minutes` is the single source of truth for
 lateness. Station identifiers differ per country — Italy uses
 S-codes (`S01700` Milano Centrale, `S08409` Roma Termini), Belgium
-uses station names (`Brussels-South`), Germany uses numeric stop IDs
-(`8011160` Berlin Hbf) — and history keys are prefixed accordingly:
-`IT:S01700`, `BE:Brussels-South`, `DE:8011160`, so `/api/history`
+uses station names (`Brussels-South`), Germany/Austria/Spain use
+numeric stop IDs (`8011160` Berlin Hbf, `8103000` Wien Hbf, `60000`
+Madrid Atocha) — and history keys are prefixed accordingly:
+`IT:S01700`, `BE:Brussels-South`, `DE:8011160`, `AT:8103000`,
+`ES:60000`, so `/api/history`
 and `/api/stats` work for European stations too.
 
 | Country | Source | Auth | Endpoints | Verified |
 |---|---|---|---|---|
 | Italy | ViaggiaTreno (Trenitalia/RFI) | none, but send a browser-like `User-Agent` (plain HTTP, not HTTPS) or it 403s | `cercaStazione/{prefix}`, `partenze/{id}/{date}`, `arrivi/{id}/{date}`, `andamentoTreno/{originId}/{train}/{originTsMs}` | **Yes, live 5 Dec 2026** — Roma Termini S08409, Milano Centrale departures (e.g. train 9552 to Torino Porta Nuova, 16 min late). Covers Trenitalia + regional RFI operators, **not Italo**. Unofficial/undocumented, may change without notice. |
 | Belgium | iRail (SNCB/NMBS) | none | `https://api.irail.be/v1/liveboard/?station={name}&format=json`, `/stations/`, `/vehicle/?id={id}` | **Yes, live 5 Dec 2026** — Brussels-South, 39 departures. Delay is in **seconds**; `time` is the scheduled time. Rate limit 3 req/sec. |
+| Austria | ÖBB Scotty HAFAS (`src/austria.py`) | none (public web-client id) | `POST https://fahrplan.oebb.at/bin/mgate.exe` LocMatch / StationBoard / JourneyDetails | **Yes, live 6 Dec 2026** — Wien Hbf board, RJ 84 Venezia→München, NJ 40236 Venezia→Wien. Full cross-border journeys incl. Italian legs. Unofficial, may change without notice. Service ids `AT:{number}:{yyyymmdd}:{originExtId}:{depHHMM}`. |
+| Spain | Renfe official open data (`src/spain.py`) | none | GTFS static zips + GTFS-RT JSON at renfe.com (CC BY 4.0) | **Yes, live 6 Dec 2026** — Atocha/Sants boards, AVE 03303. Renfe only (**no Ouigo/Iryo**); LD platforms unpublished; real GPS positions. Timetable loads in background on first use (~5s LD, Cercanías follows). Service ids `ES:{trip_id}`. Attribution: Origen de los datos: Renfe Operadora. |
 | Germany | db.transport.rest (DB HAFAS) | none | `https://v6.db.transport.rest/locations`, `/stops/{id}/departures`, `/stops/{id}/arrivals`, `/trips/{id}` | **No — not verified live.** Live checks from this server repeatedly fail with the connection closing (RemoteDisconnected), and the bahn.de direct departures endpoint answers `OPS_BLOCKED` for this client (its station search does work). The provider is implemented against the documented v6 shape and returns a clear 502 with the upstream error when it fails. **No data is faked as live.** |
 
 ## Run locally
@@ -306,6 +309,16 @@ Position accuracy, stated honestly on the map and in the response's
 | UK | **Estimated from the timetable** — Darwin reports calling-point times, not a location. The train is shown at a station when due there within 2 minutes, otherwise interpolated in time between the last departed stop and the next stop. |
 | Italy | **Estimated from the timetable** — same as the UK, from ViaggiaTreno's calling points and delays. |
 | Germany | **Estimated from the timetable** when the upstream works at all — db.transport.rest is flaky and the route returns a 502 when it fails. |
+| Austria | **Live when Scotty reports `pos`**, otherwise estimated from the timetable. |
+| Spain | **Live GPS** from Renfe vehicle positions when the train is reporting, otherwise estimated. |
+
+Cross-border IT↔AT trains are stitched into one journey in
+`src/route.py`: ViaggiaTreno truncates at Brennero (and Nightjets
+from Venezia are absent entirely), ÖBB Scotty carries the full
+journey — the merge keeps ViaggiaTreno times/delays on the Italian
+leg and Scotty beyond the border, from either entry point. Trains
+continuing into Switzerland (Chiasso/Domodossola) carry an honest
+"continues into Switzerland" note until a Swiss provider exists.
 
 Station coordinates come from `src/geo.py`: a built-in seed table
 (UK CRS codes, Italian S-codes, German stop IDs, plus station names),

@@ -34,6 +34,8 @@ COUNTRY_NAMES = {
     "it": "Italy",
     "be": "Belgium",
     "de": "Germany",
+    "at": "Austria",
+    "es": "Spain",
 }
 
 # Seed coordinates: (lat, lon). Keyed by normalised name per country.
