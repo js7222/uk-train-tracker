@@ -172,6 +172,14 @@ IT_NOTE = (
 IT_FALLBACK = [
     {"stationName": "Roma Termini", "stationId": "S08409"},
     {"stationName": "Milano Centrale", "stationId": "S01700"},
+    {"stationName": "Napoli Centrale", "stationId": "S09218"},
+    {"stationName": "Venezia S. Lucia", "stationId": "S02593"},
+    {"stationName": "Torino Porta Nuova", "stationId": "S00243"},
+    {"stationName": "Firenze S. Maria Novella", "stationId": "S00343"},
+    {"stationName": "Bologna Centrale", "stationId": "S00402"},
+    {"stationName": "Verona Porta Nuova", "stationId": "S00616"},
+    {"stationName": "Genova Piazza Principe", "stationId": "S00820"},
+    {"stationName": "Bari Centrale", "stationId": "S01111"},
 ]
 
 
@@ -195,18 +203,28 @@ class ItalyProvider:
                  "stationId": d.get("id", "")}
                 for d in (data or []) if isinstance(d, dict) and d.get("id")][:20]
 
-    def _date_str(self) -> str:
-        return datetime.now(self.tz).strftime("%a %b %d %Y %H:%M:%S")
+    def _date_str(self, dt: datetime | None = None) -> str:
+        dt = dt or datetime.now(self.tz)
+        return dt.strftime("%a %b %d %Y %H:%M:%S")
 
-    def get_board(self, station: str, kind: str = "departure",
-                  rows: int = 10, to: str | None = None) -> dict:
-        station = station.strip().upper()
+    def _fetch_slice(self, station: str, kind: str, dt: datetime) -> list:
+        """One ViaggiaTreno board slice: trains from ``dt`` onwards
+        on that date. Raises on upstream failure (the caller decides
+        whether that is fatal)."""
         endpoint = "arrivi" if kind == "arrival" else "partenze"
         url = (f"{self.base}/{endpoint}/{station}/"
-               f"{urllib.parse.quote(self._date_str())}")
+               f"{urllib.parse.quote(self._date_str(dt))}")
         data = _get_json(url, self.label, headers={"User-Agent": UA_IT})
-        services = []
-        for item in data or []:
+        return data or []
+
+    def _parse_slice(self, data: list, station: str, kind: str,
+                     to: str | None) -> list[tuple[datetime, dict]]:
+        """Parse one slice into [(scheduled datetime, service)] pairs.
+        Capped well above ``rows``: the caller merges slices, drops
+        anything older than its window, and only then takes ``rows``.
+        """
+        out: list[tuple[datetime, dict]] = []
+        for item in data:
             if not isinstance(item, dict):
                 continue
             if kind == "arrival":
@@ -231,7 +249,7 @@ class ItalyProvider:
             cancelled = item.get("provvedimento") == 1
             origin = item.get("codOrigine") or station
             ts = item.get("dataPartenzaTreno")
-            services.append(_service(
+            out.append((scheduled, _service(
                 service_id=f"IT:{origin}:{item.get('numeroTreno')}:{ts}",
                 uid=str(item.get("numeroTreno") or ""),
                 operator="Trenitalia",
@@ -239,7 +257,61 @@ class ItalyProvider:
                 cancelled=cancelled, platform=str(platform or ""),
                 other_name=_title(other), other_crs=other_crs, kind=kind,
                 cancel_reason="Cancelled by operator" if cancelled else "",
-            ))
+            )))
+            if len(out) >= 300:
+                break
+        return out
+
+    def get_board(self, station: str, kind: str = "departure",
+                  rows: int = 10, to: str | None = None,
+                  when: datetime | None = None) -> dict:
+        """Board as of ``when`` (default now): recent services from
+        ~2h before the anchor plus upcoming ones, across midnight.
+
+        ViaggiaTreno only serves one date per call, from the given
+        time onwards — so a late-evening board ("today from now")
+        is empty even though trains run after midnight, which is
+        why Napoli Centrale showed nothing at 23:42. Two slices
+        are merged: (a) today from max(anchor − 2h, 00:00), (b)
+        tomorrow from 00:00, fetched only when (a) yields fewer
+        than ``rows`` recent/upcoming services. Note: ViaggiaTreno
+        does not reliably return already-departed trains from a
+        past-time query, so "recent" here means the last couple of
+        hours when the upstream includes them; upcoming across
+        midnight is guaranteed either way. ``when`` is a replay
+        anchor: the same merge, centred on the replay moment.
+        """
+        station = station.strip().upper()
+        anchor = when or datetime.now(self.tz)
+        if anchor.tzinfo is None:
+            anchor = anchor.replace(tzinfo=self.tz)
+        else:
+            anchor = anchor.astimezone(self.tz)
+        day_start = anchor.replace(hour=0, minute=0, second=0, microsecond=0)
+        start = max(anchor - timedelta(hours=2), day_start)
+        pairs = self._parse_slice(
+            self._fetch_slice(station, kind, start), station, kind, to)
+        window_start = anchor - timedelta(hours=2)
+        recent = [p for p in pairs if p[0] >= window_start]
+        if len(recent) < rows:
+            # Second slice is best-effort: a failed tomorrow fetch
+            # must not break a board that already has services.
+            try:
+                extra = self._parse_slice(
+                    self._fetch_slice(station, kind, day_start + timedelta(days=1)),
+                    station, kind, to)
+                pairs = pairs + extra
+            except Exception:  # noqa: BLE001 — keep slice (a) only
+                pass
+        seen: set[str] = set()
+        services = []
+        for sched, svc in sorted(pairs, key=lambda p: p[0]):
+            if sched < window_start:
+                continue
+            if svc["service_id"] in seen:
+                continue
+            seen.add(svc["service_id"])
+            services.append(svc)
             if len(services) >= rows:
                 break
         station_name = next((s["stationName"] for s in IT_FALLBACK
@@ -366,7 +438,12 @@ class BelgiumProvider:
         return [s for s in BE_FALLBACK if needle in s["stationName"].lower()]
 
     def get_board(self, station: str, kind: str = "departure",
-                  rows: int = 10, to: str | None = None) -> dict:
+                  rows: int = 10, to: str | None = None,
+                  when: datetime | None = None) -> dict:
+        # ``when`` is accepted for a uniform provider signature and
+        # ignored: iRail has no historical boards — the Track pane
+        # says so in replay mode instead of showing a current board
+        # as if it were the past.
         station = station.strip()
         url = (f"{self.base}/liveboard/?station={urllib.parse.quote(station)}"
                f"&format=json&lang=en")
@@ -588,7 +665,10 @@ class GermanyProvider:
         return data or []
 
     def get_board(self, station: str, kind: str = "departure",
-                  rows: int = 10, to: str | None = None) -> dict:
+                  rows: int = 10, to: str | None = None,
+                  when: datetime | None = None) -> dict:
+        # ``when`` is accepted for a uniform provider signature and
+        # ignored: db.transport.rest has no historical boards.
         station = station.strip()
         raw = self._board_list(station, kind, rows)
         services = []

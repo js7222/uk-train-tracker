@@ -399,18 +399,21 @@ def demo_board(station: str, to: str | None = None, rows: int = 10,
     }
 
 
-def demo_service_details(service_id: str) -> dict:
+def demo_service_details(service_id: str, when: datetime | None = None) -> dict:
     """Demo calling points for a demo service id (or any id).
 
     For a real demo board id (``DEMO-{station}-{HHMM}-{i}``) the
     destination and start time are taken from the id, using the same
     deterministic seed/index as ``demo_board``, so the route matches
-    the board row the user clicked.
+    the board row the user clicked. ``when`` anchors the date (replay):
+    the HHMM in the id is placed on ``when``'s date instead of today,
+    so a replayed demo train runs at the replay time.
     """
     parts = service_id.split("-")
     station = parts[1] if len(parts) > 2 and parts[0] == "DEMO" else "HRH"
     routes = DEMO_ROUTES.get(station, GENERIC_ROUTES)
-    now = datetime.now()
+    base = when or datetime.now()
+    now = base
     start = now.replace(minute=0, second=0, microsecond=0)
     idx = 0
     if len(parts) > 3 and parts[0] == "DEMO":
@@ -481,14 +484,17 @@ def search_stations(query: str) -> list[dict]:
 
 
 def get_board(station: str, to: str | None = None, rows: int = 10,
-              kind: str = "departure") -> dict:
-    """Board from Darwin when configured, demo otherwise."""
+              kind: str = "departure", when: datetime | None = None) -> dict:
+    """Board from Darwin when configured, demo otherwise. ``when``
+    anchors the demo board (replay); live Darwin has no historical
+    boards, so a replay request for live data is refused by the
+    caller instead of silently returning a current board."""
     if darwin_configured():
         return live_board(station, to=to, rows=rows, kind=kind)
-    return demo_board(station, to=to, rows=rows, kind=kind)
+    return demo_board(station, to=to, rows=rows, kind=kind, now=when)
 
 
-def get_service_details(service_id: str) -> dict:
+def get_service_details(service_id: str, when: datetime | None = None) -> dict:
     if darwin_configured() and not service_id.startswith("DEMO-"):
         return live_service_details(service_id)
-    return demo_service_details(service_id)
+    return demo_service_details(service_id, when=when)

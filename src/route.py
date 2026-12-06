@@ -91,8 +91,12 @@ def _cache_put(kind: str, country: str, service_id: str, payload: dict) -> None:
             del _response_cache[key]
 
 
-def cached_route(country: str, service_id: str) -> dict:
-    """build_route with a ~30s success cache (one refresh cycle)."""
+def cached_route(country: str, service_id: str, at: int | None = None) -> dict:
+    """build_route with a ~30s success cache (one refresh cycle).
+    A replay ``at`` bypasses the cache: positions depend on the
+    replay clock, so a cached live route would be wrong."""
+    if at is not None:
+        return build_route(country, service_id, at=at)
     hit = _cache_get("route", country, service_id)
     if hit is not None:
         return hit
@@ -101,10 +105,12 @@ def cached_route(country: str, service_id: str) -> dict:
     return result
 
 
-def cached_nearby(country: str, service_id: str) -> dict:
+def cached_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     """build_nearby with a ~90s success cache. Failures are never
     cached — a raised exception propagates and the caller returns
-    its 502 as before."""
+    its 502 as before. A replay ``at`` bypasses the cache."""
+    if at is not None:
+        return build_nearby(country, service_id, at=at)
     hit = _cache_get("nearby", country, service_id)
     if hit is not None:
         return hit
@@ -206,16 +212,29 @@ def _progress_along_polyline(lat: float, lon: float,
     return best_progress
 
 
-def build_route(country: str, service_id: str) -> dict:
+def build_route(country: str, service_id: str, at: int | None = None) -> dict:
+    """Route + position for one service. ``at`` is a unix-seconds
+    replay clock: positions, passed/next flags and status are
+    computed as of ``at`` instead of now, so a past train can be
+    replayed (Italy service ids embed the origin timestamp, so the
+    upstream still serves that train). Without ``at`` this is the
+    live behaviour, unchanged."""
     country = (country or "").strip().lower()
     if country not in COUNTRIES:
         raise ValueError(f"Unknown country: {country!r} (use uk, it, be or de)")
     tz = TZ[country]
-    now = datetime.now(tz)
-    now_ts = int(time.time())
+    if at is not None:
+        now = datetime.fromtimestamp(at, tz)
+        now_ts = int(at)
+    else:
+        now = datetime.now(tz)
+        now_ts = int(time.time())
 
     if country == "uk":
-        details = darwin.get_service_details(service_id)
+        # Replay: the demo generator anchors its calling points on
+        # the replay date; live Darwin details are current-only.
+        when = datetime.fromtimestamp(at, tz) if at is not None else None
+        details = darwin.get_service_details(service_id, when=when)
     else:
         details = europe.get_provider(country).get_service_details(service_id)
 
@@ -377,6 +396,12 @@ def build_route(country: str, service_id: str) -> dict:
             "scheduled": s["scheduled"], "expected": s["expected"],
             "platform": s["platform"], "cancelled": s["cancelled"],
             "passed": s["passed"], "is_next": s["is_next"],
+            # Unix timestamps for client-side replay: the page
+            # re-computes positions from these + a replay clock
+            # without refetching, so a paused/playing replay moves
+            # the train dot purely by moving the clock.
+            "scheduled_ts": s["_scheduled_ts"],
+            "expected_ts": s["_expected_ts"],
         }
         if s["_occupancy"]:
             pub["occupancy"] = s["_occupancy"]
@@ -404,21 +429,26 @@ def build_route(country: str, service_id: str) -> dict:
     }
 
 
-def _origin_board(country: str, station: dict) -> dict:
+def _origin_board(country: str, station: dict, when: datetime | None = None) -> dict:
     """Departure board for one station on the tracked train's route.
 
     ``station`` is one of the route's station dicts (name + code).
     UK and Germany boards take the station code (CRS / numeric stop
     id), Italy takes the S-code, Belgium takes the station name
-    (first half of a "Brussels-South/Brussels-Midi" style name)."""
+    (first half of a "Brussels-South/Brussels-Midi" style name).
+    ``when`` anchors the board (replay): Italy merges across
+    midnight as of that moment, the UK demo board is generated
+    around it; Belgium/Germany have no historical boards, so the
+    caller skips them in replay instead of showing current data
+    as if it were the past."""
     if country == "uk":
         return darwin.get_board(station.get("code") or "", rows=20,
-                                kind="departure")
+                                kind="departure", when=when)
     provider = europe.get_provider(country)
     key = station.get("name") or "" if country == "be" else station.get("code") or ""
     if country == "be":
         key = key.split("/")[0].strip()
-    return provider.get_board(key, kind="departure", rows=20)
+    return provider.get_board(key, kind="departure", rows=20, when=when)
 
 
 def _route_label(country: str, service_id: str) -> str:
@@ -457,9 +487,16 @@ def _route_summary(route: dict, match: str = "same-route") -> dict:
     }
 
 
-def build_nearby(country: str, service_id: str) -> dict:
+def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     """The tracked train's full route plus up to ``MAX_OTHERS`` other
-    trains, for the Track map.
+    trains, for the Track map. ``at`` is a unix-seconds replay
+    clock, passed through to every route build: each other train's
+    position is interpolated at the same replay moment, and its own
+    origin timestamp makes its route date-correct. Boards are only
+    used where they can be anchored at ``at`` (Italy; UK demo) —
+    Belgium, Germany and live Darwin have no historical boards, so
+    in replay their other-trains list is empty with a note, rather
+    than showing current trains as if they ran in the past.
 
     Same-route trains first (up to ``MAX_SAME_ROUTE``): services
     departing from the tracked train's origin station (falling back
@@ -490,6 +527,15 @@ def build_nearby(country: str, service_id: str) -> dict:
     and only asks for nearby in the background)."""
     country = (country or "").strip().lower()
     started = time.monotonic()
+    tz = TZ[country]
+    when = datetime.fromtimestamp(at, tz) if at is not None else None
+    # Boards can only be anchored at the replay moment for Italy
+    # (ViaggiaTreno takes a date) and the UK demo board (generated
+    # around ``when``). Belgium, Germany and live Darwin have no
+    # historical boards: in replay, skip the fan-out entirely and
+    # say so, instead of matching against current trains.
+    boards_ok = (at is None or country == "it"
+                 or (country == "uk" and not darwin.darwin_configured()))
 
     def _budget_left() -> float:
         return NEARBY_BUDGET_SECONDS - (time.monotonic() - started)
@@ -497,10 +543,15 @@ def build_nearby(country: str, service_id: str) -> dict:
     def _has_budget(min_remaining: float = NEARBY_MIN_REMAINING) -> bool:
         return _budget_left() > min_remaining
 
-    tracked = build_route(country, service_id)
+    tracked = build_route(country, service_id, at=at)
     dest_norm = _norm_name(tracked["destination"])
     others: list[dict] = []
     seen = {tracked["service_id"]}
+    board_note = None
+    if not boards_ok:
+        board_note = ("Past boards aren't available for "
+                      + {"be": "Belgium", "de": "Germany", "uk": "live UK data"}[country]
+                      + " — showing this train only.")
 
     stations = tracked["stations"]
     board_stations: list[dict] = []
@@ -515,10 +566,10 @@ def build_nearby(country: str, service_id: str) -> dict:
     board = None
     board_station = None
     for station in board_stations:
-        if not _has_budget():
+        if not boards_ok or not _has_budget():
             break
         try:
-            candidate = _origin_board(country, station)
+            candidate = _origin_board(country, station, when=when)
         except Exception:  # noqa: BLE001 — try the next station
             continue
         if candidate and candidate.get("services"):
@@ -542,7 +593,7 @@ def build_nearby(country: str, service_id: str) -> dict:
             return False
         seen.add(svc.get("service_id"))
         try:
-            other_route = build_route(country, svc["service_id"])
+            other_route = build_route(country, svc["service_id"], at=at)
         except Exception:  # noqa: BLE001 — skip this train
             return False
         others.append(_route_summary(other_route, match=match))
@@ -585,7 +636,7 @@ def build_nearby(country: str, service_id: str) -> dict:
             if not _has_budget():
                 break
             try:
-                prox_board = _origin_board(country, station)
+                prox_board = _origin_board(country, station, when=when)
             except Exception:  # noqa: BLE001 — try the next station
                 continue
             for svc in (prox_board or {}).get("services") or []:
@@ -600,8 +651,11 @@ def build_nearby(country: str, service_id: str) -> dict:
                 if _try_add(svc, match) and match == "nearby":
                     nearby_added += 1
 
-    return {
+    result = {
         "tracked": tracked,
         "others": others,
         "generated_at": tracked["generated_at"],
     }
+    if board_note:
+        result["note"] = board_note
+    return result
