@@ -131,11 +131,12 @@ def stations(q: str = Query("", min_length=1)):
 
 
 def _parse_at(value: str | None, tz_name: str) -> datetime | None:
-    """Parse an ISO replay time (?at=...) to an aware datetime in
-    the station's timezone. Naive values are read in that zone.
-    Returns None when no value is given; raises ValueError when the
-    value is not a parseable datetime (the caller turns it into a
-    400)."""
+    """Parse an ISO anchor time (?at=... — replay clock, or the
+    tracked train's departure/arrival in live mode) to an aware
+    datetime in the station's timezone. Naive values are read in
+    that zone. Returns None when no value is given; raises
+    ValueError when the value is not a parseable datetime (the
+    caller turns it into a 400)."""
     if not value:
         return None
     try:
@@ -400,6 +401,9 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .line-train{background:#e67e22;width:14px;height:14px}
 .line-train-tracked{background:#0b2a6b;width:18px;height:18px;box-shadow:0 0 0 2px #fff,0 0 0 4px #0b2a6b}
 .line-row-label{position:absolute;font-size:11px;font-weight:bold;color:#333;white-space:nowrap}
+.branch-line{position:absolute;height:3px;border-radius:2px}
+.branch-connector{position:absolute;height:3px;border-radius:2px;transform-origin:0 50%}
+.branch-label{position:absolute;font-size:11px;font-weight:bold;white-space:nowrap}
 .line-dot.line-station-hub{width:18px;height:18px;box-shadow:0 0 0 3px #fff,0 0 0 5px #0b2a6b}
 .line-dot.line-station-join{box-shadow:0 0 0 2px #fff,0 0 0 4px #1d4ed8}
 .line-label{position:absolute;transform:translateX(-50%);font-size:11px;text-align:center;width:72px;overflow-wrap:break-word;color:#333}
@@ -896,7 +900,7 @@ let replay = null;
 // Element/marker refs for the replay tick: moving a train dot is a
 // style/latLng patch, never a full re-render.
 let trackMapTrainMarkers = [];   // [{marker, route, spread:[dlat, dlon]}]
-let trackLineTrainDots = [];     // [{el, labelEl, route, xAt, top, dy}]
+let trackLineTrainDots = [];     // [{el, labelEl, route, place, isTracked, width}]
 let trackMapStationMarkers = []; // [{marker, expectedTs, isSel}]
 let trackLineStationDots = [];   // [{el, expectedTs, isSel, isHub}]
 // Sequence guard for background /api/nearby loads: only the latest
@@ -1256,6 +1260,37 @@ function replayClockMs() { return replay ? replay.atMs : Date.now(); }
 function replayAtParam() {
   return replay ? '&at=' + encodeURIComponent(new Date(replay.atMs).toISOString()) : '';
 }
+// Nearby time anchoring: other trains are shown as of the tracked
+// train's time, not always "now". A train departing tonight gets
+// tonight's nearby trains (not this morning's); a finished train
+// gets the trains around its arrival; a running train gets now.
+// In replay the anchor is the replay clock. Returns epoch ms, or
+// null when live and running (no anchor needed). The anchor is a
+// scheduled timestamp, so it is stable across refreshes and the
+// server cache can key on it.
+function nearbyAnchorMs() {
+  if (replay) return replay.atMs;
+  const r = trackData && trackData.tracked;
+  if (!r || !r.stations || !r.stations.length) return null;
+  const sts = r.stations;
+  const first = sts[0].scheduled_ts;
+  const last = sts[sts.length - 1].scheduled_ts;
+  const now = Date.now() / 1000;
+  if (first != null && now < first - 120) return first * 1000;
+  if (last != null && now > last + 120) return last * 1000;
+  return null;
+}
+function nearbyAtParam() {
+  const anchor = nearbyAnchorMs();
+  return anchor ? '&at=' + encodeURIComponent(new Date(anchor).toISOString()) : '';
+}
+// The clock other trains' dots are placed at: the anchor when
+// there is one (replay clock, or departure/arrival in live mode),
+// else now — so the view and the nearby list agree.
+function othersClockMs() {
+  const anchor = nearbyAnchorMs();
+  return anchor != null ? anchor : Date.now();
+}
 // What the date/time fields hold, as a timestamp (null when no date
 // is set). The fields are the user's statement of intent: a past
 // time there means replay, whether they press Play or Track.
@@ -1366,10 +1401,14 @@ function refreshPositions() {
     if (p && m.marker && m.marker.setLatLng) m.marker.setLatLng([p.lat + m.spread[0], p.lon + m.spread[1]]);
   });
   trackLineTrainDots.forEach(d => {
-    const p = positionAt(d.route, clock);
+    if (!d.place) return;
+    const p = d.place(clock);
     if (!p) return;
-    d.el.style.left = d.xAt(p.progress) + 'px';
-    d.labelEl.style.left = d.xAt(p.progress) + 'px';
+    d.el.style.left = p.x + 'px';
+    d.el.style.top = p.y + 'px';
+    d.labelEl.style.left = p.x + 'px';
+    d.labelEl.style.top = (p.y + p.labelDy) + 'px';
+    setLabelClamp(d.labelEl, p.x, d.width);
   });
   const updStations = (list, isLine) => {
     const clockS = clock / 1000;
@@ -1381,7 +1420,8 @@ function refreshPositions() {
       if (isNext) seenNext = true;
       if (isLine) {
         if (s.isHub || s.isSel) return;
-        s.el.className = 'line-dot ' + (passed ? 'line-station-passed' : isNext ? 'line-station-next' : 'line-station-future');
+        s.el.className = 'line-dot ' + (passed ? 'line-station-passed' : isNext ? 'line-station-next' : 'line-station-future')
+          + (s.isJoin ? ' line-station-join' : '');
       } else if (s.marker && s.marker.setStyle && !s.isSel) {
         s.marker.setStyle({fillColor: passed ? '#1e40af' : isNext ? '#3b82f6' : '#93c5fd'});
       }
@@ -1512,10 +1552,7 @@ function updateTrackInfo(r, clockMs) {
   const info = document.getElementById('trackInfo');
   const pos = replay ? positionAt(r, clockMs) : r.position;
   if (!pos) return;
-  const at = pos.at_station ? ('at ' + pos.at_station)
-    : pos.between ? ('between ' + pos.between[0] + ' and ' + pos.between[1]) : '';
   const status = replay ? pos.status : r.status;
-  const next = replay ? nextStopAt(r, clockMs) : r.next_stop;
   const livePos = !replay && r.position && r.position.source === 'live';
   // "Updated" follows the clock on screen: in replay that is the
   // replay clock (which advances every tick), not the moment the
@@ -1523,10 +1560,26 @@ function updateTrackInfo(r, clockMs) {
   const updated = replay
     ? new Date(clockMs).toTimeString().slice(0, 8)
     : (r.generated_at || '').slice(11, 19) || '';
+  const delayPart = r.delay_minutes == null ? ''
+    : r.delay_minutes > 0 ? ' · ' + r.delay_minutes + ' min late' : ' · On time';
+  let head, middle;
+  if (status === 'not yet departed') {
+    // "Departs <origin> <time>", not "Next stop: <origin>".
+    const first = (r.stations || [])[0] || {};
+    const depTime = first.expected || first.scheduled || r.scheduled || '';
+    head = 'Train is at ' + r.origin;
+    middle = ' · Departs <strong>' + r.origin + '</strong> ' + depTime + delayPart;
+  } else {
+    const at = pos.at_station ? ('at ' + pos.at_station)
+      : pos.between ? ('between ' + pos.between[0] + ' and ' + pos.between[1]) : '';
+    const next = replay ? nextStopAt(r, clockMs) : r.next_stop;
+    head = 'Train is ' + at;
+    middle = ' · ' + status + delayPart
+      + (next ? ' · Next stop: <strong>' + next.name + '</strong> ' + next.expected
+              : ' · No further stops');
+  }
   info.innerHTML = '<h3>' + r.origin + ' → ' + r.destination + ' (' + r.operator + ')</h3>'
-    + '<p><strong>Train is ' + at + '</strong> · ' + status
-    + (r.delay_minutes === null ? '' : ' · ' + (r.delay_minutes > 0 ? r.delay_minutes + ' min late' : ' · On time'))
-    + (next ? ' · Next stop: <strong>' + next.name + '</strong> ' + next.expected : ' · No further stops')
+    + '<p><strong>' + head + '</strong>' + middle
     + '</p><p><small>' + (livePos ? 'Live position' : 'Estimated position')
     + (updated ? ' · Updated ' + updated : '')
     + (r.unmapped_stops ? ' · ' + r.unmapped_stops + ' stop(s) unmapped' : '') + '</small></p>';
@@ -1641,8 +1694,11 @@ async function loadNearby(myKey) {
   const box = document.getElementById('nearbyList');
   let myCtrl = null;
   try {
+    // Anchored to the tracked train's time (replay clock, or its
+    // departure/arrival when it is not currently running) so the
+    // list shows the trains around it, not this morning's.
     const data = await api('/api/nearby?country=' + trackCurrent.country
-      + '&serviceId=' + encodeURIComponent(trackCurrent.serviceId) + replayAtParam(), 45000,
+      + '&serviceId=' + encodeURIComponent(trackCurrent.serviceId) + nearbyAtParam(), 45000,
       c => { myCtrl = c; nearbyCtrl = c; });
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     if (seq !== nearbySeq) return;  // superseded by a newer nearby load
@@ -1698,29 +1754,38 @@ async function loadNearby(myKey) {
     if (myCtrl && nearbyCtrl === myCtrl) nearbyCtrl = null;
   }
 }
-// Branch lines (item 4): for each nearby train, fetch its full
-// route (server-cached, in parallel, capped at 5) and draw it as a
-// lighter line joining the main line at shared stations. The main
-// line is already on screen — a slow branch never blocks it, and
-// branches arrive as they load. `force` re-fetches even when
-// branches for this train are already loaded (a nearby refresh);
-// otherwise a repeat call for the same train is a no-op.
+// Other trains' full routes: classification (same route / branch /
+// no shared station) needs each train's calling points, so fetch
+// them (server-cached, in parallel) for up to 8 nearby trains.
+// At most 5 branch lines are DRAWN (see renderLineView); fetching
+// all 8 means same-route trains beyond the branch cap still get
+// their dot on the main line. The main line is already on screen —
+// a slow branch never blocks it, and branches arrive as they load.
+// `force` re-fetches even when routes for this train are already
+// loaded (a nearby refresh); otherwise a repeat call for the same
+// train at the same anchor is a no-op.
 const BRANCH_COLORS = ['#2563eb', '#3b82f6', '#60a5fa', '#93c5fd', '#bfdbfe'];
 const HUB_COLORS = ['#0b2a6b', '#1d4ed8', '#3b82f6', '#60a5fa', '#93c5fd', '#bfdbfe'];
 async function loadBranches(tracked, others, force) {
   const myKey = tracked.country + ':' + tracked.service_id;
-  if (!force && trackBranchKey === myKey && trackBranches.length) return;
+  // The anchor is part of the key: when the tracked train starts
+  // running (anchor drops away) or a replay seeks, routes fetched
+  // for the old anchor must not be reused.
+  const anchor = nearbyAnchorMs();
+  const branchKey = myKey + '@' + (replay ? 'replay'
+    : anchor ? String(Math.round(anchor / 1000)) : 'live');
+  if (!force && trackBranchKey === branchKey && trackBranches.length) return;
   const list = (showOthers ? (others || []) : [])
-    .filter(o => o && o.service_id && o.position).slice(0, 5);
-  if (!list.length) { trackBranches = []; trackBranchKey = myKey; return; }
+    .filter(o => o && o.service_id && o.position).slice(0, 8);
+  if (!list.length) { trackBranches = []; trackBranchKey = branchKey; return; }
   const results = await Promise.allSettled(list.map(o =>
     api('/api/route?country=' + tracked.country
-      + '&serviceId=' + encodeURIComponent(o.service_id) + replayAtParam(), 25000)));
+      + '&serviceId=' + encodeURIComponent(o.service_id) + nearbyAtParam(), 25000)));
   if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
   trackBranches = results.map((res, i) =>
     (res.status === 'fulfilled' && res.value && res.value.stations)
       ? {route: res.value, match: list[i].match, label: list[i].label} : null).filter(Boolean);
-  trackBranchKey = myKey;
+  trackBranchKey = branchKey;
   if (trackData) renderTrackView(trackData.tracked, false, trackData.others || []);
 }
 // Station-hub lines (item 4): group the station's departures by
@@ -1755,6 +1820,122 @@ async function computeStationLines(country, key, name, depsBoard) {
   });
   stationLinesKey = myKey;
   renderTrackView(null, false, []);
+}
+// ------------------------------------------------- other-train model
+// James's model for other trains, shared by the line view and the
+// map: ONE main line (the tracked train's route). A train sharing
+// both endpoints is on the same route — its dot sits ON the main
+// line, one after another with the rest, no line of its own. A
+// train sharing only part of the route gets a branch that forks
+// from the join station. A train sharing no station gets no line
+// and no dot — it stays in the "Other trains nearby" list.
+function stationMatchKeys(s) {
+  // Match stations across routes by code when present, else by
+  // normalised name (Belgium names carry "/Brussels-Midi" style
+  // suffixes; take the first half).
+  const keys = [];
+  if (s.code) keys.push('c:' + s.code);
+  keys.push('n:' + (s.name || '').split('/')[0].trim().toLowerCase());
+  return keys;
+}
+function classifyOther(main, other) {
+  const mainIdx = new Map();
+  (main.stations || []).forEach((s, i) => {
+    stationMatchKeys(s).forEach(k => { if (!mainIdx.has(k)) mainIdx.set(k, i); });
+  });
+  const shared = [];  // [{otherIdx, mainIdx}] in the other's order
+  (other.stations || []).forEach((s, i) => {
+    for (const k of stationMatchKeys(s)) {
+      if (mainIdx.has(k)) { shared.push({otherIdx: i, mainIdx: mainIdx.get(k)}); break; }
+    }
+  });
+  const n = (main.stations || []).length;
+  const sharesOrigin = shared.some(x => x.mainIdx === 0);
+  const sharesDest = shared.some(x => x.mainIdx === n - 1);
+  if (sharesOrigin && sharesDest) return {kind: 'same', shared: shared};
+  if (!shared.length) return {kind: 'none', shared: shared};
+  return {kind: 'partial', shared: shared};
+}
+// The diverging stretches of a partial-share train: maximal runs
+// of stations NOT on the main line. Each run forks from the shared
+// station it leaves ('after': run follows the fork in the train's
+// direction of travel) or joins at the shared station it reaches
+// ('before': run precedes the fork).
+function branchRuns(other, shared) {
+  const sharedByOtherIdx = new Map(shared.map(x => [x.otherIdx, x]));
+  const osts = other.stations || [];
+  const runs = [];
+  let i = 0;
+  while (i < osts.length) {
+    if (sharedByOtherIdx.has(i)) { i++; continue; }
+    let j = i;
+    while (j < osts.length && !sharedByOtherIdx.has(j)) j++;
+    const before = sharedByOtherIdx.get(i - 1);
+    const after = sharedByOtherIdx.get(j);
+    runs.push({from: i, to: j - 1, fork: before || after,
+               dir: before ? 'after' : 'before'});
+    i = j;
+  }
+  return runs;
+}
+// Position in "station index" space: 0 at the first station, m-1
+// at the last, fractional between stops. positionAt's progress is
+// index-based, so this recovers the segment + fraction.
+function posIndexAt(route, clockMs) {
+  const p = positionAt(route, clockMs);
+  if (!p) return null;
+  const m = (route.stations || []).length;
+  return (p.progress || 0) * Math.max(0, m - 1);
+}
+// Piecewise-linear interpolation over anchors [{at, x, y}] sorted
+// by `at`, clamped at the ends. This is how a train's dot is
+// mapped onto the diagram: shared stations anchor it to the main
+// line, branch stations anchor it to the branch segment, and the
+// stretch between fork and first branch station travels along
+// the diagonal connector.
+function interpAnchors(anchors, x) {
+  if (!anchors.length) return null;
+  if (x <= anchors[0].at) return {x: anchors[0].x, y: anchors[0].y};
+  const last = anchors[anchors.length - 1];
+  if (x >= last.at) return {x: last.x, y: last.y};
+  for (let i = 1; i < anchors.length; i++) {
+    if (x <= anchors[i].at) {
+      const a = anchors[i - 1], b = anchors[i];
+      const f = b.at > a.at ? (x - a.at) / (b.at - a.at) : 0;
+      return {x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f};
+    }
+  }
+  return {x: last.x, y: last.y};
+}
+// Classify every fetched other train against the main route and
+// decide what is drawn: at most 5 branch lines; same-route trains
+// and partial trains wholly on the main line get a dot on it;
+// no-share trains (and partial trains beyond the branch cap) stay
+// in the nearby list only. Shared by the line view and the map so
+// both follow the same rules.
+function classifyFetched(main) {
+  const fetched = (showOthers ? (trackBranches || []) : []).map(b => {
+    const cls = classifyOther(main, b.route);
+    return {branch: b, route: b.route, label: b.label, cls: cls,
+            runs: cls.kind === 'partial' ? branchRuns(b.route, cls.shared) : []};
+  });
+  let branchCount = 0;
+  fetched.forEach(c => {
+    c.drawBranch = c.cls.kind === 'partial' && c.runs.length > 0 && branchCount < 5;
+    if (c.drawBranch) {
+      c.color = BRANCH_COLORS[branchCount % BRANCH_COLORS.length];
+      branchCount++;
+    }
+    c.drawDot = c.cls.kind === 'same'
+      || (c.cls.kind === 'partial' && (c.drawBranch || !c.runs.length));
+  });
+  return fetched;
+}
+// Keep a centred label inside the diagram at the ends.
+function setLabelClamp(el, x, width) {
+  if (x < 40) { el.style.transform = 'none'; el.style.textAlign = 'left'; }
+  else if (x > width - 40) { el.style.transform = 'translateX(-100%)'; el.style.textAlign = 'right'; }
+  else { el.style.transform = 'translateX(-50%)'; el.style.textAlign = 'center'; }
 }
 function renderTrackView(r, fit, others) {
   // No train tracked: draw the selected station's hub lines, if any.
@@ -1831,7 +2012,7 @@ function renderTrackMap(r, fit, others) {
   trackLayerGroup.clearLayers();
   trackMapTrainMarkers = [];
   trackMapStationMarkers = [];
-  const branches = (showOthers ? (trackBranches || []) : []);
+  const fetched = classifyFetched(r);
   const poly = r.polyline;
   // The tracked route: one dark blue line, start to end, slightly
   // thicker where the train has already travelled.
@@ -1839,18 +2020,26 @@ function renderTrackMap(r, fit, others) {
   const prog = (displayPosition(r) || {}).progress || 0;
   const travelled = travelledPolyline(poly, prog);
   if (travelled.length > 1) L.polyline(travelled, {color: '#0b2a6b', weight: 6}).addTo(trackLayerGroup);
-  // Branch lines: each nearby train's route in a lighter blue, with
-  // small clickable station dots of its own.
-  branches.forEach((b, bi) => {
-    const bp = b.route.polyline || [];
-    if (bp.length < 2) return;
-    const color = BRANCH_COLORS[bi % BRANCH_COLORS.length];
-    L.polyline(bp, {color: color, weight: 3, opacity: 0.9}).addTo(trackLayerGroup);
-    (showStations ? (b.route.stations || []) : []).forEach(s => {
-      L.circleMarker([s.lat, s.lon], {radius: 4, color: '#fff', weight: 1, fillColor: color, fillOpacity: 0.9})
-        .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled + ' · Expected ' + s.expected)
-        .on('click', () => showStationDetails(b.route.country, s))
-        .addTo(trackLayerGroup);
+  // Branch lines: only the DIVERGING part of a partial-share
+  // train's route, in a lighter blue, joined at the shared
+  // station. Same-route trains get no polyline (their dot sits on
+  // the main line); no-share trains get no line at all.
+  fetched.filter(c => c.drawBranch).forEach(c => {
+    c.runs.forEach(run => {
+      const forkStation = r.stations[run.fork.mainIdx];
+      const runStations = c.route.stations.slice(run.from, run.to + 1);
+      const pts = run.dir === 'after'
+        ? [[forkStation.lat, forkStation.lon]].concat(runStations.map(s => [s.lat, s.lon]))
+        : runStations.map(s => [s.lat, s.lon]).concat([[forkStation.lat, forkStation.lon]]);
+      if (pts.length >= 2) {
+        L.polyline(pts, {color: c.color, weight: 3, opacity: 0.9}).addTo(trackLayerGroup);
+      }
+      (showStations ? runStations : []).forEach(s => {
+        L.circleMarker([s.lat, s.lon], {radius: 4, color: '#fff', weight: 1, fillColor: c.color, fillOpacity: 0.9})
+          .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled + ' · Expected ' + s.expected)
+          .on('click', () => showStationDetails(c.route.country, s))
+          .addTo(trackLayerGroup);
+      });
     });
   });
   const selStation = trackSelected && trackSelected.kind === 'station' ? trackSelected : null;
@@ -1869,16 +2058,15 @@ function renderTrackMap(r, fit, others) {
     trackMapStationMarkers.push({marker: marker,
       expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts, isSel: !!isSel});
   });
-  // Trains: the tracked one dark blue, the rest orange. Branch
-  // trains use their full routes (so replay can move them from the
-  // timetable); any other train without a branch line falls back to
-  // its slim summary. Clicking a dot tracks that train at once —
-  // the same as clicking its row in a table.
-  const branchIds = new Set(branches.map(b => b.route.service_id));
+  // Trains: the tracked one dark blue, the rest orange — only
+  // trains that belong on the diagram (same route, or a drawn
+  // branch). No-share trains and trains beyond the branch cap
+  // stay in the nearby list, with no dot here. Clicking a dot
+  // tracks that train at once — the same as clicking its row in
+  // a table.
   const trains = [{kind: 'tracked', route: r, label: trackLabel(r.country, r.service_id), isTracked: true}]
-    .concat(branches.map(b => ({kind: 'other', route: b.route, label: b.label, isTracked: false})))
-    .concat(((showOthers ? (others || []) : []).filter(o => o.position && !branchIds.has(o.service_id))
-      .map(o => ({kind: 'other', route: o, label: o.label, isTracked: false}))));
+    .concat(fetched.filter(c => c.drawDot)
+      .map(c => ({kind: 'other', route: c.route, label: c.label, isTracked: false})));
   // Spread trains that sit on top of each other (e.g. two trains
   // not yet departed from the same station) so each is clickable.
   const displayPos = trains.map(t => displayPosition(t.route));
@@ -2047,35 +2235,308 @@ function drawLineRow(inner, row, top, width, mainNames) {
   });
   return spread;
 }
-// Straight-line schematic of the tracked route: the main line in
-// dark blue, each nearby train's route as a lighter branch row
-// joining at shared stations. Same click behaviour as the map: a
-// station dot opens its departures and arrivals, a train dot tracks
-// that train at once.
+// One straight main line with branches forking where other
+// services join it: the tracked route in dark blue, same-route
+// trains as orange dots ON the main line one after another,
+// partial-share trains on a branch segment that forks from the
+// join station (dot on the main line while on the shared stretch,
+// on the branch while diverging), no-share trains not drawn (they
+// stay in the nearby list). The main line fits the container
+// width; only a very long route scrolls. Same click behaviour as
+// the map: a station dot opens its departures and arrivals, a
+// train dot tracks that train at once.
 function renderLineView(r, others) {
   const inner = document.getElementById('trackLineInner');
   inner.innerHTML = '';
   trackLineTrainDots = [];
   trackLineStationDots = [];
-  const branches = (showOthers ? (trackBranches || []) : []);
-  const branchIds = new Set(branches.map(b => b.route.service_id));
-  const rows = [{label: r.origin + ' → ' + r.destination, color: '#0b2a6b', weight: 5,
-    route: r, main: true, trains: [{route: r, label: trackLabel(r.country, r.service_id), isTracked: true}]
-      .concat(((showOthers ? (others || []) : []).filter(o => o.position && !branchIds.has(o.service_id))
-        .map(o => ({route: o, label: o.label, isTracked: false}))))}];
-  branches.forEach((b, i) => {
-    rows.push({label: b.label + ' → ' + b.route.destination,
-      color: BRANCH_COLORS[i % BRANCH_COLORS.length], weight: 3, route: b.route,
-      trains: [{route: b.route, label: b.label, isTracked: false}]});
+  const main = r.stations || [];
+  const n = main.length;
+  const container = document.getElementById('trackLine');
+  const W = (container && container.clientWidth) || 600;
+  const PAD = 26;
+  let spacing = n > 1 ? (W - 2 * PAD) / (n - 1) : 0;
+  if (n > 1 && spacing < 34) spacing = 34;  // very long route: scroll
+  if (spacing > 110) spacing = 110;
+  const mainX = i => PAD + i * spacing;
+  const mainRight = mainX(Math.max(0, n - 1));
+  const baseWidth = Math.max(W, mainRight + PAD);
+
+  const fetched = classifyFetched(r);
+  const branches = fetched.filter(c => c.drawBranch);
+
+  // Alternate branches above/below the main line; two forking at
+  // the same station go one up, one down; further branches on a
+  // side stack outward.
+  const sideCount = {above: 0, below: 0};
+  const forkSides = {};
+  branches.forEach(c => {
+    const forkMainIdx = c.runs[0].fork.mainIdx;
+    const used = forkSides[forkMainIdx] || (forkSides[forkMainIdx] = new Set());
+    let side;
+    if (used.has('above') && !used.has('below')) side = 'below';
+    else if (used.has('below') && !used.has('above')) side = 'above';
+    else side = sideCount.above <= sideCount.below ? 'above' : 'below';
+    used.add(side);
+    c.side = side;
+    c.row = sideCount[side]++;
   });
-  const width = Math.max(600, ...rows.map(row => (row.route.stations || []).length * 80));
+  const ROW_DY = 72;
+  // Label bands: station labels sit further from the line
+  // (above: y-52, below: y+18) than train number labels
+  // (above: y-16, below: y+4), so the two never overlap.
+  const mainY = 26 + sideCount.above * ROW_DY + 54;
+  const height = mainY + 54 + sideCount.below * ROW_DY + 18;
+  const branchY = c => mainY + (c.side === 'above' ? -1 : 1) * (c.row + 1) * ROW_DY;
+
+  // Branch segment geometry. A segment may overlap the main
+  // line's x-range (it is offset vertically); it is shifted to
+  // stay inside the container — compressing its station spacing
+  // first — so the whole diagram fits a phone unless a branch is
+  // extremely long. The diagonal connector just gets longer.
+  let contentRight = mainRight;
+  branches.forEach(c => {
+    const y = branchY(c);
+    c.segments = c.runs.map(run => {
+      const forkX = mainX(run.fork.mainIdx);
+      const k = run.to - run.from + 1;
+      let bs = Math.max(36, Math.min(84, spacing || 56));
+      const avail = baseWidth - 2 * PAD;
+      if ((k - 1) * bs > avail && k > 1) bs = Math.max(30, avail / (k - 1));
+      const segLen = (k - 1) * bs;
+      const DX = 30;
+      let x0 = run.dir === 'after' ? forkX + DX : forkX - DX - segLen;
+      if (x0 < PAD) x0 = PAD;
+      if (x0 + segLen > baseWidth - PAD) x0 = Math.max(PAD, baseWidth - PAD - segLen);
+      const xs = [];
+      for (let j = 0; j < k; j++) xs.push(x0 + j * bs);
+      contentRight = Math.max(contentRight, x0 + segLen);
+      return {run: run, y: y, xs: xs, forkX: forkX};
+    });
+  });
+  const width = Math.max(baseWidth, contentRight + PAD);
   inner.style.width = width + 'px';
-  const ROW_H = 120;
-  inner.style.height = (rows.length * ROW_H + 10) + 'px';
-  const mainNames = new Set((r.stations || []).map(s => (s.code || '') + '|' + (s.name || '').toLowerCase()));
+  inner.style.height = height + 'px';
+
+  const addEl = (cls, styles, text) => {
+    const el = document.createElement('div');
+    el.className = cls;
+    Object.assign(el.style, styles);
+    if (text != null) el.textContent = text;
+    inner.appendChild(el);
+    return el;
+  };
+  // Which x-ranges have a branch segment above / below, so main
+  // station labels and train labels can keep to the other side.
+  const coverRanges = side => branches.filter(c => c.side === side)
+    .flatMap(c => c.segments.map(seg =>
+      [Math.min(seg.forkX, ...seg.xs) - 24, Math.max(seg.forkX, ...seg.xs) + 24]));
+  const coveredAbove = coverRanges('above');
+  const coveredBelow = coverRanges('below');
+  const isCovered = (ranges, x) => ranges.some(([a, b]) => x >= a && x <= b);
+  const selStation = trackSelected && trackSelected.kind === 'station' ? trackSelected : null;
+  const forkMainIdxs = new Set(branches.flatMap(c => c.runs.map(run => run.fork.mainIdx)));
+
+  // Main label in its own band at the top: train dot labels sit
+  // by the line, so the two never overlap. Label boxes are
+  // collected so train number labels can keep clear of them.
+  const mainLabelText = r.origin + ' → ' + r.destination;
+  addEl('line-row-label main-line-label',
+    {left: PAD + 'px', top: '4px', color: '#0b2a6b'}, mainLabelText);
+  const branchLabelBoxes = [{l: PAD, r: PAD + mainLabelText.length * 7, t: 4, b: 20}];
+
+  // Branch connectors, segments, station dots and labels first
+  // (under the main line's dots).
+  branches.forEach(c => {
+    c.segments.forEach(seg => {
+      const run = seg.run;
+      const endX = run.dir === 'after' ? seg.xs[0] : seg.xs[seg.xs.length - 1];
+      const dx = endX - seg.forkX, dy = seg.y - mainY;
+      const conn = addEl('branch-connector', {
+        left: seg.forkX + 'px', top: (mainY - 1) + 'px',
+        width: Math.hypot(dx, dy) + 'px', background: c.color,
+        transform: 'rotate(' + Math.atan2(dy, dx) + 'rad)'});
+      conn.dataset.serviceId = c.route.service_id;
+      conn.dataset.forkX = String(seg.forkX);
+      const segEl = addEl('branch-line', {
+        left: seg.xs[0] + 'px', top: (seg.y - 1) + 'px',
+        width: Math.max(0, seg.xs[seg.xs.length - 1] - seg.xs[0]) + 'px',
+        background: c.color});
+      segEl.dataset.serviceId = c.route.service_id;
+      segEl.dataset.y = String(seg.y);
+      if (showStations) {
+        for (let j = 0; j < seg.xs.length; j++) {
+          const s = c.route.stations[run.from + j];
+          const x = seg.xs[j];
+          const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
+          const dot = addEl('line-dot ' + (isSel ? 'line-station-selected'
+            : s.cancelled || s.passed ? 'line-station-passed'
+            : s.is_next ? 'line-station-next' : 'line-station-future'),
+            {left: x + 'px', top: seg.y + 'px'});
+          dot.title = s.name + ' — scheduled ' + s.scheduled + ', expected ' + s.expected;
+          dot.dataset.name = s.name;
+          dot.addEventListener('click', () => showStationDetails(c.route.country, s));
+          trackLineStationDots.push({el: dot,
+            expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
+            isSel: !!isSel, isHub: false, isJoin: false});
+          // Branch station labels alternate outer/inner side.
+          const outer = j % 2 === 0;
+          const labAbove = outer ? c.side === 'above' : c.side === 'below';
+          const lab = addEl('line-label',
+            {left: x + 'px', top: (labAbove ? seg.y - 52 : seg.y + 18) + 'px'},
+            s.name + ' ' + s.scheduled);
+          setLabelClamp(lab, x, width);
+        }
+      }
+    });
+    // Branch label along the inner band, starting where the
+    // branch segment starts (the fork station's own label flips
+    // to the other side of the main line). Its box is remembered
+    // so train number labels can keep clear of it.
+    const first = c.segments[0];
+    const text = c.label + ' → ' + c.route.destination;
+    const textW = text.length * 6.5;
+    let labLeft = first.run.dir === 'after'
+      ? first.xs[0] : first.xs[first.xs.length - 1] - textW;
+    labLeft = Math.max(0, Math.min(labLeft, Math.max(0, width - textW)));
+    const labTop = c.side === 'above' ? mainY - 16 : mainY + 4;
+    const lab = addEl('branch-label', {
+      left: labLeft + 'px', top: labTop + 'px', color: c.color}, text);
+    lab.dataset.serviceId = c.route.service_id;
+    branchLabelBoxes.push({l: labLeft, r: labLeft + textW, t: labTop, b: labTop + 14});
+  });
+
+  // The main line itself.
+  const lineEl = addEl('track-line main-line', {
+    left: PAD + 'px', width: Math.max(0, mainRight - PAD) + 'px',
+    top: (mainY - 2) + 'px', height: '5px', background: '#0b2a6b', right: 'auto'});
+  lineEl.dataset.y = String(mainY);
+
+  // Main station dots and labels (alternating above/below,
+  // flipping away from a branch segment at that x).
+  if (showStations) {
+    main.forEach((s, i) => {
+      const x = mainX(i);
+      const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
+      const isJoin = forkMainIdxs.has(i);
+      const dot = addEl('line-dot ' + (isSel ? 'line-station-selected'
+        : s.cancelled || s.passed ? 'line-station-passed'
+        : s.is_next ? 'line-station-next' : 'line-station-future')
+        + (isJoin ? ' line-station-join' : ''),
+        {left: x + 'px', top: mainY + 'px'});
+      dot.title = s.name + ' — scheduled ' + s.scheduled + ', expected ' + s.expected
+        + (isJoin ? ' (branch joins here)' : '');
+      dot.dataset.name = s.name;
+      dot.addEventListener('click', () => showStationDetails(r.country, s));
+      trackLineStationDots.push({el: dot,
+        expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
+        isSel: !!isSel, isHub: false, isJoin: isJoin});
+      let above = i % 2 === 0;
+      if (above && isCovered(coveredAbove, x) && !isCovered(coveredBelow, x)) above = false;
+      else if (!above && isCovered(coveredBelow, x) && !isCovered(coveredAbove, x)) above = true;
+      const lab = addEl('line-label',
+        {left: x + 'px', top: (above ? mainY - 52 : mainY + 18) + 'px'},
+        s.name + ' ' + s.scheduled);
+      setLabelClamp(lab, x, width);
+    });
+  }
+
+  // Train dots. Each train gets a placer: clock -> {x, y, labelDy}
+  // via anchors (shared stations on the main line, branch stations
+  // on their segment), so replay ticks and refreshes move dots
+  // along the same geometry they were drawn with.
+  const anchorsFor = c => {
+    const anchors = c.cls.shared.map(x =>
+      ({at: x.otherIdx, x: mainX(x.mainIdx), y: mainY}));
+    (c.segments || []).forEach(seg => {
+      seg.xs.forEach((x, j) => anchors.push(
+        {at: seg.run.from + j, x: x, y: seg.y}));
+    });
+    return anchors.sort((a, b) => a.at - b.at);
+  };
+  const trains = [{route: r, label: trackLabel(r.country, r.service_id),
+    isTracked: true, kind: 'tracked',
+    anchors: main.map((s, i) => ({at: i, x: mainX(i), y: mainY}))}];
+  fetched.filter(c => c.drawDot).forEach(c => trains.push({
+    route: c.route, label: c.label, isTracked: false, kind: c.cls.kind,
+    anchors: anchorsFor(c)}));
+  trains.forEach(t => {
+    t.place = clockMs => {
+      const idx = posIndexAt(t.route, clockMs);
+      if (idx == null) return null;
+      const p = interpAnchors(t.anchors, idx);
+      if (!p) return null;
+      let labelDy;
+      if (p.y < mainY - 4) labelDy = -16;       // on a branch above
+      else if (p.y > mainY + 4) labelDy = 4;    // on a branch below
+      else labelDy = isCovered(coveredAbove, p.x)
+        && !isCovered(coveredBelow, p.x) ? 4 : -16;
+      if (t.labelDyOverride != null) labelDy = t.labelDyOverride;
+      return {x: p.x + (t.spreadDx || 0), y: p.y, labelDy: labelDy};
+    };
+  });
+  // Trains at the same place (e.g. two not yet departed from the
+  // origin) spread horizontally so each stays visible and
+  // clickable without leaving the line.
+  const renderClock = othersClockMs();
+  const groups = {};
+  trains.forEach((t, i) => {
+    const p = t.place(t.isTracked ? replayClockMs() : renderClock);
+    t.initial = p;
+    if (!p) return;
+    const key = Math.round(p.x / 12) + ',' + Math.round(p.y);
+    (groups[key] = groups[key] || []).push(i);
+  });
   let spread = false;
-  rows.forEach((row, ri) => { if (drawLineRow(inner, row, ri * ROW_H, width, mainNames)) spread = true; });
+  Object.values(groups).forEach(idx => {
+    if (idx.length < 2) return;
+    spread = true;
+    idx.forEach((trainIdx, k) => {
+      trains[trainIdx].spreadDx = (k - (idx.length - 1) / 2) * 16;
+    });
+  });
   document.getElementById('trackSpreadNote').style.display = spread ? 'block' : 'none';
+  // Train number labels must not overlap each other or the
+  // main/branch labels: if the preferred side collides, flip the
+  // label to the other side of its dot.
+  const labelBoxFor = (p, dy) => {
+    const centre = p.x < 40 ? p.x + 24 : p.x > width - 40 ? p.x - 24 : p.x;
+    return {l: centre - 24, r: centre + 24, t: p.y + dy, b: p.y + dy + 14};
+  };
+  const boxesOverlap = (a, b) => a.l < b.r - 2 && b.l < a.r - 2
+    && a.t < b.b - 2 && b.t < a.b - 2;
+  const placedBoxes = branchLabelBoxes.slice();
+  trains.filter(t => t.initial)
+    .map(t => ({t: t, p: t.place(t.isTracked ? replayClockMs() : renderClock)}))
+    .sort((a, b) => a.p.x - b.p.x)
+    .forEach(({t, p}) => {
+      const preferred = p.labelDy;
+      const flipped = preferred < 0 ? 4 : -16;
+      let dy = preferred;
+      if (placedBoxes.some(b => boxesOverlap(labelBoxFor(p, dy), b))
+          && !placedBoxes.some(b => boxesOverlap(labelBoxFor(p, flipped), b))) {
+        dy = flipped;
+      }
+      t.labelDyOverride = dy;
+      placedBoxes.push(labelBoxFor(p, dy));
+    });
+  trains.forEach(t => {
+    if (!t.initial) return;
+    const p = t.place(t.isTracked ? replayClockMs() : renderClock);
+    const dot = addEl('line-dot ' + (t.isTracked ? 'line-train-tracked' : 'line-train'),
+      {left: p.x + 'px', top: p.y + 'px'});
+    dot.title = t.label + ' → ' + t.route.destination;
+    dot.dataset.serviceId = t.route.service_id;
+    dot.dataset.kind = t.kind;
+    dot.addEventListener('click', () => trackTrain(t.route.service_id));
+    const lab = addEl('line-train-label',
+      {left: p.x + 'px', top: (p.y + p.labelDy) + 'px',
+       color: t.isTracked ? '#0b2a6b' : '#e67e22'}, t.label);
+    lab.dataset.serviceId = t.route.service_id;
+    setLabelClamp(lab, p.x, width);
+    trackLineTrainDots.push({el: dot, labelEl: lab, route: t.route,
+      place: t.place, isTracked: t.isTracked, width: width});
+  });
 }
 // Station-hub lines as schematic rows: one row per line through the
 // hub, shaded by importance (darkest = busiest), hub station
@@ -2332,6 +2793,18 @@ refreshTimer = setInterval(() => {
   if (trackCurrent && !replay && document.getElementById('trackAutoRefresh').checked
       && document.getElementById('pane-track').classList.contains('active')) loadRoute(false);
 }, 30000);
+// The line view is fitted to the container width (phone rotation,
+// window resize): re-render it at the new width, debounced.
+let resizeTimer = null;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => {
+    if (trackView !== 'line') return;
+    if (!document.getElementById('pane-track').classList.contains('active')) return;
+    if (trackData) renderTrackView(trackData.tracked, false, trackData.others || []);
+    else if (stationLines) renderTrackView(null, false, []);
+  }, 200);
+});
 </script>
 </body></html>
 """

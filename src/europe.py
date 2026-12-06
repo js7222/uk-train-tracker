@@ -265,21 +265,32 @@ class ItalyProvider:
     def get_board(self, station: str, kind: str = "departure",
                   rows: int = 10, to: str | None = None,
                   when: datetime | None = None) -> dict:
-        """Board as of ``when`` (default now): recent services from
-        ~2h before the anchor plus upcoming ones, across midnight.
+        """Board as of ``when`` (default now): a few recent services
+        plus upcoming ones, across midnight.
 
-        ViaggiaTreno only serves one date per call, from the given
-        time onwards — so a late-evening board ("today from now")
-        is empty even though trains run after midnight, which is
-        why Napoli Centrale showed nothing at 23:42. Two slices
-        are merged: (a) today from max(anchor − 2h, 00:00), (b)
-        tomorrow from 00:00, fetched only when (a) yields fewer
-        than ``rows`` recent/upcoming services. Note: ViaggiaTreno
-        does not reliably return already-departed trains from a
-        past-time query, so "recent" here means the last couple of
-        hours when the upstream includes them; upcoming across
-        midnight is guaranteed either way. ``when`` is a replay
-        anchor: the same merge, centred on the replay moment.
+        Verified ViaggiaTreno behaviour (do not regress): a board
+        query returns trains from the given time onwards on that
+        date, within a limited upcoming window. Future-time
+        queries work fine (tomorrow 08:00 returns that morning's
+        trains). A small past offset is tolerated (00:00 queried
+        at 00:13 and 00:27 returned trains), but a past-time
+        query ~2h back returns NOTHING — querying from
+        anchor − 2h therefore emptied every daytime board and
+        left only tomorrow's midnight trains (James, 6 Dec 2026:
+        Trieste Centrale showed 0 departures at 07:57 Rome).
+
+        So: slice (a) queries from the anchor itself, which
+        returns the upcoming window reliably. A best-effort slice
+        from anchor − 30min adds recent trains when the upstream
+        tolerates it; the board never depends on it. Slice (b),
+        tomorrow from 00:00, is fetched only when upcoming is
+        thin (late evening), so after-midnight trains still show
+        — but not for a replay anchor deep in the past, where an
+        empty anchor slice means the feed has no past board and
+        tomorrow's trains would be misleading. Selection takes
+        up to ``rows`` upcoming plus up to 5 recent, so recent
+        trains never crowd out upcoming ones. ``when`` is a
+        replay/nearby anchor: the same merge, centred on it.
         """
         station = station.strip().upper()
         anchor = when or datetime.now(self.tz)
@@ -288,39 +299,56 @@ class ItalyProvider:
         else:
             anchor = anchor.astimezone(self.tz)
         day_start = anchor.replace(hour=0, minute=0, second=0, microsecond=0)
-        start = max(anchor - timedelta(hours=2), day_start)
+        # Slice (a): from the anchor itself. Fatal on failure —
+        # this is the board.
         pairs = self._parse_slice(
-            self._fetch_slice(station, kind, start), station, kind, to)
-        window_start = anchor - timedelta(hours=2)
-        recent = [p for p in pairs if p[0] >= window_start]
-        if len(recent) < rows:
-            # Second slice is best-effort: a failed tomorrow fetch
+            self._fetch_slice(station, kind, anchor), station, kind, to)
+        # Recent slice: best-effort, small past offset only.
+        try:
+            pairs = pairs + self._parse_slice(
+                self._fetch_slice(station, kind,
+                                  anchor - timedelta(minutes=30)),
+                station, kind, to)
+        except Exception:  # noqa: BLE001 — recent trains are a bonus
+            pass
+        upcoming = [p for p in pairs if p[0] >= anchor]
+        anchor_is_current = anchor >= datetime.now(self.tz) - timedelta(minutes=30)
+        if len(upcoming) < rows and (pairs or anchor_is_current):
+            # Slice (b) is best-effort: a failed tomorrow fetch
             # must not break a board that already has services.
             try:
-                extra = self._parse_slice(
-                    self._fetch_slice(station, kind, day_start + timedelta(days=1)),
+                pairs = pairs + self._parse_slice(
+                    self._fetch_slice(station, kind,
+                                      day_start + timedelta(days=1)),
                     station, kind, to)
-                pairs = pairs + extra
-            except Exception:  # noqa: BLE001 — keep slice (a) only
+            except Exception:  # noqa: BLE001 — keep slices (a) only
                 pass
+        window_start = anchor - timedelta(hours=2)
         seen: set[str] = set()
-        services = []
+        recent: list[dict] = []
+        upcoming_services: list[dict] = []
         for sched, svc in sorted(pairs, key=lambda p: p[0]):
-            if sched < window_start:
-                continue
-            if svc["service_id"] in seen:
+            if sched < window_start or svc["service_id"] in seen:
                 continue
             seen.add(svc["service_id"])
-            services.append(svc)
-            if len(services) >= rows:
-                break
+            if sched < anchor:
+                recent.append(svc)
+            elif len(upcoming_services) < rows:
+                upcoming_services.append(svc)
+        services = recent[-5:] + upcoming_services
+        # recent[-5:] is in time order and all before the anchor,
+        # upcoming after it: the merge is already sorted.
         station_name = next((s["stationName"] for s in IT_FALLBACK
                              if s["stationId"] == station), station)
         return _board(source=self.source, country=self.country,
                       station_id=station, station_name=station_name,
                       kind=kind, services=services, filter_to=to, note=self.note)
 
-    def get_service_details(self, service_id: str) -> dict:
+    def get_service_details(self, service_id: str,
+                            when: datetime | None = None) -> dict:
+        # ``when`` is accepted for a uniform provider signature and
+        # ignored: the service id embeds the origin timestamp, so
+        # the route is already date-correct.
         # service_id: "IT:{originId}:{trainNumber}:{originTimestampMs}"
         parts = service_id.split(":")
         if len(parts) != 4 or parts[0] != "IT":
@@ -440,13 +468,19 @@ class BelgiumProvider:
     def get_board(self, station: str, kind: str = "departure",
                   rows: int = 10, to: str | None = None,
                   when: datetime | None = None) -> dict:
-        # ``when`` is accepted for a uniform provider signature and
-        # ignored: iRail has no historical boards — the Track pane
-        # says so in replay mode instead of showing a current board
-        # as if it were the past.
+        # iRail liveboard accepts date/time and serves the board as
+        # of that moment — verified live 6 Dec 2026: tonight 22:00
+        # returned tonight's departures. A PAST moment returns an
+        # empty board (also verified), so ``when`` only anchors to
+        # now or the future; the caller (route.build_nearby) does
+        # not ask for past Belgium boards and says so instead.
         station = station.strip()
         url = (f"{self.base}/liveboard/?station={urllib.parse.quote(station)}"
                f"&format=json&lang=en")
+        if when is not None:
+            anchor = when.astimezone(self.tz) if when.tzinfo else when
+            url += (f"&date={anchor.strftime('%d%m%y')}"
+                    f"&time={anchor.strftime('%H%M')}")
         data = _get_json(url, self.label)
         key = "arrivals" if kind == "arrival" else "departures"
         raw = (data.get(key) or {}).get("departure" if kind == "departure" else "arrival") or []
@@ -487,10 +521,17 @@ class BelgiumProvider:
                       station_id=station, station_name=data.get("station") or station,
                       kind=kind, services=services, filter_to=to, note=self.note)
 
-    def get_service_details(self, service_id: str) -> dict:
+    def get_service_details(self, service_id: str,
+                            when: datetime | None = None) -> dict:
         vehicle = service_id[3:] if service_id.startswith("BE:") else service_id
-        data = _get_json(f"{self.base}/vehicle/?id={urllib.parse.quote(vehicle)}&format=json",
-                         self.label)
+        url = f"{self.base}/vehicle/?id={urllib.parse.quote(vehicle)}&format=json"
+        if when is not None:
+            # Anchored nearby (tracked train departing tonight):
+            # ask for that date's journey, not whichever run of
+            # this vehicle number iRail would otherwise return.
+            anchor = when.astimezone(self.tz) if when.tzinfo else when
+            url += f"&date={anchor.strftime('%d%m%y')}"
+        data = _get_json(url, self.label)
         stops = (data.get("stops") or {}).get("stop") or []
         if isinstance(stops, dict):
             stops = [stops]
@@ -711,7 +752,9 @@ class GermanyProvider:
                       station_id=station, station_name=station_name,
                       kind=kind, services=services, filter_to=to, note=self.note)
 
-    def get_service_details(self, service_id: str) -> dict:
+    def get_service_details(self, service_id: str,
+                            when: datetime | None = None) -> dict:
+        # ``when`` accepted for a uniform provider signature, ignored.
         trip_id = service_id[3:] if service_id.startswith("DE:") else service_id
         data = _get_json(f"{self.base}/trips/{urllib.parse.quote(trip_id)}", self.label)
         trip = data.get("trip") if isinstance(data, dict) else data

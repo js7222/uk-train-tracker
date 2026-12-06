@@ -69,22 +69,34 @@ NEARBY_ROUTE_MIN_REMAINING = 5.0
 # fresh enough for the map. Single Render instance, plain dict —
 # get/set under the GIL is fine, and entries are pruned when the
 # cache grows so it stays small.
+#
+# The anchor ``at`` is part of the cache key: nearby/branch calls
+# for a train that has not departed yet are anchored to its
+# departure time (a stable scheduled timestamp), so refreshes hit
+# the same entry instead of re-fanning-out every 30s. A cached
+# anchored response is correct by construction — its positions
+# were computed as of that anchor. (Replay ``at`` values vary as
+# the user seeks; entries are pruned past 200, and a repeated seek
+# to the same moment hits.)
 ROUTE_CACHE_TTL_SECONDS = 30.0
 NEARBY_CACHE_TTL_SECONDS = 90.0
-_response_cache: dict[tuple[str, str, str], tuple[float, dict]] = {}
+_response_cache: dict[tuple[str, str, str, int | None], tuple[float, dict]] = {}
 
 
-def _cache_get(kind: str, country: str, service_id: str) -> dict | None:
-    entry = _response_cache.get((kind, country, service_id))
+def _cache_get(kind: str, country: str, service_id: str,
+               at: int | None) -> dict | None:
+    entry = _response_cache.get((kind, country, service_id, at))
     if entry and entry[0] > time.monotonic():
         return entry[1]
     return None
 
 
-def _cache_put(kind: str, country: str, service_id: str, payload: dict) -> None:
+def _cache_put(kind: str, country: str, service_id: str,
+               at: int | None, payload: dict) -> None:
     ttl = (ROUTE_CACHE_TTL_SECONDS if kind == "route"
            else NEARBY_CACHE_TTL_SECONDS)
-    _response_cache[(kind, country, service_id)] = (time.monotonic() + ttl, payload)
+    _response_cache[(kind, country, service_id, at)] = (
+        time.monotonic() + ttl, payload)
     if len(_response_cache) > 200:
         now = time.monotonic()
         for key in [k for k, v in _response_cache.items() if v[0] <= now]:
@@ -92,30 +104,25 @@ def _cache_put(kind: str, country: str, service_id: str, payload: dict) -> None:
 
 
 def cached_route(country: str, service_id: str, at: int | None = None) -> dict:
-    """build_route with a ~30s success cache (one refresh cycle).
-    A replay ``at`` bypasses the cache: positions depend on the
-    replay clock, so a cached live route would be wrong."""
-    if at is not None:
-        return build_route(country, service_id, at=at)
-    hit = _cache_get("route", country, service_id)
+    """build_route with a ~30s success cache (one refresh cycle),
+    keyed by the anchor ``at`` as well as the service."""
+    hit = _cache_get("route", country, service_id, at)
     if hit is not None:
         return hit
-    result = build_route(country, service_id)
-    _cache_put("route", country, service_id, result)
+    result = build_route(country, service_id, at=at)
+    _cache_put("route", country, service_id, at, result)
     return result
 
 
 def cached_nearby(country: str, service_id: str, at: int | None = None) -> dict:
-    """build_nearby with a ~90s success cache. Failures are never
-    cached — a raised exception propagates and the caller returns
-    its 502 as before. A replay ``at`` bypasses the cache."""
-    if at is not None:
-        return build_nearby(country, service_id, at=at)
-    hit = _cache_get("nearby", country, service_id)
+    """build_nearby with a ~90s success cache, keyed by the anchor
+    ``at`` as well as the service. Failures are never cached — a
+    raised exception propagates and the caller returns its 502."""
+    hit = _cache_get("nearby", country, service_id, at)
     if hit is not None:
         return hit
-    result = build_nearby(country, service_id)
-    _cache_put("nearby", country, service_id, result)
+    result = build_nearby(country, service_id, at=at)
+    _cache_put("nearby", country, service_id, at, result)
     return result
 
 
@@ -230,13 +237,17 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
         now = datetime.now(tz)
         now_ts = int(time.time())
 
+    when = datetime.fromtimestamp(at, tz) if at is not None else None
     if country == "uk":
-        # Replay: the demo generator anchors its calling points on
-        # the replay date; live Darwin details are current-only.
-        when = datetime.fromtimestamp(at, tz) if at is not None else None
+        # Replay/anchor: the demo generator anchors its calling
+        # points on that date; live Darwin details are current-only.
         details = darwin.get_service_details(service_id, when=when)
     else:
-        details = europe.get_provider(country).get_service_details(service_id)
+        # ``when`` lets Belgium ask iRail for that date's journey
+        # (anchored nearby for a train departing tonight); Italy
+        # and Germany ignore it — their ids are already dated.
+        details = europe.get_provider(country).get_service_details(
+            service_id, when=when)
 
     live = details.get("live_position") or {}
     live_lat, live_lon = live.get("lat"), live.get("lon")
@@ -436,11 +447,13 @@ def _origin_board(country: str, station: dict, when: datetime | None = None) -> 
     UK and Germany boards take the station code (CRS / numeric stop
     id), Italy takes the S-code, Belgium takes the station name
     (first half of a "Brussels-South/Brussels-Midi" style name).
-    ``when`` anchors the board (replay): Italy merges across
+    ``when`` anchors the board (replay, or the tracked train's
+    departure/arrival in live mode): Italy merges across
     midnight as of that moment, the UK demo board is generated
-    around it; Belgium/Germany have no historical boards, so the
-    caller skips them in replay instead of showing current data
-    as if it were the past."""
+    around it, Belgium's iRail liveboard takes a date/time for
+    future boards; Germany has no anchored boards, so the caller
+    skips it instead of showing current data as if it were the
+    anchor time."""
     if country == "uk":
         return darwin.get_board(station.get("code") or "", rows=20,
                                 kind="departure", when=when)
@@ -489,14 +502,18 @@ def _route_summary(route: dict, match: str = "same-route") -> dict:
 
 def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     """The tracked train's full route plus up to ``MAX_OTHERS`` other
-    trains, for the Track map. ``at`` is a unix-seconds replay
-    clock, passed through to every route build: each other train's
-    position is interpolated at the same replay moment, and its own
-    origin timestamp makes its route date-correct. Boards are only
-    used where they can be anchored at ``at`` (Italy; UK demo) —
-    Belgium, Germany and live Darwin have no historical boards, so
-    in replay their other-trains list is empty with a note, rather
-    than showing current trains as if they ran in the past.
+    trains, for the Track map. ``at`` is a unix-seconds anchor —
+    the replay clock, or in live mode the tracked train's
+    departure/arrival time when it is not currently running, so
+    nearby trains are the ones around it rather than this
+    morning's. It is passed through to every route build: each
+    other train's position is interpolated at the same moment,
+    and its own origin timestamp makes its route date-correct.
+    Boards are only used where they can be anchored at ``at``
+    (Italy and UK demo past/future; Belgium future only) —
+    Germany and live Darwin have no anchored boards, so their
+    other-trains list is empty with a note, rather than showing
+    current trains as if they ran at the anchor time.
 
     Same-route trains first (up to ``MAX_SAME_ROUTE``): services
     departing from the tracked train's origin station (falling back
@@ -529,13 +546,25 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     started = time.monotonic()
     tz = TZ[country]
     when = datetime.fromtimestamp(at, tz) if at is not None else None
-    # Boards can only be anchored at the replay moment for Italy
-    # (ViaggiaTreno takes a date) and the UK demo board (generated
-    # around ``when``). Belgium, Germany and live Darwin have no
-    # historical boards: in replay, skip the fan-out entirely and
-    # say so, instead of matching against current trains.
-    boards_ok = (at is None or country == "it"
-                 or (country == "uk" and not darwin.darwin_configured()))
+    # Which boards can be anchored at ``at`` (a replay moment, or —
+    # in live mode — the tracked train's departure/arrival time
+    # when it is not currently running, so nearby trains are the
+    # ones around IT, not this morning's):
+    #   * Italy: ViaggiaTreno takes a date — past and future.
+    #   * UK demo: generated around ``when`` — past and future.
+    #   * Belgium: iRail liveboard takes date/time and serves
+    #     future boards (verified live), but a past moment returns
+    #     empty — anchor to now/future only.
+    #   * Germany and live Darwin: no anchored boards; skip the
+    #     fan-out and say so, instead of matching against current
+    #     trains as if they ran at the anchor time.
+    if at is None or country == "it" \
+            or (country == "uk" and not darwin.darwin_configured()):
+        boards_ok = True
+    elif country == "be":
+        boards_ok = at >= int(time.time()) - 300
+    else:
+        boards_ok = False
 
     def _budget_left() -> float:
         return NEARBY_BUDGET_SECONDS - (time.monotonic() - started)
@@ -549,7 +578,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     seen = {tracked["service_id"]}
     board_note = None
     if not boards_ok:
-        board_note = ("Past boards aren't available for "
+        board_note = ("Other trains can't be shown for that time for "
                       + {"be": "Belgium", "de": "Germany", "uk": "live UK data"}[country]
                       + " — showing this train only.")
 
