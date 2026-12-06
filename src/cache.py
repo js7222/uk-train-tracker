@@ -116,10 +116,16 @@ class TTLCache:
         return ttl * 4.0
 
     def get_or_fetch(self, key, ttl: float, fetch,
-                     stale_ttl: float | None = None):
+                     stale_ttl: float | None = None,
+                     should_cache=None):
         """Cached value, fetching (once, coalesced) on a cold miss.
 
-        ``fetch`` is a zero-arg callable. Fresh and stale hits
+        ``fetch`` is a zero-arg callable. ``should_cache(value)``
+        may veto storing a degraded result (e.g. an empty nearby
+        list from a budget-starved fan-out): it is returned to
+        this caller but never cached, and a background refresh
+        producing one keeps the usable stale entry instead of
+        replacing it. Fresh and stale hits
         return without waiting (stale, and fresh-but-near-expiry,
         trigger a background refresh); only a missing or
         hard-expired entry waits for ``fetch``.
@@ -136,10 +142,11 @@ class TTLCache:
                     ahead = min(10.0, ttl / 6.0)
                     if entry.soft_expires - now <= ahead:
                         self._maybe_bg_refresh_locked(
-                            key, ttl, stale_ttl, fetch)
+                            key, ttl, stale_ttl, fetch, should_cache)
                     return entry.value
                 self._stats["stale"] += 1
-                self._maybe_bg_refresh_locked(key, ttl, stale_ttl, fetch)
+                self._maybe_bg_refresh_locked(
+                    key, ttl, stale_ttl, fetch, should_cache)
                 return entry.value
             self._stats["miss"] += 1
             flight = self._inflight.get(key)
@@ -164,13 +171,15 @@ class TTLCache:
             raise
         with self._lock:
             self._inflight.pop(key, None)
-            self._store_locked(key, ttl, stale_ttl, value)
+            if should_cache is None or should_cache(value):
+                self._store_locked(key, ttl, stale_ttl, value)
         flight.value = value
         flight.event.set()
         return value
 
     # ------------------------------------------------- background work
-    def _maybe_bg_refresh_locked(self, key, ttl, stale_ttl, fetch) -> None:
+    def _maybe_bg_refresh_locked(self, key, ttl, stale_ttl, fetch,
+                                 should_cache=None) -> None:
         """Start a coalesced background refresh. Caller holds lock."""
         if key in self._inflight:
             return  # a fetch/refresh for this key is already running
@@ -183,10 +192,12 @@ class TTLCache:
         self._stats["bg_refresh"] += 1
         thread = threading.Thread(
             target=self._bg_refresh,
-            args=(key, ttl, stale_ttl, fetch, flight), daemon=True)
+            args=(key, ttl, stale_ttl, fetch, flight, should_cache),
+            daemon=True)
         thread.start()
 
-    def _bg_refresh(self, key, ttl, stale_ttl, fetch, flight) -> None:
+    def _bg_refresh(self, key, ttl, stale_ttl, fetch, flight,
+                    should_cache=None) -> None:
         try:
             value = fetch()
         except BaseException as exc:  # noqa: BLE001 — stale stays usable
@@ -196,6 +207,18 @@ class TTLCache:
                     time.monotonic() + _BG_FAIL_BACKOFF_SECONDS)
                 self._stats["bg_failed"] += 1
             flight.error = exc
+            flight.event.set()
+            _BG_SEMAPHORE.release()
+            return
+        if should_cache is not None and not should_cache(value):
+            # Degraded refresh (e.g. empty nearby): keep the
+            # usable stale entry, back off like a failure.
+            with self._lock:
+                self._inflight.pop(key, None)
+                self._bg_backoff_until[key] = (
+                    time.monotonic() + _BG_FAIL_BACKOFF_SECONDS)
+                self._stats["bg_failed"] += 1
+            flight.value = value
             flight.event.set()
             _BG_SEMAPHORE.release()
             return

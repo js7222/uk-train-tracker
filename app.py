@@ -798,6 +798,7 @@ small{color:#555}
 <span>View: <button id="mapViewBtn" class="viewbtn active" onclick="setTrackView('map')">Map</button>
 <button id="lineViewBtn" class="viewbtn" onclick="setTrackView('line')">Line</button></span>
 <label><input type="checkbox" id="showOthersToggle" checked onchange="setTrackToggles()"> Other trains</label>
+<label id="showBranchesWrap"><input type="checkbox" id="showBranchesToggle" checked onchange="setTrackToggles()"> Branches</label>
 <label><input type="checkbox" id="showStationsToggle" checked onchange="setTrackToggles()"> Other stations</label>
 <span class="zoom-controls" role="group" aria-label="Zoom: more detail in, less out"><button type="button" id="zoomOutBtn" aria-label="Zoom out — fewer, most relevant trains" onclick="diagramZoomStep(-1)">−</button><button type="button" id="zoomInBtn" aria-label="Zoom in — more trains and detail" onclick="diagramZoomStep(1)">+</button></span>
 <span class="spacer"></span>
@@ -825,7 +826,7 @@ small{color:#555}
 <div id="trackLine" style="display:none"><div id="trackLineInner"></div></div>
 <p id="trackSpreadNote" style="display:none"><small>Overlapping trains spread apart.</small></p>
 <p class="legend"><span class="legend-item"><span class="sw legend-line" style="background:#0b2a6b"></span><span id="legendRoute1">tracked route</span></span>
-<span class="legend-item"><span class="sw legend-line" style="background:#60a5fa"></span><span id="legendRoute2">other route</span></span>
+<span class="legend-item" id="legendRoute2Item"><span class="sw legend-line" style="background:#60a5fa"></span><span id="legendRoute2">other route</span></span>
 <span class="legend-item" id="legendYourTrain"><span class="sw legend-train legend-train-tracked"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="4,3 21,12 4,21" fill="#f97316" stroke="#0b2a6b" stroke-width="2.5" stroke-linejoin="round"/></svg></span>your train</span>
 <span class="legend-item"><span class="sw legend-train"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="4,3 21,12 4,21" fill="#f97316" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg></span><span id="legendOtherTrain">other train</span></span>
 <span class="legend-item" id="legendStopUpcoming"><span class="sw legend-station"></span><span id="legendStopUpcomingText">upcoming stop</span></span>
@@ -1718,6 +1719,9 @@ let nearbyCtrl = null;
 // cleared by the manual retry.
 let nearbyFailed = false;
 let showOthers = true;    // "Show other trains" toggle
+let showBranches = true;  // "Branches" toggle (Train view, Map +
+                          // Line: partial-share branch lines and
+                          // trains on the diverging stretch)
 let showStations = true;  // "Other stations" toggle (never the
                           // tracked train's own stops — see below)
 // ------------------------------------------------- zoom level-of-detail
@@ -1872,7 +1876,7 @@ function rankByRelevance(items, describe) {
 // "Showing 5 of 12 trains — zoom in for more" when LOD hides
 // things; hidden entirely when everything fetched is shown or
 // the Other-trains toggle is off (the toggle wins over zoom).
-function setLodHint(shown, total, noun) {
+function setLodHint(shown, total, noun, suffix) {
   const el = document.getElementById('lodHint');
   if (!el) return;
   if (total == null || shown >= total) {
@@ -1881,7 +1885,7 @@ function setLodHint(shown, total, noun) {
     return;
   }
   el.firstChild.textContent = 'Showing ' + shown + ' of ' + total + ' '
-    + noun + ' — zoom in for more.';
+    + noun + ' — ' + (suffix || 'zoom in for more') + '.';
   el.style.display = 'block';
 }
 function clearLodHint() { setLodHint(0, 0, 'trains'); }
@@ -2059,6 +2063,13 @@ function applyTrackModeVisibility() {
   if (stationBtn) {
     stationBtn.classList.toggle('active', trackMode === 'station');
     stationBtn.setAttribute('aria-pressed', trackMode === 'station' ? 'true' : 'false');
+  }
+  // The Branches toggle is Train view only (Map + Line): the
+  // station graph IS branches, so it is hidden there and the
+  // setting has no effect on Station view.
+  const branchesWrap = document.getElementById('showBranchesWrap');
+  if (branchesWrap) {
+    branchesWrap.style.display = trackMode === 'train' ? '' : 'none';
   }
   // The Other trains toggle controls the diagram only. The nearby
   // list is data, so it stays visible in Train view either way.
@@ -3056,6 +3067,7 @@ async function trackSearchTrain() {
 }
 function setTrackToggles() {
   showOthers = document.getElementById('showOthersToggle').checked;
+  showBranches = document.getElementById('showBranchesToggle').checked;
   showStations = document.getElementById('showStationsToggle').checked;
   applyTrackModeVisibility();
   // Re-draw from the data already loaded — no need to re-track.
@@ -5515,6 +5527,7 @@ function classifyFetched(main, tier) {
   const clock = othersClockMs();
   const tierNum = tier == null ? currentLodTier() : tier;
   let branchCount = 0;
+  let hiddenByBranches = 0;
   fetched.forEach(c => {
     const idx = posIndexAt(c.route, clock);
     c.trainIdx = idx;
@@ -5532,9 +5545,18 @@ function classifyFetched(main, tier) {
         : idx >= run.from && idx < run.fork.otherIdx;
     };
     c.onBranch = c.cls.kind === 'partial' && c.runs.some(runOccupied);
-    c.drawRuns = tierNum >= 3 ? c.runs : c.runs.filter(runOccupied);
-    c.drawBranch = c.cls.kind === 'partial' && c.drawRuns.length > 0
-      && branchCount < cfg.branches;
+    // Branches toggle off (James, 11:41 6 Dec 2026 — Map and
+    // Line both): no branch lines/labels/stations at any tier,
+    // and a partial train currently on the diverging stretch
+    // is hidden too (its triangle would float with no line).
+    // A partial train on the shared stretch stays on the main
+    // line, same-route + tracked always stay, and the nearby
+    // list below is unchanged (still selectable). Branch data
+    // stays loaded, so switching back on is instant.
+    c.drawRuns = !showBranches ? []
+      : tierNum >= 3 ? c.runs : c.runs.filter(runOccupied);
+    c.drawBranch = showBranches && c.cls.kind === 'partial'
+      && c.drawRuns.length > 0 && branchCount < cfg.branches;
     if (c.drawBranch) {
       c.color = BRANCH_COLORS[branchCount % BRANCH_COLORS.length];
       branchCount++;
@@ -5542,11 +5564,17 @@ function classifyFetched(main, tier) {
     // Every same-route AND partial corridor train gets a
     // selectable triangle (on the main line while on the shared
     // stretch, on its branch while diverging) — a branch-cap
-    // overflow must not make a corridor train invisible.
+    // overflow must not make a corridor train invisible. With
+    // branches off, only the shared-stretch partials qualify.
     c.drawDot = c.cls.kind === 'same'
-      || (c.cls.kind === 'partial'
-        && (tierNum >= LOD_DEFAULT_TIER || c.drawBranch || !c.onBranch));
+      || (c.cls.kind === 'partial' && (showBranches
+        ? (tierNum >= LOD_DEFAULT_TIER || c.drawBranch || !c.onBranch)
+        : !c.onBranch));
+    if (!showBranches && c.cls.kind === 'partial' && c.onBranch) {
+      hiddenByBranches++;
+    }
   });
+  fetched.hiddenByBranches = hiddenByBranches;
   fetched.totalOthers = Math.max(ranked.length,
     (typeof nearbyTotalOthers === 'number' ? nearbyTotalOthers : 0));
   fetched.shownOthers = fetched.filter(c => c.drawDot || c.drawBranch).length;
@@ -5697,10 +5725,12 @@ function setDiagramLegend(stationMode) {
   if (!r1 || !r2 || !yours || !other) return;
   const passed = document.getElementById('legendStopPassed');
   const upcomingText = document.getElementById('legendStopUpcomingText');
+  const route2Item = document.getElementById('legendRoute2Item');
   if (stationMode) {
     // Edge shading is traffic: darkest = busiest segment.
     r1.textContent = 'busiest route';
     r2.textContent = 'quieter route';
+    if (route2Item) route2Item.style.display = '';
     yours.style.display = 'none';
     other.textContent = 'train';
     if (passed) passed.style.display = 'none';
@@ -5708,6 +5738,8 @@ function setDiagramLegend(stationMode) {
   } else {
     r1.textContent = 'tracked route';
     r2.textContent = 'other route';
+    // No branch lines drawn with the Branches toggle off.
+    if (route2Item) route2Item.style.display = showBranches ? '' : 'none';
     yours.style.display = '';
     other.textContent = 'other train';
     // Faded dot = the train has already passed that stop;
@@ -6258,7 +6290,9 @@ function renderTrackMap(r, fit, others) {
   });
   // Own stops are never hidden, so the hint is trains-only.
   if (showOthers && fetched.shownOthers < fetched.totalOthers) {
-    setLodHint(fetched.shownOthers, fetched.totalOthers, 'trains');
+    setLodHint(fetched.shownOthers, fetched.totalOthers, 'trains',
+      !showBranches && fetched.hiddenByBranches
+        ? 'branches off' : null);
   } else {
     clearLodHint();
   }
@@ -7148,7 +7182,9 @@ function renderLineView(r, others) {
   });
   // Own stops are never hidden, so the hint is trains-only.
   if (showOthers && fetched.shownOthers < fetched.totalOthers) {
-    setLodHint(fetched.shownOthers, fetched.totalOthers, 'trains');
+    setLodHint(fetched.shownOthers, fetched.totalOthers, 'trains',
+      !showBranches && fetched.hiddenByBranches
+        ? 'branches off' : null);
   } else {
     clearLodHint();
   }
@@ -7887,6 +7923,7 @@ function updateHash() {
       if (trackCurrent) p.set('serviceId', trackCurrent.serviceId);
       p.set('view', trackView);
       p.set('others', showOthers ? 'on' : 'off');
+      p.set('branches', showBranches ? 'on' : 'off');
       p.set('stations', showStations ? 'on' : 'off');
       if (trackSelected && trackSelected.kind === 'station') {
         p.set('station', trackSelected.key);
@@ -8052,10 +8089,15 @@ function applyHashState(hashString, initial) {
     if (initial || params.get('others') != null) {
       showOthers = params.get('others') !== 'off';
     }
+    // Old links without branches= default on.
+    if (initial || params.get('branches') != null) {
+      showBranches = params.get('branches') !== 'off';
+    }
     if (initial || params.get('stations') != null) {
       showStations = params.get('stations') !== 'off';
     }
     document.getElementById('showOthersToggle').checked = showOthers;
+    document.getElementById('showBranchesToggle').checked = showBranches;
     document.getElementById('showStationsToggle').checked = showStations;
     const replayChanged = setReplayFromHash(params);
     // Suppress updateHash until the incoming selections replace

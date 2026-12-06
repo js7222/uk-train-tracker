@@ -252,10 +252,19 @@ so the other trains move in real time too. Two trains sitting at
 the same place are spread slightly (see "Overlapping trains"
 above) so they are all visible.
 
-**Other trains / Other stations.** Two checkboxes above the
-map/line view, both on by default. "Other trains" off hides
-all other-train markers (map + line) and the "Other trains
-nearby" list; the tracked train and its route stay. "Other
+**Other trains / Branches / Other stations.** Checkboxes above
+the map/line view, all on by default. "Other trains" off hides
+all other-train markers (map + line); the tracked train and
+its route stay. "Branches" (Train view only, Map and Line
+both; hidden in Station view, whose graph is branches) off
+hides partial-share branch lines/labels/stations at every
+zoom, and partial trains currently on the diverging stretch
+(their triangle would float with no line); partial trains on
+the shared stretch stay on the main line, same-route and
+tracked trains always stay, the "Other trains nearby" list is
+unchanged and still selectable, and the "Showing X of Y" hint
+counts only what is drawn ("— branches off"). Branch data
+stays loaded, so switching back on is instant. "Other
 stations" off hides other trains' branch stations, station
 labels and (in Station view) non-hub graph nodes; the tracked
 train's own stops ALWAYS stay — they are the route — at every
@@ -264,9 +273,10 @@ zoom tier too (small circles zoomed out, labels LOD-filtered;
 6 Dec 2026). The tracked triangle likewise always draws,
 above line/stops/others, falling back to a timetable/next-stop
 position if the payload position is missing or null. Toggling
-either re-draws from the data already loaded — no need to
-re-track — and both are encoded in the URL hash
-(`others=on|off`, `stations=on|off`) and restored on load.
+any re-draws from the data already loaded — no need to
+re-track — and all are encoded in the URL hash
+(`others=on|off`, `branches=on|off`, `stations=on|off`;
+old links without `branches=` default on) and restored on load.
 The toggles win over zoom at every level — for other
 trains/stations and labels, never for the tracked train or
 its own stops.
@@ -358,7 +368,14 @@ caches), so partial corridor trains sharing ≥2 stops
 (Roma→Napoli, Firenze→Bologna) and same-route trains further
 down the route appear, spread by route quarter in selection and
 in client LOD capping; every triangle is selectable. Short
-routes keep the previous local sampling. `GET /api/station-dots`
+routes keep the previous local sampling. The board wait is
+capped so routing always keeps its budget share, sampling
+failure falls back to waiting on the local segment boards
+(previous behaviour), an empty/thin routing result retries
+unattempted/pool candidates on an extended budget, and an
+empty nearby result is never SWR-cached (nor replaces a
+non-empty stale entry) — 8419 briefly returned others=0 live
+when 7 slow boards starved the routing wave. `GET /api/station-dots`
 ships seeded/cached stations (~280, ~6KB gzipped, long HTTP
 cache) with importance tiers (1 major interchange, 2
 centrale/Hbf/airport, 3 rest); the map draws dots in the
@@ -510,8 +527,8 @@ Venezia S. Lucia's details open. The hash encodes:
 `pane` (live/service/history/it/be/de/track), the Track tab's
 `country`, `serviceId`, `view` (map/line), `station` (selected
 station key) and `preview` (service ID of a train whose details
-panel is open), `others` (on/off) and `stations` (on/off) for the
-two toggles, and the board tabs' `station` (e.g.
+panel is open), `others`, `branches` and `stations` (on/off) for the
+toggles, and the board tabs' `station` (e.g.
 `#pane=live&station=HRH`, `#pane=it&station=S01700`). The hash is
 updated with `history.replaceState` on every selection — pane
 switch, tracking a train, view switch, station/train selection,
