@@ -531,7 +531,8 @@ class ItalyProvider:
 
     def get_board(self, station: str, kind: str = "departure",
                   rows: int = 10, to: str | None = None,
-                  when: datetime | None = None) -> dict:
+                  when: datetime | None = None,
+                  recent_cap: int | None = None) -> dict:
         """Board as of ``when`` (default now): a few recent services
         plus upcoming ones, across midnight.
 
@@ -558,6 +559,16 @@ class ItalyProvider:
         up to ``rows`` upcoming plus up to 5 recent, so recent
         trains never crowd out upcoming ones. ``when`` is a
         replay/nearby anchor: the same merge, centred on it.
+
+        ``recent_cap`` widens the recent side for train-number
+        search (James: 3400 departed Trieste 08:58, searched
+        09:26, "No train 3400" — the default board's recent
+        slice/cap missed it). A wider cap also tries recent
+        slices at several past offsets, merged: the upstream's
+        past-offset tolerance is verified at 13/27 minutes and
+        dead at ~2h, so whichever offsets it tolerates
+        contribute, and dead ones return [] harmlessly. Slices
+        are cached/coalesced, so the extra calls are shared.
         """
         station = station.strip().upper()
         anchor = when or datetime.now(self.tz)
@@ -570,14 +581,17 @@ class ItalyProvider:
         # this is the board.
         pairs = self._parse_slice(
             self._fetch_slice(station, kind, anchor), station, kind, to)
-        # Recent slice: best-effort, small past offset only.
-        try:
-            pairs = pairs + self._parse_slice(
-                self._fetch_slice(station, kind,
-                                  anchor - timedelta(minutes=30)),
-                station, kind, to)
-        except Exception:  # noqa: BLE001 — recent trains are a bonus
-            pass
+        # Recent slice(s): best-effort, small past offsets only.
+        cap = 5 if recent_cap is None else max(0, recent_cap)
+        offsets = (30,) if cap <= 5 else (15, 30, 55)
+        for minutes in offsets:
+            try:
+                pairs = pairs + self._parse_slice(
+                    self._fetch_slice(station, kind,
+                                      anchor - timedelta(minutes=minutes)),
+                    station, kind, to)
+            except Exception:  # noqa: BLE001 — recent trains are a bonus
+                pass
         upcoming = [p for p in pairs if p[0] >= anchor]
         anchor_is_current = anchor >= datetime.now(self.tz) - timedelta(minutes=30)
         if len(upcoming) < rows and (pairs or anchor_is_current):
@@ -602,9 +616,9 @@ class ItalyProvider:
                 recent.append(svc)
             elif len(upcoming_services) < rows:
                 upcoming_services.append(svc)
-        services = recent[-5:] + upcoming_services
-        # recent[-5:] is in time order and all before the anchor,
-        # upcoming after it: the merge is already sorted.
+        services = (recent[-cap:] if cap else []) + upcoming_services
+        # The recent tail is in time order and all before the
+        # anchor, upcoming after it: the merge is already sorted.
         station_name = next((s["stationName"] for s in IT_FALLBACK
                              if s["stationId"] == station), station)
         return _board(source=self.source, country=self.country,
@@ -757,7 +771,12 @@ class BelgiumProvider:
 
     def get_board(self, station: str, kind: str = "departure",
                   rows: int = 10, to: str | None = None,
-                  when: datetime | None = None) -> dict:
+                  when: datetime | None = None,
+                  recent_cap: int | None = None) -> dict:
+        # ``recent_cap`` is accepted for a uniform provider
+        # signature: the liveboard list already starts with
+        # just-departed trains, so widening ``rows`` (which
+        # train-number search does) is the lever here.
         # iRail liveboard accepts date/time and serves the board as
         # of that moment — verified live 6 Dec 2026: tonight 22:00
         # returned tonight's departures. A PAST moment returns an
@@ -1032,9 +1051,11 @@ class GermanyProvider:
 
     def get_board(self, station: str, kind: str = "departure",
                   rows: int = 10, to: str | None = None,
-                  when: datetime | None = None) -> dict:
-        # ``when`` is accepted for a uniform provider signature and
-        # ignored: db.transport.rest has no historical boards.
+                  when: datetime | None = None,
+                  recent_cap: int | None = None) -> dict:
+        # ``when``/``recent_cap`` are accepted for a uniform
+        # provider signature and ignored: db.transport.rest has
+        # no historical boards; widening ``rows`` widens the list.
         station = station.strip()
         raw = self._board_list(station, kind, rows)
         services = []

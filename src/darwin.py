@@ -258,8 +258,12 @@ def _service_from_darwin(svc: dict, kind: str = "departure") -> dict:
 
 
 def live_board(station: str, to: str | None = None, rows: int = 10,
-               kind: str = "departure") -> dict:
-    """Live Darwin board. kind: 'departure' or 'arrival'."""
+               kind: str = "departure",
+               recent_cap: int | None = None) -> dict:
+    """Live Darwin board. kind: 'departure' or 'arrival'.
+    ``recent_cap`` is accepted for a uniform signature and
+    ignored until the live parser has seen a real response;
+    widening ``rows`` widens the board."""
     station = station.upper()
     endpoint = "GetArrivalBoard" if kind == "arrival" else "GetDepartureBoard"
     params: dict = {"numRows": rows}
@@ -376,12 +380,15 @@ def _demo_number(service_id: str) -> str:
 
 
 def demo_board(station: str, to: str | None = None, rows: int = 10,
-               kind: str = "departure", now: datetime | None = None) -> dict:
+               kind: str = "departure", now: datetime | None = None,
+               recent_cap: int | None = None) -> dict:
     """Deterministic plausible demo board for any CRS.
 
     Services every ~30 minutes from the next half hour, a mix of
     on-time, a few minutes late, and one cancelled per board.
     Deterministic per station + hour, so repeated loads agree.
+    ``recent_cap`` (train-number search) prepends the half-hour
+    slots that have just gone, within the last two hours.
     """
     station = station.upper()
     now = now or datetime.now()
@@ -392,8 +399,17 @@ def demo_board(station: str, to: str | None = None, rows: int = 10,
     # Next half-hour slot.
     start = (now.replace(second=0, microsecond=0)
              + timedelta(minutes=30 - (now.minute % 30)))
+    # Slot indices: upcoming 0..rows-1, plus recent slots at
+    # negative indices when asked (number search). The service
+    # id carries the slot time, so identity stays deterministic.
+    first_i = 0
+    if recent_cap:
+        while (first_i > -recent_cap
+               and start + timedelta(minutes=30 * (first_i - 1))
+               >= now - timedelta(hours=2)):
+            first_i -= 1
     services = []
-    for i in range(rows):
+    for i in range(first_i, rows):
         dep = start + timedelta(minutes=30 * i)
         svc_id = f"DEMO-{station}-{dep.strftime('%H%M')}-{i}"
         name, crs, operator = routes[_demo_route_index(svc_id, len(routes))]
@@ -534,14 +550,17 @@ def search_stations(query: str) -> list[dict]:
 
 
 def get_board(station: str, to: str | None = None, rows: int = 10,
-              kind: str = "departure", when: datetime | None = None) -> dict:
+              kind: str = "departure", when: datetime | None = None,
+              recent_cap: int | None = None) -> dict:
     """Board from Darwin when configured, demo otherwise. ``when``
     anchors the demo board (replay); live Darwin has no historical
     boards, so a replay request for live data is refused by the
     caller instead of silently returning a current board."""
     if darwin_configured():
-        return live_board(station, to=to, rows=rows, kind=kind)
-    return demo_board(station, to=to, rows=rows, kind=kind, now=when)
+        return live_board(station, to=to, rows=rows, kind=kind,
+                          recent_cap=recent_cap)
+    return demo_board(station, to=to, rows=rows, kind=kind, now=when,
+                      recent_cap=recent_cap)
 
 
 def get_service_details(service_id: str, when: datetime | None = None) -> dict:
