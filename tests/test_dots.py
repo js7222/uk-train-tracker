@@ -64,6 +64,32 @@ class TestStationDots(unittest.TestCase):
             geo.geocode_station("Gallipoli", "it"),
             (40.0575, 17.98806))
 
+    def test_messina_strait_dots_carry_codes(self):
+        # Reggio/Villa/Messina map hang (6 Dec 2026): dots had
+        # no code and board names are abbreviated, so hub
+        # coords never resolved and the placeholder looped.
+        by_code = {d["code"]: d for d in self.dots if d["code"]}
+        for code, lat, lon in [
+                ("S11781", 38.10381, 15.63594),
+                ("S11774", 38.2166, 15.6344),
+                ("S12301", 38.18489, 15.56136)]:
+            self.assertIn(code, by_code)
+            self.assertAlmostEqual(by_code[code]["lat"], lat,
+                                   places=3)
+            self.assertAlmostEqual(by_code[code]["lon"], lon,
+                                   places=3)
+            self.assertEqual(
+                geo.geocode_station("", "it", code=code,
+                                    network=False),
+                (lat, lon))
+
+    def test_geocode_local_only_never_networks(self):
+        # Route builds geocode local-first with a network
+        # budget (IC 1962 timeout): network=False must return
+        # None for an unknown place, instantly, no Nominatim.
+        self.assertIsNone(geo.geocode_station(
+            "Nowhere Cle", "it", network=False))
+
     def test_roma_viewport_has_neighbours(self):
         # Central Italy around Roma must show more than Ancona.
         near = [d for d in self.dots

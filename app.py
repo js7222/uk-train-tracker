@@ -5644,7 +5644,7 @@ function fetchStationRouteChunk(country, serviceIds, atParam) {
   return coalescedFetch(key, async () => {
     const r = await api('/api/station-routes?country=' + country
       + '&ids=' + serviceIds.map(encodeURIComponent).join(',')
-      + (atParam || ''), 10000);
+      + (atParam || ''), 8000);
     const routes = (r && r.routes) || {};
     Object.values(routes).forEach(route => {
       if (!route || !route.stations) return;
@@ -5786,6 +5786,43 @@ function spineStations(country, hubStation, endStation, inbound) {
   const out = [hubStation].concat(wps, [endStation]);
   return inbound ? out.slice().reverse() : out;
 }
+
+// Board names are abbreviated (REGGIO CAL CLE, VILLA
+// S.GIOVANNI, TORINO P.NUOVA) while dots carry full names
+// (Reggio Calabria Centrale) and often no code. Exact-norm
+// matching failed for the whole Messina strait: hub coords
+// never resolved, spines never drew, and the map placeholder
+// looped (below). Expand the common ViaggiaTreno
+// abbreviations and match on any variant.
+function dotNameKeys(name) {
+  const toks = String(name || '').toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ').trim().split(' ').filter(Boolean);
+  const expand = t => ({cle: 'centrale', cal: 'calabria',
+    sta: 'santa', p: 'porta', smn: 'santa maria novella'}[t] || t);
+  const variants = [toks.join('')];
+  const exp = toks.map(expand);
+  variants.push(exp.join(''));
+  // "S." is San or Santa depending on the place: try both.
+  if (toks.includes('s')) {
+    variants.push(toks.map(t => t === 's' ? 'san' : expand(t)).join(''));
+    variants.push(toks.map(t => t === 's' ? 'santa' : expand(t)).join(''));
+  }
+  // Bare form without the centrale/termini suffix.
+  variants.push(exp.filter(t => t !== 'centrale'
+    && t !== 'termini' && t !== 'central').join(''));
+  return [...new Set(variants.filter(Boolean))];
+}
+function findDotForPlace(dots, country, name, code) {
+  const list = (dots || []).filter(d => !country
+    || d.country === country);
+  if (code) {
+    const byCode = list.find(d => d.code && d.code === code);
+    if (byCode) return byCode;
+  }
+  const keys = new Set(dotNameKeys(name));
+  return list.find(d => dotNameKeys(d.name)
+    .some(k => keys.has(k))) || null;
+}
 function boardSpineLines(country, key, name, depsBoard, arrsBoard) {
   if (!stationDotsData || !stationDotsData.length) return [];
   const norm = v => String(v || '').toLowerCase()
@@ -5793,16 +5830,17 @@ function boardSpineLines(country, key, name, depsBoard, arrsBoard) {
   const byNorm = new Map();
   stationDotsData.forEach(d => {
     if (d.country !== country) return;
-    if (!byNorm.has(norm(d.name))) byNorm.set(norm(d.name), d);
-    // "Pescara" board vs "Pescara Centrale" dot and vice versa.
-    const bare = norm(d.name.replace(/\s+(centrale|central|hbf)$/i, ''));
-    if (!byNorm.has(bare)) byNorm.set(bare, d);
+    dotNameKeys(d.name).forEach(k => {
+      if (!byNorm.has(k)) byNorm.set(k, d);
+    });
   });
-  const find = n => byNorm.get(norm(n))
-    || byNorm.get(norm(String(n || '')
-      .replace(/\s+(centrale|central|hbf)$/i, ''))) || null;
-  const hubDot = stationDotsData.find(d => d.country === country
-    && d.code && d.code === key) || find(name);
+  const find = n => {
+    for (const k of dotNameKeys(n)) {
+      if (byNorm.has(k)) return byNorm.get(k);
+    }
+    return null;
+  };
+  const hubDot = findDotForPlace(stationDotsData, country, name, key);
   const hubPt = (trackSelected && trackSelected.key === key
       && validLatLon([trackSelected.lat, trackSelected.lon]))
     ? {lat: trackSelected.lat, lon: trackSelected.lon}
@@ -5875,11 +5913,8 @@ function boardSpineTrainRoute(country, key, hubName, train,
     // Endpoint beyond the top-8 spines (or spines not drawn):
     // resolve hub + endpoint straight from the dots dataset so
     // the train still draws; the graph adds its corridor edge.
-    const dots = (stationDotsData || [])
-      .filter(d => d.country === country);
-    const findDot = (name, code) => dots.find(d =>
-      (code && d.code === code) || norm(d.name) === norm(name)
-      || bare(d.name) === bare(name)) || null;
+    const findDot = (name, code) => findDotForPlace(
+      stationDotsData, country, name, code);
     const hubDot = findDot(hubName, key);
     const endDot = findDot(place, '');
     const selPt = trackSelected && trackSelected.key === key
@@ -6337,7 +6372,7 @@ async function computeStationLinesInner(country, key, name, depsBoard,
   }).catch(() => {});
   updateStatus();
   const statusTimer = setInterval(updateStatus, 500);
-  const fetchWave = async wave => {
+  const fetchWave = async (wave, deadlineMs) => {
     const missing = wantedList.filter(w => w.wave === wave
       && !routeByKey.has(serviceKey(w.serviceId)));
     const chunks = [];
@@ -6350,6 +6385,11 @@ async function computeStationLinesInner(country, key, name, depsBoard,
     const worker = async () => {
       while (next < chunks.length) {
         if (!prefetch && seq !== stationLinesSeq) return;
+        // Hard deadline: slow long-distance chunks (Sicily
+        // crossings) must not hold "Drawing routes" for
+        // minutes; spines already drew, missing trains stay
+        // spine-placed and enrich on the next compute.
+        if (deadlineMs && Date.now() > deadlineMs) return;
         const chunk = chunks[next++];
         try {
           const routes = await fetchStationRouteChunk(
@@ -6375,14 +6415,14 @@ async function computeStationLinesInner(country, key, name, depsBoard,
     await Promise.all([worker(), worker(), worker()]);
   };
   try {
-    await fetchWave(1);
+    await fetchWave(1, startedAt + 14000);
     if (!prefetch && seq !== stationLinesSeq) return;
     applyPartial(false, true);
     updateStatus();
     // Wave 2 behind: zoom-in superset, silent. If the user zooms
     // in first, the tier graph simply has fewer trains until it
     // lands and redraws.
-    await fetchWave(2);
+    await fetchWave(2, startedAt + 22000);
   } finally {
     clearInterval(statusTimer);
   }
@@ -7053,12 +7093,9 @@ function hubCoordsForSelected() {
     return [trackSelected.lat, trackSelected.lon];
   }
   if (stationDotsData) {
-    const norm = v => String(v || '').toLowerCase()
-      .replace(/[^a-z0-9]/g, '');
-    const hit = stationDotsData.find(d =>
-      d.country === trackSelected.country
-      && ((d.code && d.code === trackSelected.key)
-        || norm(d.name) === norm(trackSelected.name)));
+    const hit = findDotForPlace(stationDotsData,
+      trackSelected.country, trackSelected.name,
+      trackSelected.key);
     if (hit) return [hit.lat, hit.lon];
   }
   return null;
@@ -7139,14 +7176,27 @@ function renderStationPlaceholder() {
     // Coords not known yet: load dots (18KB, session-cached)
     // and re-render centred as soon as they land; tiles are
     // already loading meanwhile, status line explains.
-    loadStationDots().then(() => {
-      if (trackMode === 'station' && trackSelected
-          && !(stationLines && stationLines.hub
-            && stationLines.hub.key === trackSelected.key)) {
-        window._stationPlaceholderKey = null;
-        renderStationPlaceholder();
-      }
-    });
+    // ONE retry per station, and never when dots are already
+    // loaded: loadStationDots() then resolves instantly, so
+    // re-rendering here looped in microtasks forever and froze
+    // the page (Reggio CAL CLE / Villa S.Giovanni map hang,
+    // 6 Dec 2026). Unknown hub stays on the placeholder view;
+    // board spines/routes centre it when they land.
+    const dotsLoaded = !!(stationDotsData
+      && stationDotsData.length);
+    if (!dotsLoaded
+        && window._stationPlaceholderDotsKey !== key) {
+      window._stationPlaceholderDotsKey = key;
+      loadStationDots().then(() => {
+        if (trackMode === 'station' && trackSelected
+            && !(stationLines && stationLines.hub
+              && stationLines.hub.key === trackSelected.key)
+            && hubCoordsForSelected()) {
+          window._stationPlaceholderKey = null;
+          renderStationPlaceholder();
+        }
+      });
+    }
     return;
   }
   mapZoomFocus = hubPt;
@@ -7452,7 +7502,17 @@ function renderOtherStationDots() {
   otherStationLayer.clearLayers();
   if (!showStations || trackView !== 'map') return;
   if (!stationDotsData) {
-    loadStationDots().then(() => renderOtherStationDots());
+    // Bounded retry: a failed dots fetch leaves stationDotsData
+    // null, and re-rendering on resolve would refetch in a loop.
+    const nowMs = Date.now();
+    if (nowMs - (window._dotsRetryAt || 0) > 30000) {
+      window._dotsRetryAt = nowMs;
+      loadStationDots().then(() => {
+        if (stationDotsData && stationDotsData.length) {
+          renderOtherStationDots();
+        }
+      });
+    }
     return;
   }
   let bounds;

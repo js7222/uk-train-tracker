@@ -141,6 +141,7 @@ SEED_BY_NAME: dict[str, dict[str, tuple[float, float]]] = {
         "villa san giovanni": (38.2166, 15.6344),
         "messina marittima": (38.18778, 15.56361),
         "messina centrale": (38.18489, 15.56136),
+        "reggio calabria centrale": (38.10381, 15.63594),
         "ladispoli cerveteri": (41.951, 12.074),
         "ancona": (43.606, 13.497),
     },
@@ -219,6 +220,13 @@ SEED_BY_CODE: dict[str, tuple[float, float]] = {
     "SSD": (51.885, 0.259), "LTN": (51.874, -0.376),
     # Italy
     "S01700": (45.486, 9.205), "S08409": (41.901, 12.501),
+    # Messina strait (Reggio/Villa/Messina station map hang,
+    # 6 Dec 2026: dots carried no code and board names are
+    # abbreviated REGGIO CAL CLE / VILLA S.GIOVANNI, so hub
+    # coords never resolved). Coords as seeded by name above /
+    # station_coords cache.
+    "S11781": (38.10381, 15.63594), "S11774": (38.2166, 15.6344),
+    "S12301": (38.18489, 15.56136),
     # Germany
     "8011160": (52.525, 13.369), "8000261": (48.140, 11.559),
     "8002549": (53.553, 10.006), "8000105": (50.107, 8.663),
@@ -308,7 +316,8 @@ def _nominatim(name: str, country_code: str) -> tuple[float, float] | None:
 
 
 def geocode_station(name: str, country_code: str,
-                    code: str | None = None) -> tuple[float, float] | None:
+                    code: str | None = None,
+                    network: bool = True) -> tuple[float, float] | None:
     """Return (lat, lon) for a station, or None if it cannot be placed.
 
     Lookup order: seed by code, seed by normalised name, disk cache,
@@ -337,7 +346,11 @@ def geocode_station(name: str, country_code: str,
             return (float(cached[0]), float(cached[1]))
         except (TypeError, ValueError):
             pass
-    if not norm:
+    if not norm or not network:
+        # Local-only lookup (seed/cache): route builds use this
+        # first so a long route never serialises through
+        # Nominatim at 1 req/s (IC 1962 Reggio->Palermo timed
+        # out at 25s geocoding Sicily stops, 6 Dec 2026).
         return None
     found = _nominatim(name, country)
     if found:

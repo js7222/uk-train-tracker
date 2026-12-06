@@ -932,6 +932,13 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
     points = details.get("calling_points") or []
     stations: list[dict] = []
     unmapped = 0
+    # Geocode budget: local seed/cache first for every stop.
+    # Network (Nominatim, 1 req/s serial) only for a bounded
+    # few stops / seconds — a long Sicily route (IC 1962)
+    # otherwise serialises past the client's 25s timeout.
+    # Unmapped stops stay in the stops list, honestly unmapped.
+    _geo_deadline = time.monotonic() + 4.0
+    _geo_network_left = 4
     for point in points:
         lat = point.get("lat")
         lon = point.get("lon")
@@ -939,7 +946,14 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
             found = geocode_station(
                 point.get("name") or "",
                 _point_country(point, country),
-                code=point.get("crs") or None)
+                code=point.get("crs") or None, network=False)
+            if not found and _geo_network_left > 0 \
+                    and time.monotonic() < _geo_deadline:
+                _geo_network_left -= 1
+                found = geocode_station(
+                    point.get("name") or "",
+                    _point_country(point, country),
+                    code=point.get("crs") or None)
             if found:
                 lat, lon = found
         mapped = (isinstance(lat, (int, float))
