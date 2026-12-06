@@ -937,6 +937,37 @@ class SpainProvider:
             svc["destination_crs"] = other_crs
         return svc
 
+    def search_train(self, number: str) -> list[dict]:
+        """Direct number lookup in loaded GTFS trips — no station
+        board. Cold feed: kick the load, return empty."""
+        bare = str(number or "").split()[-1].lstrip("0") or "0"
+        self._ensure_loading()
+        with self._lock:
+            feeds = [self._feeds[n] for n in ("ld", "cer")
+                     if n in self._feeds]
+        out = []
+        for feed in feeds:
+            for trip in feed.trips.values():
+                if str(trip.number).lstrip("0") != bare or not trip.stops:
+                    continue
+                origin = feed.stops.get(trip.stops[0][0],
+                                        (trip.stops[0][0],))[0]
+                dest = feed.stops.get(trip.stops[-1][0],
+                                      (trip.stops[-1][0],))[0]
+                dep = trip.stops[0][2]
+                out.append({
+                    "service_id": f"ES:{trip.trip_id}",
+                    "uid": f"{trip.product} {trip.number}".strip(),
+                    "country": "es", "operator": "Renfe",
+                    "origin": origin, "destination": dest,
+                    "scheduled": f"{dep // 3600 % 24:02d}:"
+                                 f"{dep % 3600 // 60:02d}",
+                    "delay_minutes": None, "cancelled": False,
+                })
+                if len(out) >= 6:
+                    return out
+        return out
+
     # -- details -----------------------------------------------------
 
     def get_service_details(self, service_id: str,

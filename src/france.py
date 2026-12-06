@@ -1115,6 +1115,40 @@ class FranceProvider:
 
     # -- details -----------------------------------------------------
 
+    def search_train(self, number: str) -> list[dict]:
+        """Direct number lookup in the loaded GTFS instances —
+        no station board. Cold feed: kick the load and return
+        empty rather than block the search box."""
+        bare = str(number or "").split()[-1].lstrip("0") or "0"
+        today = self._today()
+        self._ensure_loading(today)
+        with self._cond:
+            feed = self._feeds.get(today)
+        if feed is None:
+            return []
+        out = []
+        for day in (today, today - timedelta(days=1),
+                    today + timedelta(days=1)):
+            inst = feed.instances.get((bare, day)) or \
+                feed.instances.get((bare.zfill(4), day))
+            if inst is None:
+                continue
+            decoded = feed.decoded_stops(inst)
+            if not decoded:
+                continue
+            origin = feed.areas.get(decoded[0][0], (decoded[0][0],))[0]
+            dest = feed.areas.get(decoded[-1][0], (decoded[-1][0],))[0]
+            dep_ts = inst.base + decoded[0][2]
+            out.append({
+                "service_id": inst.service_id, "uid": inst.uid,
+                "country": "fr", "operator": inst.operator,
+                "origin": origin, "destination": dest,
+                "scheduled": datetime.fromtimestamp(
+                    dep_ts, TZ).strftime("%H:%M"),
+                "delay_minutes": None, "cancelled": False,
+            })
+        return out
+
     def get_service_details(self, service_id: str,
                             when: datetime | None = None) -> dict:
         """FR:{number}:{yyyymmdd} -> full calling points. ``when``

@@ -79,11 +79,11 @@ MAX_REVERSE_OTHERS = 4
 # keep waiting to the hard budget; abandoned calls still finish
 # into the route cache for the next build.
 NEARBY_CANDIDATES_TO_ROUTE = 14
-NEARBY_ROUTE_WORKERS = 10
-NEARBY_BOARD_WORKERS = 4
+NEARBY_ROUTE_WORKERS = 12
+NEARBY_BOARD_WORKERS = 7
 # Soft deadline for a cold build: with >=6 eligible others in
 # both directions by then, return rather than wait for stragglers.
-NEARBY_SOFT_DEADLINE_SECONDS = 9.5
+NEARBY_SOFT_DEADLINE_SECONDS = 6.0
 # Wall-clock budget for the whole /api/nearby fan-out (tracked route
 # plus boards plus routing each other train). Live, one slow upstream
 # (ViaggiaTreno from Render) used to blow the response past 100s,
@@ -91,7 +91,7 @@ NEARBY_SOFT_DEADLINE_SECONDS = 9.5
 # new upstream work once the budget is nearly spent and returns what
 # it has. The client loads nearby in the background anyway, so a
 # short list beats a timed-out one.
-NEARBY_BUDGET_SECONDS = 20.0
+NEARBY_BUDGET_SECONDS = 9.5
 # Stop starting new upstream work with less than this left.
 NEARBY_MIN_REMAINING = 3.0
 # ... and routing one more train needs a little more headroom, since
@@ -176,12 +176,55 @@ def cached_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     # either end of a busy corridor. Thin is returned once,
     # next call retries; a degraded background refresh keeps
     # the fuller stale entry instead of replacing it.
+    # Fast-first: the synchronous build is hard-capped ~10s and
+    # may return a partial (board-filled) list; a background
+    # build with a longer budget then enriches the cache with
+    # fully routed summaries, and the client revalidates.
+    def fetch():
+        result = build_nearby(country, service_id, at=at)
+        if result.get("partial") or len(result.get("others") or []) < 4:
+            _enrich_nearby_bg(key, country, service_id, at,
+                              len(result.get("others") or []))
+        return result
+
     return _response_cache.get_or_fetch(
-        key, NEARBY_CACHE_TTL_SECONDS,
-        lambda: build_nearby(country, service_id, at=at),
+        key, NEARBY_CACHE_TTL_SECONDS, fetch,
         stale_ttl=900.0,
         should_cache=lambda v: bool(v.get("note")
-                                    or len(v.get("others") or []) >= 4))
+                                    or (not v.get("partial")
+                                        and len(v.get("others") or []) >= 4)))
+
+
+_nearby_enriching: set = set()
+_nearby_enrich_lock = threading.Lock()
+
+
+def _enrich_nearby_bg(key, country, service_id, at, have: int) -> None:
+    with _nearby_enrich_lock:
+        if key in _nearby_enriching:
+            return
+        _nearby_enriching.add(key)
+
+    def run():
+        try:
+            result = build_nearby(country, service_id, at=at,
+                                  budget_cap=25.0)
+            others = result.get("others") or []
+            if len(others) >= 4 and not result.get("partial"):
+                _response_cache.put(key, NEARBY_CACHE_TTL_SECONDS,
+                                    result, stale_ttl=900.0)
+            elif len(others) > have:
+                # Fuller partial still beats thin; client
+                # revalidation will pick it up, next build retries.
+                _response_cache.put(key, 20.0, result, stale_ttl=120.0)
+        except Exception:  # noqa: BLE001 — enrichment is best-effort
+            pass
+        finally:
+            with _nearby_enrich_lock:
+                _nearby_enriching.discard(key)
+
+    threading.Thread(target=run, daemon=True,
+                     name="nearby-enrich").start()
 
 
 # ------------------------------------------------- station graph batch
@@ -1307,7 +1350,8 @@ def _classify_other(tracked: dict, other: dict, hint_direction: str,
     }
 
 
-def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
+def build_nearby(country: str, service_id: str, at: int | None = None,
+                 budget_cap: float = 10.5) -> dict:
     """The tracked train's full route plus up to ``MAX_OTHERS`` other
     trains, for the Track map. ``at`` is a unix-seconds anchor —
     the replay clock, or in live mode the tracked train's
@@ -1365,7 +1409,8 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     # Mutable: the empty-result fallback below may extend it
     # (still inside the client's 45s abort) rather than return
     # others=0 when corridor trains exist.
-    budget_seconds = NEARBY_BUDGET_SECONDS
+    budget_seconds = min(NEARBY_BUDGET_SECONDS, budget_cap) \
+        if budget_cap <= 10.5 else budget_cap
 
     # Through the route cache: the page fetches the tracked route
     # and each other train's route (branches) separately, and
@@ -1401,7 +1446,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                     stations[idx].get("code")
                     or (stations[idx].get("country") or country) == "be"):
                 dep_indices.append(idx)
-            if len(dep_indices) >= 3:
+            if len(dep_indices) >= 2:
                 break
         if segment_idx not in dep_indices and dep_indices:
             segment_idx = dep_indices[0]
@@ -1474,7 +1519,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                     if board and board.get("services"):
                         boards.append((idx, kind, board))
 
-            board_wait = max(0.1, min(_budget_left() - 8.0, 9.0))
+            board_wait = max(0.1, min(_budget_left() - 4.5, 3.5))
             done, pending = wait(futures, timeout=board_wait)
             _collect(done)
             if not boards and pending:
@@ -1483,13 +1528,13 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                 # boards, with an extended budget that still
                 # reserves routing time. Sampling failure must
                 # never empty the list.
-                budget_seconds = min(budget_seconds + 12.0, 32.0)
+                budget_seconds = min(budget_seconds + 1.0, budget_cap)
                 local_pending = [f for f in pending
                                  if futures[f][0] not in sample_indices]
                 if local_pending:
                     done, _pending = wait(
                         local_pending,
-                        timeout=max(0.1, min(_budget_left() - 8.0, 10.0)))
+                        timeout=max(0.1, min(_budget_left() - 4.0, 2.5)))
                     _collect(done)
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
@@ -1504,7 +1549,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
         missing_specs = [spec for spec in board_specs
                          if spec not in got_specs]
         if missing_specs:
-            budget_seconds = min(budget_seconds + 10.0, 32.0)
+            budget_seconds = min(budget_seconds + 1.0, budget_cap)
             executor = ThreadPoolExecutor(
                 max_workers=NEARBY_BOARD_WORKERS)
             try:
@@ -1513,7 +1558,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                     when): (idx, kind) for idx, kind in missing_specs}
                 done, _pending = wait(
                     futures,
-                    timeout=max(0.1, min(_budget_left() - 8.0, 10.0)))
+                    timeout=max(0.1, min(_budget_left() - 4.0, 2.5)))
                 for fut in done:
                     idx, kind = futures[fut]
                     try:
@@ -1595,7 +1640,9 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                 cand = {"svc": svc, "key": key, "hint": hint,
                         "country": svc_country,
                         "hint_direction": hint_direction,
-                        "board_idx": board_idx, "board_ts": board_ts}
+                        "board_idx": board_idx, "board_ts": board_ts,
+                        "endpoint_idx": endpoint_idx, "delta": delta,
+                        "kind": kind}
                 existing = candidates.get(key)
                 if existing is None or hint > existing["hint"]:
                     candidates[key] = cand
@@ -1773,7 +1820,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
             # or route builds queued behind the global build
             # cap), not because no corridor trains exist: extend
             # rather than return a near-empty list.
-            budget_seconds = min(budget_seconds + 12.0, 32.0)
+            budget_seconds = min(budget_seconds + 1.0, budget_cap)
         if remaining and _budget_left() > 6 and (len(eligible) < 8 or missing):
             backups: list[dict] = []
             # "other" backups can classify as either direction, so
@@ -1798,18 +1845,18 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
         if len([r for r in routed
                 if r["shared_stations"] >= 1]) < 4 \
                 and (pool or remaining):
-            budget_seconds = min(32.0, max(
+            budget_seconds = min(budget_cap, max(
                 budget_seconds,
-                (time.monotonic() - started) + 14.0))
+                (time.monotonic() - started) + 3.0))
             unattempted = [c for c in pool + remaining
                            if c["key"] not in attempted_keys]
             if unattempted:
                 _route_wave(_interleave(unattempted[:14]))
             if len([r for r in routed
                     if r["shared_stations"] >= 1]) < 4 and pool:
-                budget_seconds = min(32.0, max(
+                budget_seconds = min(budget_cap, max(
                     budget_seconds,
-                    (time.monotonic() - started) + 10.0))
+                    (time.monotonic() - started) + 2.0))
                 _route_wave(pool[:14])
 
         # Selection: reserve reverse slots first, then fill by
@@ -1874,6 +1921,64 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                                  direction=r["direction"],
                                  shared_stations=r["shared_stations"])
                   for r in selected]
+        # Fast fill from board rows: routing every candidate is
+        # the slow part live (each is a full andamentoTreno call,
+        # 15s timeout, semaphore-queued) and is why 9584 returned
+        # others=1 after 53s. Candidates whose board station and
+        # endpoint both lie on the tracked route are corridor
+        # trains by construction — summarise them from the board
+        # row now (position at the board station), mark the
+        # result partial, and let background enrichment replace
+        # it with fully routed summaries.
+        partial = False
+        if len(others) < 8:
+            have = {_service_key(o.get("country") or country,
+                                  o["service_id"]) for o in others}
+            for cand in ranked:
+                if len(others) >= MAX_OTHERS:
+                    break
+                if cand["key"] in have or cand["delta"] is None \
+                        or cand["delta"] == 0:
+                    continue
+                st = stations[cand["board_idx"]]
+                if st.get("lat") is None or st.get("lon") is None:
+                    continue
+                svc = cand["svc"]
+                direction = "same" if cand["delta"] > 0 else "reverse"
+                termini = {cand["board_idx"], cand["endpoint_idx"]}
+                others.append({
+                    "service_id": svc["service_id"],
+                    "match": "same-route" if termini == {0, n - 1}
+                             else "nearby",
+                    "direction": direction,
+                    "shared_stations": min(abs(cand["delta"]) + 1, n),
+                    "label": svc.get("uid") or _route_label(
+                        cand["country"], svc["service_id"]),
+                    "country": cand["country"],
+                    "operator": svc.get("operator") or "",
+                    "origin": svc.get("origin") or st["name"],
+                    "destination": svc.get("destination") or st["name"],
+                    "scheduled": svc.get("scheduled") or "",
+                    "expected": svc.get("expected") or "",
+                    "delay_minutes": svc.get("delay_minutes"),
+                    "cancelled": False,
+                    "status": "not yet departed"
+                              if (cand["board_ts"] or 0) > anchor_ts + 120
+                              else "running",
+                    "position": {
+                        "lat": st["lat"], "lon": st["lon"],
+                        "source": "estimated", "between": None,
+                        "at_station": st["name"],
+                        "progress": round(
+                            cand["board_idx"] / max(1, n - 1), 4)},
+                    "next_stop": None,
+                    "stations_count": 0,
+                    "_board_fill": True,
+                })
+                have.add(cand["key"])
+                partial = True
+        if len(others) < 4:
+            partial = True
 
     result = {
         "tracked": tracked,
@@ -1881,11 +1986,13 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
         "generated_at": tracked["generated_at"],
     }
     if boards_ok and n:
-        result["total_others"] = len(
-            [r for r in routed if r["shared_stations"] >= 1]) \
-            if 'routed' in locals() else len(others)
+        result["total_others"] = max(
+            len(others),
+            len([r for r in routed if r["shared_stations"] >= 1])
+            if 'routed' in locals() else len(others))
         result["route_wide"] = bool(route_wide) \
             if 'route_wide' in locals() else False
+        result["partial"] = bool(partial) if 'partial' in locals() else False
     if board_note:
         result["note"] = board_note
     return result

@@ -445,6 +445,26 @@ def nearby_endpoint(country: str = Query("uk"),
         return JSONResponse({"error": str(exc)}, status_code=502)
 
 
+@app.get("/api/train-search")
+def train_search_endpoint(q: str = Query(..., min_length=1, max_length=24),
+                          country: str = Query(...)):
+    """Direct train-number lookup for ONE country — no station
+    board, no station search. The page fires these in parallel
+    per country and renders matches as they land, so "RJ 84"
+    with no station selected never checks a station (James,
+    6 Dec 2026). Providers without a direct lookup return []."""
+    country = (country or "").strip().lower()
+    if country not in ("it", "at", "be", "fr", "es"):
+        return {"country": country, "trains": []}
+    try:
+        provider = europe.get_provider(country)
+        search = getattr(provider, "search_train", None)
+        trains = search(q) if search else []
+    except Exception:  # noqa: BLE001 — one country failing is fine
+        trains = []
+    return {"country": country, "trains": trains[:10]}
+
+
 @app.get("/api/journey")
 def journey_endpoint(from_country: str = Query(...),
                      from_id: str = Query(..., min_length=1, max_length=64),
@@ -658,6 +678,7 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .other-station-dot{display:block;border-radius:50%;background:#e2e8f0;border:2px solid #64748b;box-sizing:border-box;cursor:pointer;margin:auto}
 .other-station-dot-tier1{background:#fff;border-color:#334155}
 .other-station-icon{display:flex;align-items:center;justify-content:center;background:transparent;border:none;cursor:pointer}
+html{scrollbar-gutter:stable}
 body{font-family:system-ui,sans-serif;max-width:900px;margin:2em auto;padding:0 1em}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 10px;text-align:left}
 th{background:#f0f0f0}
@@ -2764,14 +2785,17 @@ async function trackUnifiedSearch() {
     trackStationSearchResults = [];
     return;
   }
-  if (parsed.kind === 'train' && !parsed.stationQuery) {
-    const station = currentSearchStation();
-    if (!station) {
-      renderSearchMessage('Add a station, e.g. “' + parsed.number
-        + ' Venezia”, or pick a station first.');
-      return;
-    }
-    await searchTrainNumber(parsed.number, station, seq);
+  if (parsed.kind === 'train') {
+    // James, 6 Dec 2026: "The search box is for either trains
+    // or station. We don't filter one against the other. If
+    // the user types in a train ID then search for that train
+    // without filtering on station. If searching for the
+    // station, search for just that station." Train ID =>
+    // direct train lookup across countries ONLY: no station
+    // search, no station boards, no selected/retained station
+    // context, no fallback filtering — even if extra words
+    // were typed alongside the number.
+    await searchTrainDirect(parsed.number, seq);
     return;
   }
   // Clear words in the box from this instant until data lands.
@@ -2856,8 +2880,8 @@ async function trackUnifiedSearch() {
     } else {
       renderSearchMessage('No stations matching “' + parsed.stationQuery
         + '”. Try the start of the station name, e.g. “Treviso” '
-        + 'or “Venezia”, or a train number with its station, '
-        + 'e.g. “RJ 84 Venezia”.');
+        + 'or “Venezia”, or search a train number on its own, '
+        + 'e.g. “RJ 84”.');
     }
     return;
   }
@@ -2877,6 +2901,71 @@ function trackPickStation(country, name, code) {
   document.getElementById('trackSearchResults').innerHTML = '';
   noteSuccessfulSelection();
   showStationDetails(country, st);
+}
+// Direct train-number search: one /api/train-search call per
+// country in parallel, matches rendered as they land. No station
+// search, no station boards — the providers resolve the number
+// themselves (ViaggiaTreno cercaNumeroTreno, Scotty JourneyMatch,
+// iRail vehicle, SNCF/Renfe GTFS indexes).
+async function searchTrainDirect(number, seq) {
+  const box = document.getElementById('trackSearchResults');
+  const stale = () => seq != null && seq !== trackSearchSeq;
+  renderSearchMessage('Looking for train ' + number + '…');
+  const cat = number.split(' ').length > 1 ? number.split(' ')[0] : '';
+  const order = ['RJ', 'RJX', 'NJ', 'EN', 'EC'].includes(cat)
+    ? ['at', 'it', 'be', 'fr', 'es']
+    : cat === 'TGV' ? ['fr', 'at', 'it', 'be', 'es']
+    : ['AVE', 'AVLO', 'AVANT'].includes(cat)
+    ? ['es', 'fr', 'it', 'at', 'be']
+    : ['it', 'at', 'be', 'fr', 'es'];
+  const found = [];
+  const seen = new Set();
+  const render = () => {
+    if (stale() || !found.length) return;
+    box.innerHTML = '';
+    found.slice(0, 10).forEach(s => {
+      const el = document.createElement('div');
+      el.innerHTML = '<strong></strong> ';
+      el.querySelector('strong').textContent = s.uid || number;
+      const route = s.origin && s.destination
+        ? s.origin + ' → ' + s.destination
+        : s.destination ? '→ ' + s.destination
+        : s.origin ? 'from ' + s.origin : '';
+      el.appendChild(document.createTextNode(
+        (s.scheduled ? s.scheduled + ' ' : '') + route
+        + ' (' + (COUNTRY_NAMES[s.country] || s.country) + ')'
+        + (s.cancelled ? ' · Cancelled'
+           : s.delay_minutes != null
+             ? ' · ' + delayLabel(s.delay_minutes) : '')));
+      el.addEventListener('click', () => trackTrain(s.service_id, null,
+        hintFromBoardService(s, 'departure', s.origin || '')));
+      attachPrefetch(el, () => {
+        prefetchRoute(s.country, s.service_id, false);
+        prefetchNearby(s.country, s.service_id);
+      });
+      box.appendChild(el);
+    });
+  };
+  await Promise.all(order.map(country =>
+    api('/api/train-search?country=' + country
+        + '&q=' + encodeURIComponent(number), 7000)
+      .then(r => {
+        (r.trains || []).forEach(s => {
+          if (!s.service_id || seen.has(s.service_id)) return;
+          seen.add(s.service_id);
+          s.country = s.country || country;
+          // Exact category+number first, then arrival order.
+          if ((s.uid || '').toUpperCase() === number.toUpperCase()) {
+            found.unshift(s);
+          } else {
+            found.push(s);
+          }
+        });
+        render();
+      })
+      .catch(() => {})));
+  if (stale() || found.length) return;
+  renderSearchMessage('No train ' + number + ' found today.');
 }
 async function searchTrainNumber(number, station, seq) {
   const box = document.getElementById('trackSearchResults');
@@ -3075,9 +3164,7 @@ async function trackSearchTrain() {
   const parsed = parseTrackSearch(
     document.getElementById('trackSearchInput').value);
   if (parsed.kind === 'train') {
-    const station = currentSearchStation();
-    if (station) return searchTrainNumber(parsed.number, station,
-      ++trackSearchSeq);
+    return searchTrainDirect(parsed.number, ++trackSearchSeq);
   }
   return trackUnifiedSearch();
 }
@@ -4354,7 +4441,7 @@ async function loadNearby(myKey, force) {
     // list shows the trains around it, not this morning's.
     const atParam = nearbyAtParam();
     const data = await api('/api/nearby?country=' + trackCurrent.country
-      + '&serviceId=' + encodeURIComponent(trackCurrent.serviceId) + atParam, 35000,
+      + '&serviceId=' + encodeURIComponent(trackCurrent.serviceId) + atParam, 15000,
       c => { myCtrl = c; nearbyCtrl = c; });
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     if (seq !== nearbySeq) return;  // superseded by a newer nearby load
@@ -4376,6 +4463,17 @@ async function loadNearby(myKey, force) {
         data.tracked, 48);
     }
     applyNearby(others, data.note, myKey);
+    if (data.partial) {
+      // Server returned a fast partial list and is enriching
+      // behind the scenes — revalidate shortly for the full one.
+      setTimeout(() => {
+        if (trackCurrent
+            && trackCurrent.country + ':' + trackCurrent.serviceId === myKey
+            && nearbyInFlightKey !== myKey) {
+          loadNearby(myKey, true);
+        }
+      }, 6000);
+    }
   } catch (e) {
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     if (seq !== nearbySeq) return;
@@ -4946,8 +5044,36 @@ function fetchStationRouteChunk(country, serviceIds, atParam) {
     return routes;
   });
 }
-async function computeStationLines(country, key, name, depsBoard, arrsBoard,
-                                   opts) {
+// One graph compute per station+board at a time. The station
+// panel renders on departures landing, arrivals landing and
+// again at the end; each render used to start a fresh compute
+// (new seq, partial graph reset), so at a dense hub with slow
+// routes (Milano Centrale, 6 Dec 2026) the diagram kept
+// collapsing and regrowing — "the map and the line box just
+// jump, nothing renders properly". Same board signature while
+// in flight = same promise, no restart.
+const stationComputeInFlight = new Map();
+function computeStationLines(country, key, name, depsBoard, arrsBoard,
+                             opts) {
+  const sig = country + ':' + key + '@'
+    + (replay ? 'r' + Math.floor(replay.atMs / 60000) : 'live') + '|'
+    + ((depsBoard && depsBoard.services) || [])
+        .map(s => serviceKey(s.service_id)).join(',') + '|'
+    + ((arrsBoard && arrsBoard.services) || [])
+        .map(s => serviceKey(s.service_id)).join(',');
+  const flying = stationComputeInFlight.get(sig);
+  if (flying) return flying;
+  const p = computeStationLinesInner(country, key, name, depsBoard,
+    arrsBoard, opts).finally(() => {
+      if (stationComputeInFlight.get(sig) === p) {
+        stationComputeInFlight.delete(sig);
+      }
+    });
+  stationComputeInFlight.set(sig, p);
+  return p;
+}
+async function computeStationLinesInner(country, key, name, depsBoard,
+                                        arrsBoard, opts) {
   const prefetch = !!(opts && opts.prefetch);
   const depServices = (depsBoard && depsBoard.services) || [];
   const arrServices = (arrsBoard && arrsBoard.services) || [];
@@ -5024,7 +5150,7 @@ async function computeStationLines(country, key, name, depsBoard, arrsBoard,
   // this exact board, and fresh client route-cache entries. Those
   // draw in the first frame; only the missing ids are fetched.
   const routeByKey = new Map();
-  if (retainedCurrent) {
+  if (retained && retained.bucket === stationLinesBucket()) {
     (retained.lines.lines || []).forEach(l =>
       routeByKey.set(serviceKey(l.route.service_id), l.route));
     (retained.lines.trains || []).forEach(t =>
@@ -5070,10 +5196,20 @@ async function computeStationLines(country, key, name, depsBoard, arrsBoard,
     const obj = {hub: hub, lines: lines.filter(Boolean),
       trains: trains, graphCache: {}, complete: !!complete};
     obj.graph = stationGraphForTierOn(obj, LOD_DEFAULT_TIER).graph;
-    stationLinesByStation.delete(myKey);
-    stationLinesByStation.set(myKey,
-      {lines: obj, signature: signature,
-       bucket: stationLinesBucket(), complete: !!complete});
+    // Never let a partial recompute (board refresh changed the
+    // signature) replace a complete graph on screen or in the
+    // retained store with a smaller one: the old graph stays
+    // until the new one is at least as full. Collapsing and
+    // regrowing every refresh is the Milano jumping.
+    const prevRetained = stationLinesByStation.get(myKey);
+    const prevFuller = prevRetained && prevRetained.complete
+      && (prevRetained.lines.trains || []).length > trains.length;
+    if (complete || !prevFuller) {
+      stationLinesByStation.delete(myKey);
+      stationLinesByStation.set(myKey,
+        {lines: obj, signature: signature,
+         bucket: stationLinesBucket(), complete: !!complete});
+    }
     while (stationLinesByStation.size > 6) {
       stationLinesByStation.delete(
         stationLinesByStation.keys().next().value);
@@ -5100,21 +5236,33 @@ async function computeStationLines(country, key, name, depsBoard, arrsBoard,
       }
     }
     if (selectedHere()) {
-      stationLines = obj;
-      stationLinesKey = myKey;
+      const displayedFuller = stationLines && stationLines.complete
+        && stationLines.hub.key === key
+        && (stationLines.trains || []).length > trains.length;
+      if (complete || !displayedFuller) {
+        stationLines = obj;
+        stationLinesKey = myKey;
+      }
       if (complete) stationLinesSignature = signature;
+      // Coalesce progressive redraws: every chunk used to
+      // rebuild the whole diagram (layout recomputed, box
+      // resized) — at Milano that read as constant jumping.
+      // First frame immediate, then at most one redraw per
+      // 700ms, final frame immediate.
+      const nowMs = Date.now();
+      const sinceRender = nowMs - (window._stationPartialRenderAt || 0);
       if (!renderQueued) {
         renderQueued = true;
-        requestAnimationFrame(() => {
+        const delay = complete || !window._stationPartialRenderAt
+          ? 0 : Math.max(0, 700 - sinceRender);
+        setTimeout(() => requestAnimationFrame(() => {
           renderQueued = false;
-          // Render the LATEST partial, not this chunk's snapshot:
-          // identity-checking dropped every progressive frame
-          // when chunks landed faster than rAF fired.
+          window._stationPartialRenderAt = Date.now();
           if (selectedHere() && stationLines
               && stationLines.hub.key === key) {
             renderTrackView(null, false, []);
           }
-        });
+        }), delay);
       }
     }
     return obj;
@@ -7321,7 +7469,17 @@ function renderStationLinesLine() {
   const rowH = graph.leafSlots > 1
     ? Math.max(34, Math.min(58 * lodTierConfig(tier).scale,
         380 * lodTierConfig(tier).scale / (graph.leafSlots - 1))) : 0;
-  const height = Math.max(250, 116 + (graph.leafSlots - 1) * rowH);
+  let height = Math.max(250, 116 + (graph.leafSlots - 1) * rowH);
+  // Box height is monotonic for a given hub: progressive chunks
+  // growing/shrinking the diagram shoved the page around
+  // (Milano jumping). Floor resets when the hub changes.
+  const floorKey = hub.country + ':' + hub.key;
+  if (!window._stationLineFloor
+      || window._stationLineFloor.key !== floorKey) {
+    window._stationLineFloor = {key: floorKey, height: 0};
+  }
+  height = Math.max(height, window._stationLineFloor.height);
+  window._stationLineFloor.height = height;
   const pos = new Map();
   graph.nodes.forEach(n => {
     pos.set(n.id, {
@@ -8346,7 +8504,14 @@ refreshTimer = setInterval(() => {
   }
 }, 30000);
 let resizeTimer = null;
+let lastResizeWidth = window.innerWidth;
 window.addEventListener('resize', () => {
+  // Ignore scrollbar appear/disappear width wobble (<24px):
+  // diagram height growth toggled the page scrollbar, which
+  // resized the container, which re-rendered the diagram at a
+  // new height... Milano Centrale jumped in a loop (6 Dec 2026).
+  if (Math.abs(window.innerWidth - lastResizeWidth) < 24) return;
+  lastResizeWidth = window.innerWidth;
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
     if (trackView !== 'line') return;

@@ -446,6 +446,68 @@ class AustriaProvider:
             ("at-journey", jid), DETAILS_CACHE_TTL_SECONDS,
             lambda: self._mgate("JourneyDetails", {"jid": jid}))
 
+    def search_train(self, number: str) -> list[dict]:
+        """Direct train-number lookup via HAFAS JourneyMatch —
+        no station board. Input is the typed form ("RJ 84",
+        "NJ 40236"); results carry jid + product + first/last
+        stop, enough to build our AT service id."""
+        query = " ".join(str(number or "").strip().upper().split())
+        if not query:
+            return []
+        today = datetime.now(self.tz).strftime("%Y%m%d")
+        res = _cache.get_or_fetch(
+            ("at-train-search", query, today), 60.0,
+            lambda: self._mgate("JourneyMatch", {
+                "date": today, "input": query,
+                "jnyFltrL": [{"type": "PROD", "mode": "INC",
+                              "value": "63"}]}))
+        common = res.get("common") or {}
+        loc_l = common.get("locL") or []
+        prod_l = common.get("prodL") or []
+        _learn_names(loc_l)
+        loc_by_id = {str(l["extId"]): l for l in loc_l
+                     if isinstance(l, dict) and l.get("extId")}
+        journeys = res.get("jnyL") or []
+        if not journeys and res.get("outConL"):
+            journeys = [sec.get("jny") or {}
+                        for con in res["outConL"]
+                        for sec in con.get("secL") or []]
+        bare = query.split()[-1].lstrip("0") or "0"
+        out: list[dict] = []
+        seen: set[str] = set()
+        for jny in journeys:
+            if not isinstance(jny, dict):
+                continue
+            prod = _lookup(prod_l, jny.get("prodX"))
+            num = _prod_number(prod) or bare
+            if num.lstrip("0") != bare:
+                continue
+            fields = _jid_fields(jny.get("jid") or "")
+            origin_id = fields.get("1S") or ""
+            dep_hhmm = _jid_hhmm(fields.get("1T")) or ""
+            if not origin_id or not dep_hhmm:
+                continue
+            date_str = (str(jny.get("trainStartDate") or "")
+                        or str(jny.get("date") or "") or today)
+            sid = f"AT:{num}:{date_str}:{origin_id}:{dep_hhmm}"
+            if sid in seen:
+                continue
+            seen.add(sid)
+            origin_loc = loc_by_id.get(origin_id) or {}
+            dest_id = fields.get("LS") or ""
+            dest_loc = loc_by_id.get(dest_id) or {}
+            out.append({
+                "service_id": sid, "uid": _uid(prod) or query,
+                "country": "at", "operator": "ÖBB",
+                "origin": _clean_name(origin_loc.get("name") or "")
+                or _known_names.get(origin_id) or "",
+                "destination": _clean_name(dest_loc.get("name") or "")
+                or _clean_name(jny.get("dirTxt") or ""),
+                "scheduled": f"{dep_hhmm[:2]}:{dep_hhmm[2:]}",
+                "delay_minutes": None, "cancelled": False,
+            })
+        return out
+
     # -- search ---------------------------------------------------
 
     def search_stations(self, q: str) -> list[dict]:

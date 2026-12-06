@@ -689,6 +689,76 @@ class ItalyProvider:
                       station_id=station, station_name=station_name,
                       kind=kind, services=services, filter_to=to, note=self.note)
 
+    def search_train(self, number: str) -> list[dict]:
+        """Direct train-number lookup (cercaNumeroTreno): resolves
+        a bare number to its origin + origin timestamp with NO
+        station board involved — "RJ 84" with no station selected
+        must not check any station (James, 6 Dec 2026). Response
+        shape is undocumented, so parsing is defensive: JSON
+        list/dict with codOrigine/dataPartenza-style fields, or
+        autocomplete text carrying an S-code + timestamp."""
+        bare = str(number or "").split()[-1].lstrip("0") or "0"
+        if not bare.isdigit():
+            return []
+
+        def fetch():
+            try:
+                return _get_json(
+                    f"{self.base}/cercaNumeroTreno/{bare}",
+                    self.label, headers={"User-Agent": UA_IT},
+                    timeout=6)
+            except Exception:
+                # Autocomplete variant answers plain text lines.
+                req = urllib.request.Request(
+                    f"{self.base}/cercaNumeroTrenoTrenoAutocomplete/{bare}",
+                    headers={"User-Agent": UA_IT})
+                with urllib.request.urlopen(req, timeout=6) as resp:
+                    return resp.read().decode(errors="replace")
+
+        data = _upstream_cache.get_or_fetch(
+            ("it-train-search", bare), 60.0, fetch)
+        items = data if isinstance(data, list) else [data]
+        out: list[dict] = []
+        seen: set[str] = set()
+        for item in items:
+            origin = ts = origin_name = dest_name = ""
+            if isinstance(item, dict):
+                origin = str(item.get("codOrigine")
+                             or item.get("codiceOrigine")
+                             or item.get("origineCodice") or "")
+                ts = item.get("dataPartenza") or item.get("dataPartenzaTreno") \
+                    or item.get("timestamp") or ""
+                origin_name = _title(str(item.get("origine") or ""))
+                dest_name = _title(str(item.get("destinazione") or ""))
+                if not origin:
+                    blob = json.dumps(item)
+                    m = re.search(r"\bS\d{5}\b", blob)
+                    origin = m.group(0) if m else ""
+                    m = re.search(r"\b1[5-9]\d{11}\b", blob)
+                    ts = m.group(0) if m else ts
+            elif isinstance(item, str):
+                m = re.search(r"\bS\d{5}\b", item)
+                origin = m.group(0) if m else ""
+                m = re.search(r"\b1[5-9]\d{11}\b", item)
+                ts = m.group(0) if m else ""
+                origin_name = _title(
+                    re.split(r"[-|]", item)[-1].strip()) if origin else ""
+            if not origin or not str(ts).isdigit():
+                continue
+            sid = f"IT:{origin}:{bare}:{ts}"
+            if sid in seen:
+                continue
+            seen.add(sid)
+            dep = _dt_from_epoch(int(ts), self.tz)
+            out.append({
+                "service_id": sid, "uid": bare, "country": "it",
+                "operator": "Trenitalia",
+                "origin": origin_name, "destination": dest_name,
+                "scheduled": _hhmm(dep) if dep else "",
+                "delay_minutes": None, "cancelled": False,
+            })
+        return out
+
     def get_service_details(self, service_id: str,
                             when: datetime | None = None) -> dict:
         # ``when`` is accepted for a uniform provider signature and
@@ -1156,6 +1226,39 @@ class BelgiumProvider:
         return _board(source=self.source, country=self.country,
                       station_id=station, station_name=data.get("station") or station,
                       kind=kind, services=services, filter_to=to, note=self.note)
+
+    def search_train(self, number: str) -> list[dict]:
+        """Direct vehicle lookup by number — no station board.
+        iRail vehicle ids are BE.NMBS.<CAT><number>; try the
+        typed category first, then the common SNCB categories."""
+        parts = str(number or "").strip().upper().split()
+        if not parts:
+            return []
+        bare = parts[-1].lstrip("0") or "0"
+        cats = []
+        if len(parts) > 1:
+            cats.append(parts[0])
+        cats += [c for c in ("IC", "IR", "S", "L", "P", "ICE", "THA")
+                 if c not in cats]
+        out = []
+        for cat in cats:
+            vehicle = f"BE.NMBS.{cat}{bare}"
+            try:
+                details = self.get_service_details(vehicle)
+            except Exception:  # noqa: BLE001 — not that category
+                continue
+            out.append({
+                "service_id": vehicle, "uid": f"{cat} {bare}",
+                "country": "be", "operator": "SNCB/NMBS",
+                "origin": details.get("origin") or "",
+                "destination": details.get("destination") or "",
+                "scheduled": details.get("scheduled") or "",
+                "delay_minutes": None,
+                "cancelled": bool(details.get("cancelled")),
+            })
+            if len(parts) > 1:
+                break  # category typed: exact match is the answer
+        return out
 
     def get_service_details(self, service_id: str,
                             when: datetime | None = None) -> dict:
