@@ -94,6 +94,10 @@ from datetime import date, datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
 from src.cache import TTLCache
+from src.journey_model import journey as _jm_journey
+from src.journey_model import leg as _jm_leg
+from src.journey_model import sort_journeys
+from src.journey_model import station as _jm_station
 
 UA = "uk-train-tracker/0.1"
 TZ = ZoneInfo("Europe/Madrid")
@@ -529,6 +533,19 @@ class SpainProvider:
         today = self._now_fn().astimezone(TZ).date()
         return [today - timedelta(days=1), today,
                 today + timedelta(days=1)]
+
+    def _now(self) -> datetime:
+        now = self._now_fn()
+        if now.tzinfo is None:
+            return now.replace(tzinfo=TZ)
+        return now.astimezone(TZ)
+
+    def _anchor(self, when: datetime | None) -> datetime:
+        if when is None:
+            return self._now()
+        if when.tzinfo is None:
+            return when.replace(tzinfo=TZ)
+        return when.astimezone(TZ)
 
     def _ensure_loading(self) -> None:
         """Start the background load/refresh if one is due. Never blocks."""
@@ -1038,3 +1055,203 @@ class SpainProvider:
                     int(self._now_fn().timestamp()) - vehicle_ts) <= 600:
                 result["live_position"] = {"lat": lat, "lon": lon}
         return result
+
+    # -- journey planner ---------------------------------------------
+
+    @staticmethod
+    def _normalise_stop_id(stop_id) -> str:
+        value = str(stop_id or "").strip()
+        if value.upper().startswith("ES:"):
+            value = value[3:]
+        return value
+
+    @staticmethod
+    def _plan_station(feeds, stop_id: str, name_override) -> dict:
+        name, country = name_override, "es"
+        for feed in feeds:
+            if stop_id in feed.stops:
+                stop_name, lat, lon = feed.stops[stop_id]
+                name = name or stop_name
+                if not _is_spanish_stop(stop_id, lat, lon):
+                    # Foreign LD stops ride along (Lyon, Porto…).
+                    if stop_id[:2] == "87" or stop_id == "79316":
+                        country = "fr"
+                    elif stop_id[:2] == "96" or stop_id in (
+                            "94021", "94033", "94346"):
+                        country = "pt"
+                break
+        return _jm_station(name or stop_id, stop_id, country)
+
+    def plan(self, from_id, to_id, when=None, from_name=None,
+             to_name=None) -> list[dict]:
+        """Direct Renfe trains from ``from_id`` to ``to_id`` (ADIF
+        stop ids) departing at/after ``when`` (default now,
+        Europe/Madrid; naive means Madrid).
+
+        Computed from both GTFS departure indexes (LD + Cercanías):
+        bisect each to the anchor and walk merged candidates — at
+        least the next ~3h and at least the first ~40 departures,
+        extending (bounded: 24h / 800 candidates) until 8 direct
+        trains are found. Candidates sharing (train number,
+        departure) form one dedupe group (LD portions splitting to
+        different destinations, LD-vs-CER Rodalies duplicates): the
+        group yields one journey, from the longest portion that
+        reaches ``to_id``, with RT delay/cancellation/platform
+        merged across the group and the LD product name preferred,
+        mirroring board semantics. RT is overlaid only when the
+        anchor is within ~3h of now and never onto tomorrow's run
+        of a repeating trip_id. Platforms: LD platforms are not
+        published by Renfe (None + "platform not published"); a
+        Cercanías platform is shown when RT carries it, otherwise
+        None + "platform announced later". Timetable loading
+        failures propagate as RuntimeError from _wait_for_ld; an
+        anchor outside the loaded window raises RuntimeError, as
+        on boards.
+        """
+        from_stop = self._normalise_stop_id(from_id)
+        to_stop = self._normalise_stop_id(to_id)
+        if not from_stop or not to_stop or from_stop == to_stop:
+            return []
+        self._wait_for_ld()
+        anchor = self._anchor(when)
+        with self._lock:
+            feeds = [self._feeds[n] for n in ("ld", "cer")
+                     if n in self._feeds]
+            cer_loaded = "cer" in self._feeds
+        window = (min(f.window[0] for f in feeds),
+                  max(f.window[1] for f in feeds))
+        if not (window[0] <= anchor.date()
+                <= window[1] + timedelta(days=1)):
+            raise RuntimeError(
+                f"Spain timetable is loaded for {window[0]} to "
+                f"{window[1]}; {anchor.date()} is outside that window")
+        now = self._now()
+        rt = self._rt() if abs(anchor - now) <= RT_ANCHOR_WINDOW else {}
+        today = now.date()
+        anchor_ts = int(anchor.timestamp())
+        # Merged walk over both feeds' indexes, a whole departure
+        # minute at a time so a dedupe group is never split by a
+        # scan bound. Groups keep insertion (departure) order.
+        pointers = []
+        for feed in feeds:
+            entries = feed.dep_index.get(from_stop, [])
+            pointers.append([feed, entries,
+                             bisect_left(entries, (anchor_ts,))])
+        groups: dict[tuple, list] = {}
+        reaching: set = set()
+        scanned = 0
+        while True:
+            next_ts = None
+            for _feed, entries, pos in pointers:
+                if pos < len(entries) and (next_ts is None
+                                           or entries[pos][0] < next_ts):
+                    next_ts = entries[pos][0]
+            if next_ts is None or next_ts > anchor_ts + 24 * 3600 \
+                    or scanned >= 800:
+                break
+            if (scanned >= 40 and next_ts > anchor_ts + 3 * 3600
+                    and len(reaching) >= 8):
+                break
+            for slot in pointers:
+                feed, entries = slot[0], slot[1]
+                while slot[2] < len(entries) \
+                        and entries[slot[2]][0] == next_ts:
+                    entry = entries[slot[2]]
+                    slot[2] += 1
+                    scanned += 1
+                    trip = feed.trips[entry[1]]
+                    key = (trip.number.lstrip("0") or trip.trip_id,
+                           next_ts)
+                    groups.setdefault(key, []).append((feed, entry))
+                    if any(stop_id == to_stop for stop_id, _a, _d
+                           in trip.stops[entry[3] + 1:]):
+                        reaching.add(key)
+        from_station = self._plan_station(feeds, from_stop, from_name)
+        to_station = self._plan_station(feeds, to_stop, to_name)
+        note = "Direct trains · Renfe only"
+        if not cer_loaded:
+            note += " Cercanías timetable is still loading."
+        journeys: list[dict] = []
+        for (_number_key, dep_ts), members in groups.items():
+            # Portions of this group that actually reach to_stop,
+            # with their arrival there; longest portion wins (most
+            # stops, then latest final arrival; CER on a tie, as it
+            # carries the platform and full stop list).
+            options = []
+            for feed, entry in members:
+                _ts, trip_id, day, idx = entry
+                trip = feed.trips[trip_id]
+                base = _midnight_ts(day)
+                for stop_id, arr_secs, _dep_secs in trip.stops[idx + 1:]:
+                    if stop_id == to_stop:
+                        options.append((feed, entry, base + arr_secs))
+                        break
+            options = [o for o in options if o[2] > dep_ts]
+            if not options:
+                continue
+
+            def portion_rank(member):
+                feed, (_ts, trip_id, _day, _idx) = member[0], member[1]
+                trip = feed.trips[trip_id]
+                return (len(trip.stops), trip.stops[-1][1],
+                        1 if feed.name == "cer" else 0)
+
+            primary_feed, primary_entry, arr_ts = max(
+                options, key=portion_rank)
+            _ts, primary_id, primary_day, _idx = primary_entry
+            primary = primary_feed.trips[primary_id]
+            ordered = sorted(members, key=portion_rank, reverse=True)
+
+            def rt_for(trip_id, day):
+                # RT describes the run in progress now; never stamp
+                # it onto tomorrow's instance of a repeating trip_id.
+                return (rt.get(trip_id) or {}) if day <= today else {}
+
+            primary_rt = rt_for(primary_id, primary_day)
+            cancelled = bool(primary_rt.get("cancelled")) or bool(
+                {from_stop, to_stop}
+                & (primary_rt.get("skipped") or set()))
+            delay_minutes, platform = None, ""
+            for feed, (_ts, trip_id, day, _idx) in ordered:
+                e = rt_for(trip_id, day)
+                if not platform and e.get("platform"):
+                    platform = e["platform"]
+                if delay_minutes is None:
+                    stu = (e.get("stu") or {}).get(from_stop)
+                    if stu and stu[0] is not None:
+                        delay_minutes = stu[0]
+                    elif stu and stu[1] is not None:
+                        derived = round((stu[1] - dep_ts) / 60)
+                        if abs(derived) <= 360:
+                            delay_minutes = derived
+                    elif e.get("delay_minutes") is not None:
+                        delay_minutes = e["delay_minutes"]
+            if cancelled:
+                delay_minutes = None
+            ld = [m for m in members if m[0].name == "ld"]
+            product = ""
+            if ld:
+                ld_feed, ld_entry = max(ld, key=portion_rank)
+                product = ld_feed.trips[ld_entry[1]].product
+            product = product or primary.product
+            if platform:
+                platform_note = None
+            elif any(feed.name == "cer" for feed, _e in members):
+                platform_note = "platform announced later"
+            else:
+                platform_note = "platform not published"
+            journeys.append(_jm_journey(
+                legs=[_jm_leg(
+                    uid=f"{product} {primary.number}".strip()
+                        or primary_id,
+                    operator="Renfe",
+                    from_station=from_station, to_station=to_station,
+                    dep=datetime.fromtimestamp(dep_ts, TZ),
+                    arr=datetime.fromtimestamp(arr_ts, TZ),
+                    dep_platform=platform or None, arr_platform=None,
+                    platform_note=platform_note,
+                    delay_minutes=delay_minutes, cancelled=cancelled,
+                    service_id=f"ES:{primary_id}",
+                    service_country="es")],
+                source=self.source, note=note))
+        return sort_journeys(journeys)[:8]

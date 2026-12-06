@@ -47,7 +47,7 @@ from zoneinfo import ZoneInfo
 from fastapi import FastAPI, Query, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from src import darwin, europe, history, route
+from src import darwin, europe, history, journey, route
 from src import upstash_store
 
 ROOT = Path(__file__).resolve().parent
@@ -370,6 +370,29 @@ def nearby_endpoint(country: str = Query("uk"),
         return JSONResponse({"error": str(exc)}, status_code=502)
 
 
+@app.get("/api/journey")
+def journey_endpoint(from_country: str = Query(...),
+                     from_id: str = Query(..., min_length=1, max_length=64),
+                     to_country: str = Query(...),
+                     to_id: str = Query(..., min_length=1, max_length=64),
+                     when: str | None = Query(None),
+                     from_name: str | None = Query(None, max_length=120),
+                     to_name: str | None = Query(None, max_length=120)):
+    """Journey planner: from/to stations -> trains, times,
+    platforms, direct or with changes (see src/journey.py)."""
+    tz_name = journey.TIMEZONES.get((from_country or "").strip().lower(),
+                                    "Europe/London")
+    try:
+        anchor = _parse_at(when, tz_name)
+        return journey.plan(from_country, from_id, to_country, to_id,
+                            when=anchor, from_name=from_name,
+                            to_name=to_name)
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    except Exception as exc:  # noqa: BLE001 — provider failure
+        return JSONResponse({"error": str(exc)}, status_code=502)
+
+
 @app.get("/api/watchlist")
 def watchlist_get():
     return {"watchlist": _load_watchlist()}
@@ -495,7 +518,29 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .track-mode-toggle{display:flex;gap:0;margin:12px 0 8px}
 .track-mode-toggle button{flex:1;padding:9px 14px;border:1px solid #888;background:#eee;font-size:16px}
 .track-mode-toggle button:first-child{border-radius:6px 0 0 6px}
-.track-mode-toggle button:last-child{border-radius:0 6px 6px 0;border-left:none}
+.track-mode-toggle button:last-child{border-radius:0 6px 6px 0}
+.track-mode-toggle button + button{border-left:none}
+/* Journey planner: From / To, swap, depart-after, results with
+   the platform impossible to miss (end user in Venice could not
+   find which platform his train went from). */
+.journey-form{display:flex;flex-direction:column;gap:6px;margin:8px 0}
+.journey-field{display:flex;gap:6px;align-items:center}
+.journey-field label{font-weight:bold;min-width:44px}
+.journey-field input{flex:1;min-width:0;font-size:16px}
+.journey-swap{align-self:flex-end}
+.journey-results-box div{padding:6px 4px;cursor:pointer}
+.journey-results-box div:hover{background:#eef}
+.journey-results-box div.search-status{cursor:default;color:#555;font-size:14px}
+.journey-card{border:1px solid #cbd5e1;border-radius:8px;padding:10px;margin:8px 0;background:#fff}
+.journey-head{font-size:17px;font-weight:bold}
+.journey-sub{color:#475569;font-size:14px;margin:2px 0 6px}
+.journey-direct{color:#15803d}
+.journey-change{color:#b45309}
+.journey-leg{padding:6px 8px;margin:4px 0;border-left:3px solid #2563eb;background:#f8fafc;cursor:pointer}
+.journey-leg:hover{background:#eef}
+.journey-platform{font-weight:bold;background:#dbeafe;border-radius:4px;padding:1px 6px;white-space:nowrap}
+.journey-platform-missing{color:#64748b;font-style:italic}
+.journey-demo{font-weight:bold;color:#92400e}
 .track-mode-toggle button.active{background:#2563eb;color:#fff;border-color:#2563eb;font-weight:bold}
 .track-search{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .track-search input{flex:1;min-width:210px;font-size:16px}
@@ -659,9 +704,25 @@ small{color:#555}
 </div>
 
 <div id="pane-track" class="pane active">
-<div class="track-mode-toggle" role="group" aria-label="Train or station view">
+<div class="track-mode-toggle" role="group" aria-label="Train, station or journey view">
 <button id="trainModeBtn" class="active" aria-pressed="true" onclick="setTrackMode('train')">Train</button>
 <button id="stationModeBtn" aria-pressed="false" onclick="setTrackMode('station')">Station</button>
+<button id="journeyModeBtn" aria-pressed="false" onclick="setTrackMode('journey')">Journey</button>
+</div>
+<div id="journeyPanel" style="display:none">
+<form class="journey-form" onsubmit="submitJourneySearch(event)">
+<div class="journey-field"><label for="journeyFromInput">From</label>
+<input id="journeyFromInput" placeholder="Departure station — e.g. Venezia" autocomplete="off" oninput="journeyInputChanged('from')"></div>
+<div id="journeyFromResults" class="journey-results-box" aria-live="polite"></div>
+<button type="button" class="journey-swap" onclick="swapJourneyStations()" aria-label="Swap departure and destination">⇅ Swap</button>
+<div class="journey-field"><label for="journeyToInput">To</label>
+<input id="journeyToInput" placeholder="Destination station — e.g. Treviso" autocomplete="off" oninput="journeyInputChanged('to')"></div>
+<div id="journeyToResults" class="journey-results-box" aria-live="polite"></div>
+<div class="journey-field"><label for="journeyWhen">Depart after</label>
+<input type="datetime-local" id="journeyWhen">
+<button type="submit">Find trains</button></div>
+</form>
+<div id="journeyResults" aria-live="polite"><p>Choose departure and destination stations — e.g. Venezia to Treviso, or London Bridge to Three Bridges.</p></div>
 </div>
 <form id="trackSearch" class="track-search" onsubmit="submitTrackSearch(event)">
 <input id="trackSearchInput" placeholder="Station or train number — e.g. Treviso or RJ 84" size="28" autocomplete="off" oninput="trackSearchInputChanged()">
@@ -670,7 +731,7 @@ small{color:#555}
 <div id="trackHint" style="display:none"><span>Type a station (Treviso) or a train number with its station (RJ 84 Venezia), then tap a result.</span><button type="button" aria-label="Dismiss hint" onclick="dismissTrackHint()">×</button></div>
 <div id="wakeNote" style="display:none" aria-live="polite">Waking up the server…</div>
 <div id="trackSearchResults" aria-live="polite"></div>
-<div class="track-controls">
+<div class="track-controls" id="trackControls">
 <span>View: <button id="mapViewBtn" class="viewbtn active" onclick="setTrackView('map')">Map</button>
 <button id="lineViewBtn" class="viewbtn" onclick="setTrackView('line')">Line</button></span>
 <label><input type="checkbox" id="showOthersToggle" checked onchange="setTrackToggles()"> Other trains</label>
@@ -1692,6 +1753,7 @@ function clearTrackSelection() {
 function applyTrackModeVisibility() {
   const trainBtn = document.getElementById('trainModeBtn');
   const stationBtn = document.getElementById('stationModeBtn');
+  const journeyBtn = document.getElementById('journeyModeBtn');
   if (trainBtn) {
     trainBtn.classList.toggle('active', trackMode === 'train');
     trainBtn.setAttribute('aria-pressed', trackMode === 'train' ? 'true' : 'false');
@@ -1699,6 +1761,28 @@ function applyTrackModeVisibility() {
   if (stationBtn) {
     stationBtn.classList.toggle('active', trackMode === 'station');
     stationBtn.setAttribute('aria-pressed', trackMode === 'station' ? 'true' : 'false');
+  }
+  if (journeyBtn) {
+    journeyBtn.classList.toggle('active', trackMode === 'journey');
+    journeyBtn.setAttribute('aria-pressed', trackMode === 'journey' ? 'true' : 'false');
+  }
+  // Journey mode is its own panel: From/To + results replace the
+  // station/train search, diagram controls and diagram. The
+  // replay panel stays: its clock is the depart-after default.
+  const journey = trackMode === 'journey';
+  const panel = document.getElementById('journeyPanel');
+  if (panel) panel.style.display = journey ? 'block' : 'none';
+  ['trackSearch', 'trackSearchResults', 'trackControls', 'trackInfo',
+   'lodHint', 'trackDiagram'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = journey ? 'none' : '';
+  });
+  if (journey) {
+    document.getElementById('trackNearby').style.display = 'none';
+    document.getElementById('trackStops').style.display = 'none';
+    document.getElementById('trackDetails').style.display = 'none';
+    document.getElementById('beDisturbances').style.display = 'none';
+    return;
   }
   // The Other trains toggle controls the diagram only. The nearby
   // list is data, so it stays visible in Train view either way.
@@ -1874,9 +1958,21 @@ async function openTrainFromStationToggle(station) {
 // throws away the train, its nearby list, the station boards, or
 // the station graph; cached data renders immediately on the way back.
 function setTrackMode(mode) {
-  if (mode !== 'train' && mode !== 'station') return;
+  if (mode !== 'train' && mode !== 'station' && mode !== 'journey') return;
   trackMode = mode;
   applyTrackModeVisibility();
+  if (mode === 'journey') {
+    // Prefill From with the station on screen; selections and
+    // results are retained across the toggle like Train/Station.
+    if (!journeyFrom && trackSelected) {
+      setJourneyStation('from', {country: trackSelected.country,
+        key: trackSelected.key, name: trackSelected.name});
+    }
+    updateBanner();
+    updateReplayControls();
+    updateHash();
+    return;
+  }
   if (mode === 'station') {
     if (trackSelected) {
       showStationDetails(trackSelected.country, trackSelected.key,
@@ -2544,6 +2640,282 @@ async function trackSearchTrain() {
   }
   return trackUnifiedSearch();
 }
+// ------------------------------------------------------- journey planner
+// "Departure station to destination station — which trains and
+// when and what platform" (end user, Venice platform hunt).
+// From/To reuse the unified station search (progressive results,
+// clear Looking-for wording); results come from /api/journey,
+// direct first, platform prominent, tap a leg to track it.
+let journeyFrom = null;  // {country, key, name}
+let journeyTo = null;
+let journeySeq = 0;
+let journeySearchSeq = {from: 0, to: 0};
+let journeyDebounce = {from: null, to: null};
+let journeyDemoOnScreen = false;
+function journeyInputId(which) {
+  return which === 'from' ? 'journeyFromInput' : 'journeyToInput';
+}
+function journeyResultsId(which) {
+  return which === 'from' ? 'journeyFromResults' : 'journeyToResults';
+}
+function setJourneyStation(which, station) {
+  if (which === 'from') journeyFrom = station;
+  else journeyTo = station;
+  const input = document.getElementById(journeyInputId(which));
+  if (input && station) input.value = station.name;
+  document.getElementById(journeyResultsId(which)).innerHTML = '';
+}
+function swapJourneyStations() {
+  const a = journeyFrom, b = journeyTo;
+  journeyFrom = b; journeyTo = a;
+  document.getElementById('journeyFromInput').value = b ? b.name : '';
+  document.getElementById('journeyToInput').value = a ? a.name : '';
+  if (journeyFrom && journeyTo) runJourneySearch();
+  else updateHash();
+}
+function journeyInputChanged(which) {
+  const input = document.getElementById(journeyInputId(which));
+  const value = input.value.trim();
+  // Typing a new name invalidates the picked station for that end.
+  const picked = which === 'from' ? journeyFrom : journeyTo;
+  if (picked && picked.name !== value) {
+    if (which === 'from') journeyFrom = null;
+    else journeyTo = null;
+  }
+  const box = document.getElementById(journeyResultsId(which));
+  if (value.length >= 2) {
+    box.innerHTML = '';
+    const p = document.createElement('p');
+    p.className = 'loading-note';
+    p.textContent = 'Looking for “' + value + '”…';
+    box.appendChild(p);
+  } else {
+    box.innerHTML = '';
+  }
+  if (journeyDebounce[which]) clearTimeout(journeyDebounce[which]);
+  journeyDebounce[which] = setTimeout(() => {
+    journeyDebounce[which] = null;
+    journeyStationSearch(which);
+  }, 250);
+}
+async function journeyStationSearch(which) {
+  const value = document.getElementById(journeyInputId(which)).value.trim();
+  const box = document.getElementById(journeyResultsId(which));
+  const seq = ++journeySearchSeq[which];
+  if (value.length < 2) { box.innerHTML = ''; return; }
+  const startedAt = Date.now();
+  const render = (results, pending) => {
+    if (seq !== journeySearchSeq[which]) return;
+    box.innerHTML = '';
+    if (!results.length && pending.length) {
+      const p = document.createElement('p');
+      p.className = 'loading-note';
+      p.textContent = 'Looking for “' + value + '”…';
+      box.appendChild(p);
+    }
+    results.forEach(s => {
+      const el = document.createElement('div');
+      el.textContent = s.name + ' (' + COUNTRY_NAMES[s.country] + ')';
+      el.addEventListener('click', () => {
+        setJourneyStation(which, {country: s.country,
+          key: stationKeyFor(s.country, s), name: s.name});
+        noteSuccessfulSelection();
+        if (journeyFrom && journeyTo) runJourneySearch();
+        else updateHash();
+      });
+      box.appendChild(el);
+    });
+    if (pending.length && Date.now() - startedAt >= SEARCH_SLOW_NOTE_MS) {
+      const note = document.createElement('div');
+      note.className = 'search-status';
+      note.textContent = 'Still checking '
+        + pending.map(c => COUNTRY_NAMES[c]).join(', ') + '…';
+      box.appendChild(note);
+    }
+  };
+  const {results, failed} = await fetchStationSearchResults(value, render);
+  if (seq !== journeySearchSeq[which]) return;
+  if (!results.length) {
+    box.innerHTML = '';
+    const p = document.createElement('p');
+    p.className = 'loading-note';
+    p.textContent = failed.length >= 8
+      ? 'Search timed out — no data source answered. Try again.'
+      : 'No stations matching “' + value + '”. Try the start of '
+        + 'the station name, e.g. “Venezia” or “London Bridge”.';
+    box.appendChild(p);
+    return;
+  }
+  render(results, []);
+}
+function journeyDepartAfterMs() {
+  const input = document.getElementById('journeyWhen');
+  if (input && input.value) {
+    const ms = Date.parse(input.value);
+    if (!isNaN(ms)) return ms;
+  }
+  // Default: now, or the replay clock when replay is active.
+  return replay ? replay.atMs : Date.now();
+}
+function submitJourneySearch(event) {
+  if (event) event.preventDefault();
+  runJourneySearch();
+}
+async function runJourneySearch() {
+  const box = document.getElementById('journeyResults');
+  if (!journeyFrom || !journeyTo) {
+    box.innerHTML = '<p>Choose both stations first — type a name '
+      + 'and tap the matching station.</p>';
+    return;
+  }
+  const seq = ++journeySeq;
+  const from = journeyFrom, to = journeyTo;
+  box.innerHTML = '';
+  const p = document.createElement('p');
+  p.className = 'loading-note';
+  p.textContent = 'Looking for trains from ' + from.name
+    + ' to ' + to.name + '…';
+  box.appendChild(p);
+  updateHash();
+  const when = new Date(journeyDepartAfterMs()).toISOString();
+  const path = '/api/journey?from_country=' + from.country
+    + '&from_id=' + encodeURIComponent(from.key)
+    + '&from_name=' + encodeURIComponent(from.name)
+    + '&to_country=' + to.country
+    + '&to_id=' + encodeURIComponent(to.key)
+    + '&to_name=' + encodeURIComponent(to.name)
+    + '&when=' + encodeURIComponent(when);
+  try {
+    const r = await api(path, 45000);
+    if (seq !== journeySeq) return;
+    renderJourneyResults(r);
+  } catch (e) {
+    if (seq !== journeySeq) return;
+    box.innerHTML = '';
+    const err = document.createElement('p');
+    err.style.color = '#c00';
+    err.textContent = 'Journey search failed: ' + e.message;
+    box.appendChild(err);
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = 'Try again';
+    btn.addEventListener('click', runJourneySearch);
+    box.appendChild(btn);
+  }
+}
+function journeyTime(ts) {
+  if (ts == null) return '—';
+  const d = new Date(ts * 1000);
+  return String(d.getHours()).padStart(2, '0') + ':'
+    + String(d.getMinutes()).padStart(2, '0');
+}
+function renderJourneyResults(r) {
+  const box = document.getElementById('journeyResults');
+  box.innerHTML = '';
+  journeyDemoOnScreen = !!r.demo;
+  updateBanner();
+  const journeys = r.journeys || [];
+  if (!journeys.length) {
+    const p = document.createElement('p');
+    p.textContent = 'No trains found from ' + r.from.name + ' to '
+      + r.to.name + ' after that time.'
+      + (r.note ? ' ' + r.note : '');
+    box.appendChild(p);
+    return;
+  }
+  if (r.note) {
+    const note = document.createElement('p');
+    note.innerHTML = '<small></small>';
+    note.querySelector('small').textContent = r.note;
+    box.appendChild(note);
+  }
+  journeys.forEach(j => {
+    const card = document.createElement('div');
+    card.className = 'journey-card';
+    const head = document.createElement('div');
+    head.className = 'journey-head';
+    head.textContent = journeyTime(j.depart_ts) + ' → '
+      + journeyTime(j.arrive_ts);
+    if (j.demo) {
+      const demo = document.createElement('span');
+      demo.className = 'journey-demo';
+      demo.textContent = ' DEMO';
+      head.appendChild(demo);
+    }
+    card.appendChild(head);
+    const sub = document.createElement('div');
+    sub.className = 'journey-sub';
+    const duration = j.duration_min != null
+      ? j.duration_min + ' min · ' : '';
+    if (j.changes === 0) {
+      sub.innerHTML = duration
+        + '<span class="journey-direct"><strong>Direct</strong></span>';
+    } else {
+      const waits = [];
+      for (let i = 1; i < j.legs.length; i++) {
+        const wait = Math.round(
+          (j.legs[i].dep_ts - j.legs[i - 1].arr_ts) / 60);
+        waits.push('change at ' + j.legs[i].from.name
+          + ' · wait ' + wait + ' min');
+      }
+      sub.innerHTML = duration
+        + '<span class="journey-change"><strong>'
+        + (j.changes === 1 ? '1 change' : j.changes + ' changes')
+        + '</strong></span> · ';
+      sub.appendChild(document.createTextNode(waits.join(' · ')));
+    }
+    card.appendChild(sub);
+    j.legs.forEach(leg => {
+      const el = document.createElement('div');
+      el.className = 'journey-leg';
+      const title = document.createElement('div');
+      title.innerHTML = '<strong></strong> ';
+      title.querySelector('strong').textContent =
+        (leg.uid || 'Train') + ' · ' + (leg.operator || '');
+      if (leg.cancelled) {
+        const c = document.createElement('span');
+        c.className = 'cancelled';
+        c.textContent = 'Cancelled';
+        title.appendChild(c);
+      } else if (leg.delay_minutes) {
+        title.appendChild(document.createTextNode(
+          delayLabel(leg.delay_minutes)));
+      }
+      el.appendChild(title);
+      const route = document.createElement('div');
+      route.textContent = journeyTime(leg.dep_ts) + ' '
+        + leg.from.name + ' → ' + journeyTime(leg.arr_ts) + ' '
+        + leg.to.name;
+      el.appendChild(route);
+      const plat = document.createElement('div');
+      if (leg.dep_platform) {
+        plat.innerHTML = '';
+        plat.appendChild(document.createTextNode(leg.from.name + ' · '));
+        const badge = document.createElement('span');
+        badge.className = 'journey-platform';
+        badge.textContent = 'platform ' + leg.dep_platform;
+        plat.appendChild(badge);
+        if (leg.arr_platform) {
+          plat.appendChild(document.createTextNode(
+            ' · arrive platform ' + leg.arr_platform));
+        }
+      } else {
+        plat.className = 'journey-platform-missing';
+        plat.textContent = leg.from.name + ' · '
+          + (leg.platform_note || 'platform shown at station');
+      }
+      el.appendChild(plat);
+      if (leg.service_id) {
+        el.title = 'Tap to track this train';
+        el.addEventListener('click', () =>
+          trackTrain(leg.service_country
+            || countryFromServiceId(leg.service_id), leg.service_id));
+      }
+      card.appendChild(el);
+    });
+    box.appendChild(card);
+  });
+}
 function setTrackToggles() {
   showOthers = document.getElementById('showOthersToggle').checked;
   showStations = document.getElementById('showStationsToggle').checked;
@@ -2625,7 +2997,11 @@ function updateBanner() {
   const active = document.querySelector('.pane.active');
   const pane = active ? active.id.replace('pane-', '') : '';
   let demoOnScreen = false;
-  if (pane === 'track' && trackMode === 'train' && trackCurrent
+  if (pane === 'track' && trackMode === 'journey') {
+    demoOnScreen = journeyDemoOnScreen
+      || (journeyFrom && journeyFrom.country === 'uk'
+        && ukDataSource === 'demo');
+  } else if (pane === 'track' && trackMode === 'train' && trackCurrent
       && trackCurrent.country === 'uk') {
     demoOnScreen = ukDataSource === 'demo'
       || trackCurrent.serviceId.indexOf('DEMO-') === 0
@@ -6465,6 +6841,24 @@ function updateHash() {
     } else if (pane === 'it' || pane === 'be' || pane === 'de') {
       const st = document.getElementById(pane + 'Station').value.trim();
       if (st) p.set('station', st);
+    } else if (pane === 'track' && trackMode === 'journey') {
+      p.set('mode', 'journey');
+      if (journeyFrom) {
+        p.set('from_country', journeyFrom.country);
+        p.set('from', journeyFrom.key);
+        p.set('from_name', journeyFrom.name);
+      }
+      if (journeyTo) {
+        p.set('to_country', journeyTo.country);
+        p.set('to', journeyTo.key);
+        p.set('to_name', journeyTo.name);
+      }
+      const whenInput = document.getElementById('journeyWhen');
+      if (whenInput && whenInput.value) p.set('when', whenInput.value);
+      if (replay) {
+        p.set('replay', new Date(replay.atMs).toISOString());
+        p.set('speed', String(replay.speed));
+      }
     } else if (pane === 'track') {
       p.set('mode', trackMode);
       const c = trackMode === 'station'
@@ -6617,7 +7011,8 @@ function applyHashState(hashString, initial) {
     // from their selection) may change them. A partial hash
     // arriving via hashchange must never flip Map->Line or
     // Station->Train under the user.
-    const desiredMode = (modeParam === 'train' || modeParam === 'station')
+    const desiredMode = (modeParam === 'train' || modeParam === 'station'
+        || modeParam === 'journey')
       ? modeParam
       : initial
         ? (serviceId ? 'train' : stationParam ? 'station' : 'train')
@@ -6639,6 +7034,39 @@ function applyHashState(hashString, initial) {
     hashReady = false;
     showPane('track', document.getElementById('tab-track'));
 
+    if (desiredMode === 'journey') {
+      const fromCountry = params.get('from_country');
+      const toCountry = params.get('to_country');
+      journeyFrom = params.get('from') && fromCountry
+        && HASH_COUNTRIES.indexOf(fromCountry) >= 0
+        ? {country: fromCountry, key: params.get('from'),
+           name: params.get('from_name') || params.get('from')}
+        : null;
+      journeyTo = params.get('to') && toCountry
+        && HASH_COUNTRIES.indexOf(toCountry) >= 0
+        ? {country: toCountry, key: params.get('to'),
+           name: params.get('to_name') || params.get('to')}
+        : null;
+      document.getElementById('journeyFromInput').value =
+        journeyFrom ? journeyFrom.name : '';
+      document.getElementById('journeyToInput').value =
+        journeyTo ? journeyTo.name : '';
+      const whenParam = params.get('when');
+      if (whenParam) {
+        document.getElementById('journeyWhen').value = whenParam;
+      }
+      trackMode = 'journey';
+      hashReady = true;
+      applyTrackModeVisibility();
+      setTrackView(trackView);
+      applyTrackModeVisibility();
+      updateBanner();
+      if (replay) replaySelectionKey = currentSelectionKey();
+      updateReplayControls();
+      updateHash();
+      if (journeyFrom && journeyTo) runJourneySearch();
+      return;
+    }
     if (stationParam && stationCountry) {
       setRetainedStation(stationCountry, stationParam);
     } else if (trackSelected || trackSearchStation) {

@@ -112,6 +112,10 @@ from datetime import date, datetime, time as dtime, timedelta
 from zoneinfo import ZoneInfo
 
 from src.cache import TTLCache
+from src.journey_model import journey as _jm_journey
+from src.journey_model import leg as _jm_leg
+from src.journey_model import sort_journeys
+from src.journey_model import station as _jm_station
 
 UA = "uk-train-tracker/0.1"
 TZ = ZoneInfo("Europe/Paris")
@@ -1270,3 +1274,106 @@ class FranceProvider:
             return None
         candidates.sort(key=lambda c: c[0])
         return self._details(feed, candidates[0][1])
+
+    # -- journey planner ---------------------------------------------
+
+    def plan(self, from_id, to_id, when=None, from_name=None,
+             to_name=None) -> list[dict]:
+        """Direct trains from ``from_id`` to ``to_id`` (UICs, foreign
+        endpoints included — the SNCF static feed carries the
+        Milano/Barcelone/Bruxelles/Zürich legs) departing at/after
+        ``when`` (default now, Europe/Paris; naive means Paris).
+
+        Computed from the GTFS departure index: bisect to the anchor,
+        then walk candidates — at least the next ~3h and at least
+        the first ~40 departures, extending (bounded: 24h / 800
+        candidates) until 8 direct trains are found, so a sparse
+        long-distance route still plans. A candidate counts when
+        its stops call at ``to_id`` after the boarding stop with
+        drop-off allowed (boarding itself is already pickup-filtered
+        by the index). SIRI delay/platform/cancellation is overlaid
+        only when the anchor is today or near now, exactly as on
+        boards; a missing platform stays None with the note
+        "platform announced later" — never invented. Timetable
+        loading failures propagate as RuntimeError from _wait_for.
+        """
+        from_uic = self._normalise_uic(from_id)
+        to_uic = self._normalise_uic(to_id)
+        if not from_uic or not to_uic or from_uic == to_uic:
+            return []
+        anchor = self._anchor(when)
+        feed = self._wait_for(anchor.date())
+        now = self._now()
+        rt = self._rt() if (anchor.date() == now.date()
+                            or abs(anchor - now) <= timedelta(hours=3)) \
+            else {}
+        anchor_ts = int(anchor.timestamp())
+        entries = feed.dep_index.get(from_uic, array("q"))
+        pos = bisect_left(entries, anchor_ts << 17)
+        from_station = _jm_station(
+            from_name or feed.areas.get(from_uic, (from_uic,))[0],
+            from_uic, _UIC_COUNTRIES.get(from_uic[:2], "fr"))
+        to_station = _jm_station(
+            to_name or feed.areas.get(to_uic, (to_uic,))[0],
+            to_uic, _UIC_COUNTRIES.get(to_uic[:2], "fr"))
+        journeys: list[dict] = []
+        seen: set = set()
+        scanned = 0
+        for i in range(pos, len(entries)):
+            entry = entries[i]
+            dep_ts = entry >> 17
+            if dep_ts > anchor_ts + 24 * 3600 or scanned >= 800:
+                break
+            if (scanned >= 40 and dep_ts > anchor_ts + 3 * 3600
+                    and len(journeys) >= 8):
+                break
+            scanned += 1
+            inst = feed.instance_list[entry & 0x1FFFF]
+            if (inst.service_id, dep_ts) in seen:
+                continue
+            # The boarding occurrence is the stop whose departure is
+            # this index entry (a train may call at one UIC twice);
+            # the destination must follow it with drop-off allowed.
+            arr_ts = None
+            decoded = feed.decoded_stops(inst)
+            for idx, (uic, _arr, dep, flags) in enumerate(decoded):
+                if uic != from_uic or inst.base + dep != dep_ts \
+                        or flags & 1:
+                    continue
+                for uic2, arr2, _dep2, flags2 in decoded[idx + 1:]:
+                    if uic2 == to_uic and not flags2 & 2:
+                        arr_ts = inst.base + arr2
+                        break
+                break
+            if arr_ts is None or arr_ts <= dep_ts:
+                continue
+            seen.add((inst.service_id, dep_ts))
+            rt_journey = self._rt_journey(feed, rt, inst) if rt else None
+            dep_call = _rt_call(rt_journey, from_uic, dep_ts, "departure")
+            delay, dep_platform, dep_cancelled = _rt_delay_platform(
+                dep_call, "departure")
+            arr_call = _rt_call(rt_journey, to_uic, arr_ts, "arrival")
+            arr_delay, arr_platform, arr_cancelled = _rt_delay_platform(
+                arr_call, "arrival")
+            if delay is None:
+                delay = arr_delay
+            cancelled = bool(rt_journey and rt_journey["cancelled"]) \
+                or dep_cancelled or arr_cancelled
+            if cancelled:
+                delay = None
+            journeys.append(_jm_journey(
+                legs=[_jm_leg(
+                    uid=inst.uid, operator=inst.operator,
+                    from_station=from_station, to_station=to_station,
+                    dep=datetime.fromtimestamp(dep_ts, TZ),
+                    arr=datetime.fromtimestamp(arr_ts, TZ),
+                    dep_platform=dep_platform or None,
+                    arr_platform=arr_platform or None,
+                    platform_note=(None if dep_platform
+                                   else "platform announced later"),
+                    delay_minutes=delay, cancelled=cancelled,
+                    service_id=inst.service_id, service_country="fr")],
+                source=self.source, note="Direct trains · SNCF only"))
+            if len(journeys) >= 24:
+                break
+        return sort_journeys(journeys)[:8]

@@ -31,8 +31,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from src.cache import TTLCache
+from src.journey_model import journey as _jm_journey
+from src.journey_model import leg as _jm_leg
+from src.journey_model import sort_journeys
+from src.journey_model import station as _jm_station
+
+_LONDON_TZ = ZoneInfo("Europe/London")
 
 # Live Darwin responses cached briefly (see src/cache.py): the
 # page refresh, station panel and nearby fan-out ask for the same
@@ -567,3 +574,243 @@ def get_service_details(service_id: str, when: datetime | None = None) -> dict:
     if darwin_configured() and not service_id.startswith("DEMO-"):
         return live_service_details(service_id)
     return demo_service_details(service_id, when=when)
+
+
+# ------------------------------------------------------- journey planner
+
+_STATION_NAMES = {crs: name for name, crs in FALLBACK_STATIONS}
+for _routes in list(DEMO_ROUTES.values()) + [GENERIC_ROUTES]:
+    for _name, _crs, _operator in _routes:
+        _STATION_NAMES.setdefault(_crs, _name)
+
+# Plausible demo journey times (minutes) for pairs the demo knows,
+# keyed by the sorted CRS pair so both directions agree. Anything
+# else gets a hash-seeded 25-75 minutes.
+_DEMO_PAIR_DURATIONS = {
+    ("LBG", "TBD"): 40, ("GTW", "LBG"): 30, ("ECR", "LBG"): 15,
+    ("ECR", "TBD"): 25, ("GTW", "TBD"): 12, ("GTW", "VIC"): 30,
+    ("BTN", "VIC"): 60, ("BTN", "LBG"): 65, ("HRH", "VIC"): 55,
+    ("HRH", "LBG"): 60, ("BTN", "TBD"): 35, ("BTN", "GTW"): 30,
+    ("ECR", "VIC"): 15, ("ECR", "GTW"): 15, ("HRH", "TBD"): 25,
+    ("CRW", "TBD"): 8, ("CRW", "HRH"): 12, ("GTW", "HRH"): 35,
+    ("BFR", "LBG"): 5, ("CLJ", "VIC"): 8, ("CLJ", "WAT"): 8,
+}
+_DEMO_PAIR_OPERATORS = {
+    ("LBG", "TBD"): "Thameslink", ("GTW", "LBG"): "Thameslink",
+    ("BDM", "TBD"): "Thameslink",
+}
+_DEMO_INTERCHANGES = ["ECR", "GTW", "CLJ", "VIC", "LBG", "BFR"]
+_DEMO_PLAN_NOTE = "DEMO — " + DEMO_NOTE + " Direct and one-change options."
+
+
+def _pair_key(a: str, b: str) -> tuple:
+    return tuple(sorted((a, b)))
+
+
+def _hash_int(text: str) -> int:
+    return int(hashlib.sha256(text.encode()).hexdigest()[:8], 16)
+
+
+def _demo_operator(from_crs: str, to_crs: str, slot_key: str) -> str:
+    pair_operator = _DEMO_PAIR_OPERATORS.get(_pair_key(from_crs, to_crs))
+    if pair_operator:
+        return pair_operator
+    for _name, crs, operator in DEMO_ROUTES.get(from_crs, []):
+        if crs == to_crs:
+            return operator
+    for _name, crs, operator in DEMO_ROUTES.get(to_crs, []):
+        if crs == from_crs:
+            return operator
+    operators = sorted({op for _n, _c, op
+                        in DEMO_ROUTES.get(from_crs, GENERIC_ROUTES)})
+    return operators[_hash_int(slot_key) % len(operators)]
+
+
+def _demo_duration(from_crs: str, to_crs: str, slot_key: str) -> int:
+    base = _DEMO_PAIR_DURATIONS.get(_pair_key(from_crs, to_crs))
+    if base is None:
+        base = 25 + _hash_int(f"{from_crs}|{to_crs}") % 51
+    jitter = _hash_int(slot_key + "|dur") % 5 - 2
+    return max(10, base + jitter)
+
+
+def _demo_delay(slot_key: str) -> int:
+    """Deterministic delay pattern, mirroring demo_board: mostly on
+    time, some a few minutes late, occasionally 12."""
+    roll = _hash_int(slot_key + "|delay") % 10
+    if roll == 5:
+        return 12
+    if roll in (3, 8):
+        return 4 + (_hash_int(slot_key + "|delay") >> 4) % 5
+    return 0
+
+
+def _demo_leg(from_crs, to_crs, dep, arr, service_id, operator,
+              delay_minutes, cancelled, from_name=None, to_name=None):
+    return _jm_leg(
+        uid=_demo_number(service_id), operator=operator,
+        from_station=_jm_station(
+            from_name or _STATION_NAMES.get(from_crs, from_crs),
+            from_crs, "uk"),
+        to_station=_jm_station(
+            to_name or _STATION_NAMES.get(to_crs, to_crs), to_crs, "uk"),
+        dep=dep, arr=arr,
+        dep_platform=str(1 + _hash_int(service_id + "|dep") % 6),
+        arr_platform=str(1 + _hash_int(service_id + "|arr") % 6),
+        platform_note=None, delay_minutes=delay_minutes,
+        cancelled=cancelled, service_id=service_id,
+        service_country="uk")
+
+
+def _demo_plan(from_crs, to_crs, anchor, from_name, to_name) -> list[dict]:
+    """Deterministic demo journeys: departures every ~30 minutes
+    from ``anchor`` (rounded up to the half hour), six direct and
+    two one-change, hash-seeded durations/platforms/operators so
+    repeated calls for the same anchor agree exactly. One direct
+    train is cancelled, labelled as such. Service ids follow the
+    demo-board format (DEMO-{station}-{HHMM}-{i}) so
+    demo_service_details can open every leg."""
+    base = anchor.replace(second=0, microsecond=0)
+    remainder = base.minute % 30
+    if remainder or anchor.second or anchor.microsecond:
+        start = base + timedelta(minutes=30 - remainder)
+    else:
+        start = base
+    journeys = []
+    for i in range(8):
+        dep = start + timedelta(minutes=30 * i)
+        slot_key = f"{from_crs}|{to_crs}|{dep.isoformat()}"
+        cancelled = i == 6
+        delay = None if cancelled else _demo_delay(slot_key)
+        if i in (2, 5):
+            # One-change option. London Bridge <-> Three Bridges
+            # changes at East Croydon, then Gatwick, for variety;
+            # generic pairs pick a hash-seeded interchange.
+            if _pair_key(from_crs, to_crs) == ("LBG", "TBD"):
+                via = "ECR" if i == 2 else "GTW"
+            else:
+                candidates = [c for c in _DEMO_INTERCHANGES
+                              if c not in (from_crs, to_crs)]
+                via = candidates[_hash_int(slot_key + "|via")
+                                 % len(candidates)]
+            direct = _demo_duration(from_crs, to_crs, slot_key)
+            leg1_min = _DEMO_PAIR_DURATIONS.get(
+                _pair_key(from_crs, via),
+                max(10, round(direct * 0.55)))
+            leg2_min = _DEMO_PAIR_DURATIONS.get(
+                _pair_key(via, to_crs),
+                max(10, round(direct * 0.5)))
+            wait = 6 + _hash_int(slot_key + "|wait") % 7
+            arr1 = dep + timedelta(minutes=leg1_min)
+            dep2 = arr1 + timedelta(minutes=wait)
+            arr2 = dep2 + timedelta(minutes=leg2_min)
+            legs = [
+                _demo_leg(from_crs, via, dep, arr1,
+                          f"DEMO-{from_crs}-{dep.strftime('%H%M')}-{i}",
+                          _demo_operator(from_crs, via, slot_key),
+                          delay, False, from_name=from_name),
+                _demo_leg(via, to_crs, dep2, arr2,
+                          f"DEMO-{via}-{dep2.strftime('%H%M')}-{i}b",
+                          _demo_operator(via, to_crs, slot_key + "|leg2"),
+                          0, False, to_name=to_name),
+            ]
+        else:
+            arr = dep + timedelta(
+                minutes=_demo_duration(from_crs, to_crs, slot_key))
+            legs = [_demo_leg(
+                from_crs, to_crs, dep, arr,
+                f"DEMO-{from_crs}-{dep.strftime('%H%M')}-{i}",
+                _demo_operator(from_crs, to_crs, slot_key),
+                delay, cancelled,
+                from_name=from_name, to_name=to_name)]
+        journeys.append(_jm_journey(
+            legs=legs, source="demo", note=_DEMO_PLAN_NOTE, demo=True))
+    return sort_journeys(journeys)[:8]
+
+
+def _live_plan(from_crs, to_crs, anchor, from_name, to_name) -> list[dict]:
+    """Direct live journeys from the Darwin departure board filtered
+    to the destination (filterCrs), with the arrival time/platform
+    at the destination taken from each service's calling points.
+    Detail lookups are bounded to 8 (and cached by
+    live_service_details); a service whose details fail or do not
+    call at the destination is omitted rather than given invented
+    times. Darwin boards are live-only, so departures are today's
+    and anything before ``when`` is dropped — planning for tomorrow
+    honestly returns []."""
+    board = live_board(from_crs, to=to_crs, rows=20)
+    now = datetime.now(_LONDON_TZ)
+    anchor_ts = int(anchor.timestamp())
+    from_station = _jm_station(
+        from_name or board.get("station_name")
+        or _STATION_NAMES.get(from_crs, from_crs), from_crs, "uk")
+    to_station = _jm_station(
+        to_name or _STATION_NAMES.get(to_crs, to_crs), to_crs, "uk")
+    journeys = []
+    attempts = 0
+    for svc in board.get("services") or []:
+        if len(journeys) >= 8 or attempts >= 8:
+            break
+        service_id = svc.get("service_id") or ""
+        dep_ts = _hhmm_ts(svc.get("scheduled") or "", now)
+        if not service_id or dep_ts is None or dep_ts < anchor_ts - 60:
+            continue
+        attempts += 1
+        try:
+            details = live_service_details(service_id)
+        except Exception:  # noqa: BLE001 — omit, never invent times
+            continue
+        point = next(
+            (cp for cp in details.get("calling_points") or []
+             if (cp.get("crs") or "").upper() == to_crs
+             and cp.get("scheduled_ts")
+             and cp["scheduled_ts"] > dep_ts), None)
+        if point is None:
+            continue
+        cancelled = bool(svc.get("cancelled")
+                         or details.get("cancelled")
+                         or point.get("cancelled"))
+        platform = svc.get("platform") or details.get("platform") or None
+        journeys.append(_jm_journey(
+            legs=[_jm_leg(
+                uid=svc.get("uid") or service_id,
+                operator=svc.get("operator") or details.get("operator")
+                or "",
+                from_station=from_station, to_station=to_station,
+                dep=datetime.fromtimestamp(dep_ts, _LONDON_TZ),
+                arr=datetime.fromtimestamp(point["scheduled_ts"],
+                                           _LONDON_TZ),
+                dep_platform=platform,
+                arr_platform=point.get("platform") or None,
+                platform_note=(None if platform
+                               else "platform announced later"),
+                delay_minutes=(None if cancelled
+                               else svc.get("delay_minutes")),
+                cancelled=cancelled, service_id=service_id,
+                service_country="uk")],
+            source="darwin",
+            note="Direct trains · live National Rail Darwin"))
+    return sort_journeys(journeys)[:8]
+
+
+def plan_journey(from_crs, to_crs, when=None, from_name=None,
+                 to_name=None) -> list[dict]:
+    """Journey planner for UK CRS pairs. Live Darwin direct trains
+    when a key is configured; otherwise deterministic DEMO
+    journeys (direct + one-change, every journey demo=True with a
+    DEMO note) so the planner works end to end without a key.
+    ``when`` defaults to now (Europe/London; naive means London).
+    """
+    from_crs = str(from_crs or "").strip().upper()
+    to_crs = str(to_crs or "").strip().upper()
+    if not from_crs or not to_crs or from_crs == to_crs:
+        return []
+    if when is None:
+        anchor = datetime.now(_LONDON_TZ)
+    elif when.tzinfo is None:
+        anchor = when.replace(tzinfo=_LONDON_TZ)
+    else:
+        anchor = when.astimezone(_LONDON_TZ)
+    if darwin_configured():
+        return _live_plan(from_crs, to_crs, anchor, from_name, to_name)
+    return _demo_plan(from_crs, to_crs, anchor, from_name, to_name)

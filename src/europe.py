@@ -57,6 +57,10 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from src.cache import TTLCache
+from src.journey_model import journey as _jm_journey
+from src.journey_model import leg as _jm_leg
+from src.journey_model import sort_journeys as _jm_sort_journeys
+from src.journey_model import station as _jm_station
 
 TIMEOUT = 20
 UA_IT = "Mozilla/5.0 (uk-train-tracker/0.1)"
@@ -739,6 +743,153 @@ class ItalyProvider:
         }
 
 
+    def plan(self, from_id: str, to_id: str, when: datetime | None,
+             from_name: str | None = None,
+             to_name: str | None = None) -> list[dict]:
+        """Direct trains only (v1): ViaggiaTreno has no journey
+        planner, so derive them from the departure board.
+
+        Candidates are departures from ``from_id`` at/after
+        ``when`` within the next ~2 hours (board rows=30). A
+        candidate is confirmed only when its route (calling
+        points) actually calls at ``to_id`` — the board alone
+        cannot say whether a train for somewhere beyond stops
+        here, and even a train terminating at ``to_id`` needs
+        its route for the arrival time/platform. Route fetches
+        are therefore the cost: bounded to 15, in parallel, and
+        shared through the existing details cache/coalescing.
+
+        Candidate selection within that bound: trains whose board
+        destination IS ``to_id`` are guaranteed to call, so take
+        up to 8 of those first (8 is the journey cap — fetching
+        more routes once 8 journeys are guaranteed buys nothing);
+        fill the remaining fetch budget with the earliest other
+        departures, which may call at ``to_id`` en route to
+        somewhere beyond. Cancelled trains are included, marked
+        cancelled, when their route confirms the call. A route
+        fetch failing for one candidate skips that candidate;
+        if every fetch fails the upstream error is raised rather
+        than pretending there are no trains.
+        """
+        from_id = str(from_id or "").strip().upper()
+        to_id = str(to_id or "").strip().upper()
+        if not from_id or not to_id or from_id == to_id:
+            return []
+        anchor = when or datetime.now(self.tz)
+        if anchor.tzinfo is None:
+            anchor = anchor.replace(tzinfo=self.tz)
+        else:
+            anchor = anchor.astimezone(self.tz)
+        board = self.get_board(from_id, kind="departure", rows=30,
+                               when=anchor)
+        window_end = anchor + timedelta(hours=2)
+        candidates: list[tuple[datetime, dict]] = []
+        for svc in board.get("services") or []:
+            dep = _italy_service_dep(svc, self.tz)
+            if dep is None or not (anchor <= dep <= window_end):
+                continue
+            if not svc.get("service_id"):
+                continue
+            candidates.append((dep, svc))
+        candidates.sort(key=lambda p: p[0])
+        terminating = [p for p in candidates
+                       if str(p[1].get("destination_crs") or "").upper()
+                       == to_id]
+        selected = terminating[:8]
+        chosen = {id(svc) for _, svc in selected}
+        for dep, svc in candidates:
+            if len(selected) >= 15:
+                break
+            if len(terminating) >= 8 and dep > selected[7][0]:
+                # 8 journeys already guaranteed and this train
+                # leaves after the last of them: not worth a
+                # route fetch. Earlier others still are — they
+                # may call en route and arrive sooner.
+                break
+            if id(svc) not in chosen:
+                selected.append((dep, svc))
+                chosen.add(id(svc))
+        if not selected:
+            return []
+
+        def fetch_route(pair):
+            dep, svc = pair
+            try:
+                return dep, svc, self.get_service_details(
+                    svc["service_id"]), None
+            except Exception as exc:  # noqa: BLE001 — per-candidate
+                return dep, svc, None, exc
+
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(8, len(selected))) as pool:
+            results = list(pool.map(fetch_route, selected))
+        failures = [exc for _, _, details, exc in results
+                    if details is None]
+        if len(failures) == len(results):
+            raise RuntimeError(
+                f"ViaggiaTreno journey search failed: {failures[0]}")
+        from_station = _jm_station(
+            from_name or board.get("station_name") or from_id,
+            from_id, "it")
+        journeys = []
+        for dep, svc, details, _exc in results:
+            if not details:
+                continue
+            calling = None
+            for point in details.get("calling_points") or []:
+                if str(point.get("crs") or "").upper() != to_id:
+                    continue
+                arr = _dt_from_epoch(point.get("scheduled_ts"), self.tz)
+                # The call must be after this departure (a route
+                # can in principle pass the destination before
+                # reaching the origin station on a loop working).
+                if arr is not None and arr > dep:
+                    calling = (arr, point)
+                    break
+            if calling is None:
+                continue
+            arr, point = calling
+            dep_platform = svc.get("platform") or None
+            arr_platform = point.get("platform") or None
+            journeys.append(_jm_journey(
+                legs=[_jm_leg(
+                    uid=svc.get("uid") or "",
+                    operator="Trenitalia",
+                    from_station=from_station,
+                    to_station=_jm_station(
+                        to_name or point.get("name") or to_id,
+                        to_id, "it"),
+                    dep=dep, arr=arr,
+                    dep_platform=dep_platform,
+                    arr_platform=arr_platform,
+                    platform_note=(None if dep_platform
+                                   else "platform not published"),
+                    delay_minutes=svc.get("delay_minutes"),
+                    cancelled=bool(svc.get("cancelled")),
+                    service_id=svc.get("service_id"),
+                    service_country="it")],
+                source=self.source, note="Direct trains"))
+        return _jm_sort_journeys(journeys)[:8]
+
+
+def _italy_service_dep(svc: dict, tz: ZoneInfo) -> datetime | None:
+    """Board service departure as an aware datetime: the epoch
+    when present (the real board always carries it), else the
+    scheduled_date + HH:MM pair."""
+    dep = _dt_from_epoch(svc.get("scheduled_ts"), tz)
+    if dep is not None:
+        return dep
+    date = svc.get("scheduled_date")
+    clock = svc.get("scheduled")
+    if date and clock:
+        try:
+            return datetime.fromisoformat(f"{date}T{clock}").replace(
+                tzinfo=tz)
+        except ValueError:
+            return None
+    return None
+
+
 # ---------------------------------------------------------------- Belgium
 
 BE_NOTE = "iRail (SNCB/NMBS) — community JSON API, no key. Rate limit 3 req/sec."
@@ -768,6 +919,37 @@ def _belgium_occupancy(raw) -> str | None:
     if tail in ("low", "medium", "high"):
         return tail
     return None
+
+
+# UIC country codes embedded in iRail station ids
+# (BE.NMBS.00<country><station>): connections can start/end
+# abroad (Paris Nord 87, Amsterdam 84, Luxembourg 82...), and
+# the leg's station country should say so, not claim Belgium.
+_BE_UIC_COUNTRIES = {"88": "be", "87": "fr", "84": "nl", "80": "de",
+                     "82": "lu", "83": "it", "81": "at", "85": "ch",
+                     "71": "es", "70": "uk"}
+
+
+def _belgium_station_country(info: dict) -> str:
+    m = re.fullmatch(r"BE\.NMBS\.00(\d{2})\d{5}",
+                     str((info or {}).get("id") or ""))
+    if m:
+        return _BE_UIC_COUNTRIES.get(m.group(1), "be")
+    return "be"
+
+
+def _belgium_delay_minutes(value) -> int | None:
+    """iRail delay seconds (string or int) -> whole minutes."""
+    if value is None or not str(value).lstrip("-").isdigit():
+        return None
+    return round(int(value) / 60)
+
+
+def _belgium_platform(value) -> str | None:
+    """iRail platform "?" (or blank/missing) means not shown:
+    None, never a guessed platform."""
+    platform = str(value or "").strip()
+    return platform if platform and platform != "?" else None
 
 
 class BelgiumProvider:
@@ -970,6 +1152,143 @@ class BelgiumProvider:
         if live_position:
             result["live_position"] = live_position
         return result
+
+
+    def plan(self, from_id: str, to_id: str, when: datetime | None,
+             from_name: str | None = None,
+             to_name: str | None = None) -> list[dict]:
+        """iRail connections: direct and changing journeys.
+
+        ``from_id``/``to_id`` are station names (this app's
+        Belgian id scheme); for border journeys they may be
+        foreign station names iRail knows (Paris Nord, ...).
+        Verified live 6 Dec 2026 (Brussels-South ->
+        Antwerp-Central direct, De Panne -> Eupen one change):
+        ``connection`` is a list (a single connection may be a
+        dict); each has ``departure``/``arrival`` nodes and,
+        only when changing, ``vias.via[]`` where each via has
+        an ``arrival`` node (the train you get off) and a
+        ``departure`` node (the train you get on). Node shape:
+        station + stationinfo, ``time`` epoch seconds
+        (scheduled; ``delay`` is separate seconds), ``platform``
+        ("?" when not shown), ``canceled`` "1"/"0", ``vehicle``
+        e.g. "BE.NMBS.IC3120" with ``vehicleinfo.number``, and
+        ``occupancy`` on departure nodes. Legs are therefore
+        departure->via[0].arrival, via[i].departure->
+        via[i+1].arrival, ..., via[-1].departure->arrival.
+        Raw payload cached 60s, minute-bucketed (the URL's own
+        precision), so refreshes share one upstream call.
+        """
+        from_id = str(from_id or "").strip()
+        to_id = str(to_id or "").strip()
+        if not from_id or not to_id or from_id == to_id:
+            return []
+        anchor = when or datetime.now(self.tz)
+        if anchor.tzinfo is None:
+            anchor = anchor.replace(tzinfo=self.tz)
+        else:
+            anchor = anchor.astimezone(self.tz)
+        bucket = anchor.replace(second=0, microsecond=0)
+        url = (f"{self.base}/connections/"
+               f"?from={urllib.parse.quote(from_id)}"
+               f"&to={urllib.parse.quote(to_id)}"
+               f"&date={bucket.strftime('%d%m%y')}"
+               f"&time={bucket.strftime('%H%M')}"
+               f"&format=json&lang=en&typeOfTransport=trains")
+        try:
+            data = _upstream_cache.get_or_fetch(
+                ("be-connections", from_id, to_id,
+                 int(bucket.timestamp())),
+                BOARD_CACHE_TTL_SECONDS,
+                lambda: _get_json(url, self.label))
+        except RuntimeError as exc:
+            raise RuntimeError(
+                f"iRail journey search failed: {exc}") from exc
+        if not isinstance(data, dict):
+            raise RuntimeError(
+                "iRail journey search returned unexpected data")
+        connections = data.get("connection") or []
+        if isinstance(connections, dict):
+            connections = [connections]
+        journeys = []
+        for conn in connections:
+            if not isinstance(conn, dict):
+                continue
+            journey = self._connection_journey(conn, from_name, to_name)
+            if journey:
+                journeys.append(journey)
+        return _jm_sort_journeys(journeys)[:8]
+
+    def _connection_journey(self, conn: dict, from_name, to_name):
+        departure = conn.get("departure") or {}
+        arrival = conn.get("arrival") or {}
+        vias = (conn.get("vias") or {}).get("via") or []
+        if isinstance(vias, dict):
+            vias = [vias]
+        # (get-on node, get-off node) per leg.
+        segments = []
+        get_on = departure
+        for via in vias:
+            if not isinstance(via, dict):
+                return None
+            segments.append((get_on, via.get("arrival") or {}))
+            get_on = via.get("departure") or {}
+        segments.append((get_on, arrival))
+        legs = []
+        for index, (dep_node, arr_node) in enumerate(segments):
+            dep = _dt_from_epoch(dep_node.get("time"), self.tz)
+            arr = _dt_from_epoch(arr_node.get("time"), self.tz)
+            if dep is None or arr is None:
+                return None
+            vehicle = str(dep_node.get("vehicle") or "")
+            walking = (str(dep_node.get("walking")) == "1"
+                       or str(arr_node.get("walking")) == "1"
+                       or not vehicle)
+            dep_platform = _belgium_platform(dep_node.get("platform"))
+            arr_platform = _belgium_platform(arr_node.get("platform"))
+            vinfo = dep_node.get("vehicleinfo") or {}
+            uid = str(vinfo.get("number")
+                      or vehicle.rsplit(".", 1)[-1] or "")
+            delay = _belgium_delay_minutes(dep_node.get("delay"))
+            if delay is None:
+                delay = _belgium_delay_minutes(arr_node.get("delay"))
+            dep_info = dep_node.get("stationinfo") or {}
+            arr_info = arr_node.get("stationinfo") or {}
+            dep_station_name = (dep_node.get("station")
+                                or dep_info.get("name") or "")
+            arr_station_name = (arr_node.get("station")
+                                or arr_info.get("name") or "")
+            if index == 0 and from_name:
+                dep_station_name = from_name
+            if index == len(segments) - 1 and to_name:
+                arr_station_name = to_name
+            legs.append(_jm_leg(
+                uid="" if walking else uid,
+                operator="Walk" if walking else "SNCB/NMBS",
+                # Belgian station ids in this app are names.
+                from_station=_jm_station(
+                    dep_station_name, dep_station_name,
+                    _belgium_station_country(dep_info)),
+                to_station=_jm_station(
+                    arr_station_name, arr_station_name,
+                    _belgium_station_country(arr_info)),
+                dep=dep, arr=arr,
+                dep_platform=None if walking else dep_platform,
+                arr_platform=None if walking else arr_platform,
+                platform_note=(
+                    "platform shown at station"
+                    if not walking
+                    and (dep_platform is None or arr_platform is None)
+                    else None),
+                delay_minutes=None if walking else delay,
+                cancelled=(str(dep_node.get("canceled")) == "1"
+                           or str(arr_node.get("canceled")) == "1"),
+                service_id=None if walking else vehicle,
+                service_country="be",
+                occupancy=(None if walking else
+                           _belgium_occupancy(
+                               dep_node.get("occupancy")))))
+        return _jm_journey(legs=legs, source=self.source)
 
 
 # ------------------------------------------------- Belgium disturbances

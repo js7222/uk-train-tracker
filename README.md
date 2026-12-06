@@ -106,9 +106,37 @@ DARWIN_API_KEY=<your key> .venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
 | `GET /api/service?serviceId=...` | Calling points for one service |
 | `GET /api/route?country=uk\|it\|be\|de&serviceId=...` | Route polyline + train position for the map (see below) |
 | `GET /api/nearby?country=uk\|it\|be\|de&serviceId=...` | Tracked route + up to 12 other trains (LOD superset; 8 drawn at default zoom), each with a `match` field (see below) |
+| `GET /api/journey?from_country=it&from_id=S02593&to_country=it&to_id=S02712` | Journey planner: trains from/to with times, platforms, direct or changes (see below) |
 | `GET /api/history?station=HRH&date=YYYY-MM-DD` | Stored snapshots |
 | `GET /api/stats?station=HRH&days=7` | Punctuality stats from history |
 | `GET/POST/DELETE /api/watchlist` | Stations polled automatically |
+
+## Journey planner
+
+The Track tab's third mode, **Journey**, answers "departure station
+to destination station — which trains, when, and what platform".
+From/To boxes reuse the unified station search (all countries,
+country-tagged, progressive results); results are direct trains
+first, then by arrival, each leg showing its departure platform
+prominently, delay/cancellation, and "Direct" or "1 change at X ·
+wait N min". Tapping a leg tracks that train. Depart-after
+defaults to now (the replay clock when replay is active). Links
+share as `#pane=track&mode=journey&from_country=uk&from=LBG&to_country=uk&to=TBD`.
+
+`GET /api/journey` (src/journey.py, 60s cache, minute-bucketed
+anchor) routes each query to the provider that can answer it:
+Austria/Switzerland/Belgium use their native connections APIs
+(changes included); Italy derives direct trains from the departure
+board confirmed against calling points; France/Spain compute
+direct trains from their GTFS timetables; cross-border goes via
+ÖBB Scotty (AT/DE/Italian corridor, incl. Nightjet Venezia→Wien),
+SNCF static (France↔Italy/Spain/Belgium/Switzerland), opendata.ch
+(Italy↔Switzerland) or iRail (Belgium borders). UK is labelled
+DEMO until the Darwin key lands, when the same code path returns
+live direct trains via Darwin's filterCrs. Platforms are never
+invented: where a source does not publish one, the result says so
+("platform announced later" in France, "platform not published"
+for Spanish long-distance, "platform shown at station" elsewhere).
 
 ## Track a train — live map
 

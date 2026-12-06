@@ -66,6 +66,13 @@ time), then JourneyDetails on the found jid.
 Caching: raw upstream payloads in a TTLCache with coalescing —
 boards/details 60s, search 300s. One retry on timeout; other
 upstream failures raise RuntimeError with a clear message.
+
+Journey planner: plan() is Scotty TripSearch (depLocL/arrLocL
+lids, outDate/outTime, numF, PROD 63) behind the normalised
+src.journey_model shapes; foreign extId endpoints are accepted
+(Nightjet Venezia -> Wien direct verified live), and
+resolve_ext_id() maps a station name to an extId retaining
+foreign rail stations for cross-border endpoint resolution.
 """
 from __future__ import annotations
 
@@ -79,6 +86,10 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from src.cache import TTLCache
+from src.journey_model import journey as _journey
+from src.journey_model import leg as _leg
+from src.journey_model import sort_journeys
+from src.journey_model import station as _station
 
 TIMEOUT = 20
 UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -90,6 +101,15 @@ AID = "OWDL4fE4ixNiPBBm"
 BOARD_CACHE_TTL_SECONDS = 60.0
 DETAILS_CACHE_TTL_SECONDS = 60.0
 SEARCH_CACHE_TTL_SECONDS = 300.0
+PLAN_CACHE_TTL_SECONDS = 60.0
+
+# UIC prefix -> country, fallback when a TripSearch locL entry
+# carries no countryCodeL (foreign legs included).
+_COUNTRY_BY_PREFIX = {
+    "81": "at", "83": "it", "80": "de", "85": "ch", "87": "fr",
+    "79": "si", "55": "hu", "54": "cz", "56": "sk", "51": "pl",
+    "84": "nl", "88": "be", "71": "es", "70": "gb",
+}
 _cache = TTLCache(max_entries=400)
 
 AT_NOTE = (
@@ -524,6 +544,48 @@ class AustriaProvider:
                 break
         return out
 
+    def resolve_ext_id(self, name: str) -> tuple[str, str] | None:
+        """Station name -> (extId, display name) for journey
+        endpoints, RETAINING foreign rail stations (unlike
+        search_stations, which is Austrian-only): LocMatch
+        "Venezia Santa Lucia" -> ("8300094", ...). Seeds answer
+        first (LocMatch buries Wien Hbf). Cached via _loc_match.
+        None when nothing rail-like matches the name."""
+        query = (name or "").strip()
+        if not query:
+            return None
+        for seed in SEED_STATIONS:
+            names = [seed["stationName"], *seed["aliases"]]
+            if any(_fold(n) == _fold(query) for n in names):
+                return seed["stationId"], seed["stationName"]
+        res = self._loc_match(query)
+        loc_l = (res.get("match") or {}).get("locL") or []
+        _learn_names(loc_l)
+        candidates = []
+        for loc in loc_l:
+            if not isinstance(loc, dict):
+                continue
+            if loc.get("type") != "S" or not loc.get("extId"):
+                continue
+            p_cls = loc.get("pCls")
+            if isinstance(p_cls, int) and (p_cls & 63) == 0:
+                continue  # pure U-Bahn/tram stop, not rail
+            loc_name = str(loc.get("name") or "")
+            if not loc_name or re.search(r"\(U\d*\)\s*$", loc_name):
+                continue
+            rank = _search_rank(loc_name, query)
+            if rank is None:
+                continue
+            candidates.append((
+                (rank, 1 if loc.get("meta") else 0,
+                 -(p_cls if isinstance(p_cls, int) else 0),
+                 len(loc_name)),
+                str(loc["extId"]), _clean_name(loc_name)))
+        if not candidates:
+            return None
+        candidates.sort(key=lambda c: c[0])
+        return candidates[0][1], candidates[0][2]
+
     # -- boards ---------------------------------------------------
 
     def _parse_board(self, res: dict, station_id: str,
@@ -908,6 +970,183 @@ class AustriaProvider:
                 f"from {origin_id} at {dep[:2]}:{dep[2:]} "
                 f"on {date_str}")
         return self._details_for_jid(chosen[2], service_id)
+
+    # -- journey planner ------------------------------------------
+
+    def _trip_search_raw(self, from_id: str, to_id: str,
+                         anchor: datetime,
+                         from_name: str | None,
+                         to_name: str | None) -> dict:
+        """Raw TripSearch res, cached/coalesced 60s on a
+        minute-bucketed anchor. Verified live 6 Dec 2026
+        (Wien Hbf -> Salzburg Hbf, Venezia Santa Lucia ->
+        Wien Hbf incl. NJ 40236 direct). Exactly these fields:
+        unknown fields are fatal PARSE errors in mgate.
+        Endpoints may be foreign extIds; no Austrian-only
+        filtering here."""
+        bucket = anchor.astimezone(self.tz).replace(second=0,
+                                                    microsecond=0)
+
+        def lid(ext_id: str, name: str | None) -> str:
+            label = (name or _known_names.get(ext_id) or ext_id)
+            return f"A=1@O={_clean_name(label)}@L={ext_id}@"
+
+        req = {
+            "depLocL": [{"lid": lid(from_id, from_name),
+                         "type": "S"}],
+            "arrLocL": [{"lid": lid(to_id, to_name), "type": "S"}],
+            "outDate": bucket.strftime("%Y%m%d"),
+            "outTime": bucket.strftime("%H%M%S"),
+            "numF": 8,
+            # 63 = rail product classes only, as on boards.
+            "jnyFltrL": [{"type": "PROD", "mode": "INC",
+                          "value": "63"}],
+        }
+        return _cache.get_or_fetch(
+            ("at-plan", from_id, to_id,
+             bucket.strftime("%Y%m%d%H%M")),
+            PLAN_CACHE_TTL_SECONDS,
+            lambda: self._mgate("TripSearch", req))
+
+    def plan(self, from_id: str, to_id: str,
+             when: datetime | None = None,
+             from_name: str | None = None,
+             to_name: str | None = None) -> list[dict]:
+        """Journey planner: Scotty TripSearch -> normalised
+        journeys (src.journey_model), direct first then by
+        arrival, capped at 8. ``when`` may be naive (read as
+        Europe/Vienna) or aware. Empty list when Scotty finds
+        no connection; RuntimeError on upstream failure.
+
+        Parsing notes (live payload): outConL[] connections,
+        each with ``date`` (the base date for section times;
+        8-digit DDHHMMSS carries a day offset from it, e.g.
+        NJ 40236 arr "01075800" = next-day 07:58) and secL[]
+        sections. JNY sections are rail legs; WALK/TRSF
+        sections are skipped (changes = legs - 1 still matches
+        the connection's ``chg``). Section dep/arr are stop
+        dicts: dTimeS/dTimeR, aTimeS/aTimeR, platforms
+        dPltfR/dPltfS + aPltfR/aPltfS (realtime wins, via
+        _platform). Leg times are scheduled; delay_minutes is
+        realtime-minus-scheduled at departure (arrival as
+        fallback), None when no realtime is published.
+        Foreign legs often publish no platform: dep_platform
+        is then None with platform_note "platform shown at
+        station" — never invented."""
+        from_id = self._normalise_station(str(from_id or ""))
+        to_id = self._normalise_station(str(to_id or ""))
+        if not from_id or not to_id:
+            raise RuntimeError(
+                f"{self.label} journey search needs both stations")
+        anchor = self._anchor(when)
+        res = self._trip_search_raw(from_id, to_id, anchor,
+                                    from_name, to_name)
+        common = res.get("common") or {}
+        loc_l = common.get("locL") or []
+        prod_l = common.get("prodL") or []
+        op_l = common.get("opL") or []
+        _learn_names(loc_l)
+
+        def station_of(stop: dict, fallback_id: str,
+                       fallback_name: str | None) -> dict:
+            loc = _lookup(loc_l, stop.get("locX"))
+            ext_id = str(loc.get("extId") or fallback_id or "")
+            name = (_clean_name(loc.get("name") or "")
+                    or _known_names.get(ext_id)
+                    or fallback_name or ext_id)
+            codes = loc.get("countryCodeL") or []
+            country = (str(codes[0]).lower() if codes else
+                       _COUNTRY_BY_PREFIX.get(ext_id[:2], ""))
+            return _station(name, ext_id, country)
+
+        journeys: list[dict] = []
+        seen: set[tuple] = set()
+        for con in res.get("outConL") or []:
+            if not isinstance(con, dict):
+                continue
+            base_date = (_parse_yyyymmdd(con.get("date"))
+                         or anchor.date())
+            legs: list[dict] = []
+            broken = False
+            for sec in con.get("secL") or []:
+                if not isinstance(sec, dict):
+                    continue
+                jny = sec.get("jny")
+                if sec.get("type") != "JNY" \
+                        or not isinstance(jny, dict):
+                    continue  # WALK / TRSF: not a rail leg
+                stops = jny.get("stopL") or []
+                dep_stop = sec.get("dep") or (
+                    stops[0] if stops else {})
+                arr_stop = sec.get("arr") or (
+                    stops[-1] if stops else {})
+                dep_dt = _parse_hafas_time(
+                    dep_stop.get("dTimeS"), base_date, self.tz)
+                arr_dt = _parse_hafas_time(
+                    arr_stop.get("aTimeS"), base_date, self.tz)
+                if dep_dt is None or arr_dt is None:
+                    broken = True
+                    break
+                delay = None
+                for sched_key, real_key, sched_dt in (
+                        ("dTimeS", "dTimeR", dep_dt),
+                        ("aTimeS", "aTimeR", arr_dt)):
+                    real_dt = _parse_hafas_time(
+                        (dep_stop if sched_key.startswith("d")
+                         else arr_stop).get(real_key),
+                        base_date, self.tz)
+                    if real_dt is not None:
+                        delay = round(
+                            (real_dt - sched_dt).total_seconds()
+                            / 60)
+                        break
+                cancelled = bool(
+                    sec.get("isCncl") or jny.get("isCncl")
+                    or dep_stop.get("dCncl")
+                    or arr_stop.get("aCncl"))
+                prod = _lookup(prod_l, jny.get("prodX"))
+                if not prod:
+                    prod = _lookup(prod_l, dep_stop.get("dProdX"))
+                operator = _lookup(
+                    op_l, prod.get("oprX")).get("name") or ""
+                fields = _jid_fields(jny.get("jid") or "")
+                number = _prod_number(prod)
+                date_str = (str(jny.get("trainStartDate") or "")
+                            or str(jny.get("date") or ""))
+                origin_id = fields.get("1S") or ""
+                dep_hhmm = _jid_hhmm(fields.get("1T"))
+                service_id = None
+                if number and origin_id and dep_hhmm \
+                        and _parse_yyyymmdd(date_str) is not None:
+                    service_id = (f"AT:{number}:{date_str}:"
+                                  f"{origin_id}:{dep_hhmm}")
+                dep_platform = _platform(dep_stop, "d") or None
+                legs.append(_leg(
+                    uid=_uid(prod),
+                    operator=operator,
+                    from_station=station_of(dep_stop, from_id,
+                                            from_name),
+                    to_station=station_of(arr_stop, to_id,
+                                          to_name),
+                    dep=dep_dt, arr=arr_dt,
+                    dep_platform=dep_platform,
+                    arr_platform=_platform(arr_stop, "a") or None,
+                    platform_note=(None if dep_platform else
+                                   "platform shown at station"),
+                    delay_minutes=delay,
+                    cancelled=cancelled,
+                    service_id=service_id,
+                    service_country="at"))
+            if broken or not legs:
+                continue
+            key = tuple((leg["uid"], leg["dep_ts"], leg["arr_ts"])
+                        for leg in legs)
+            if key in seen:
+                continue
+            seen.add(key)
+            journeys.append(_journey(legs=legs, source=self.source,
+                                     note=self.note))
+        return sort_journeys(journeys)[:8]
 
     def find_journey(self, number, date_yyyymmdd, station_extid,
                      approx_hhmm=None) -> dict | None:

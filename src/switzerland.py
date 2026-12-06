@@ -102,6 +102,12 @@ the requested service_id, mirroring Austria.
 Caching: raw upstream payloads in a TTLCache with coalescing —
 boards/details 60s, search 300s. One retry on timeout; other
 upstream failures raise RuntimeError with a clear message.
+
+Journey planner: plan() is opendata.ch /connections (from/to id
+or name, date/time, limit, transportations[]=train) behind the
+normalised src.journey_model shapes; unlike boards, connections
+carry the Italian leg (Milano Centrale -> Zürich HB verified
+live), though foreign platforms are still unpublished.
 """
 from __future__ import annotations
 
@@ -116,6 +122,10 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from src.cache import TTLCache
+from src.journey_model import journey as _journey
+from src.journey_model import leg as _leg
+from src.journey_model import sort_journeys
+from src.journey_model import station as _station
 
 TIMEOUT = 20
 UA = "uk-train-tracker/0.1"
@@ -125,6 +135,7 @@ SEARCH_BASE = "https://search.ch/timetable/api"
 BOARD_CACHE_TTL_SECONDS = 60.0
 DETAILS_CACHE_TTL_SECONDS = 60.0
 SEARCH_CACHE_TTL_SECONDS = 300.0
+PLAN_CACHE_TTL_SECONDS = 60.0
 _cache = TTLCache(max_entries=400)
 
 CH_NOTE = (
@@ -1144,6 +1155,179 @@ class SwitzerlandProvider:
                 f"{self.label} could not resolve train {number} "
                 f"on {date_str} from service id {service_id}")
         return self._parse_trip(trip, service_id)
+
+    # -- journey planner ------------------------------------------
+
+    def _connections_raw(self, from_query: str, to_query: str,
+                         anchor: datetime) -> dict:
+        """Raw opendata.ch /connections payload, cached/
+        coalesced 60s on a minute-bucketed anchor. Verified
+        live 6 Dec 2026 (Zürich HB 8503000 -> Bern 8507000 by
+        id; Milano Centrale by name -> Zürich HB cross-border).
+        from/to accept a station id or a name."""
+        bucket = self._bucket(anchor.astimezone(self.tz))
+        params = [("from", from_query), ("to", to_query),
+                  ("date", bucket.strftime("%Y-%m-%d")),
+                  ("time", bucket.strftime("%H:%M")),
+                  ("limit", 8),
+                  ("transportations[]", "train")]
+        url = (f"{self.opendata_base}/connections?"
+               + urllib.parse.urlencode(params))
+        return _cache.get_or_fetch(
+            ("ch-plan", from_query, to_query,
+             bucket.strftime("%Y%m%d%H%M")),
+            PLAN_CACHE_TTL_SECONDS, lambda: self._get_json(url))
+
+    def plan(self, from_id: str, to_id: str,
+             when: datetime | None = None,
+             from_name: str | None = None,
+             to_name: str | None = None) -> list[dict]:
+        """Journey planner: opendata.ch /connections ->
+        normalised journeys (src.journey_model), direct first
+        then by arrival, capped at 8. ``when`` may be naive
+        (read as Europe/Zurich) or aware. Empty list when no
+        connection is found; RuntimeError on upstream failure.
+
+        Endpoint ids may be foreign (Milano Centrale 8301700):
+        Swiss data starts at the border for boards, but
+        /connections carries the Italian leg. If a numeric id
+        resolves to a different station than asked (or to no
+        connection at all) and a name was supplied, the search
+        is retried once by name — a translated foreign id is
+        not always opendata.ch's id for that station.
+
+        Parsing notes (live payload): connections[].sections[]
+        with journey {name (padded train number), category,
+        number (line, or the padded number for EC/IC — _uid
+        handles both), operator, capacity2nd, trip {id, date}}
+        plus departure/arrival stop blocks {station {id, name},
+        departure/arrival ISO, delay, platform, prognosis
+        {platform, capacity2nd}}. Walk sections have journey
+        null and are skipped (changes = legs - 1). Leg times
+        are scheduled; delay_minutes is the departure delay
+        (arrival as fallback), None when unpublished. Foreign
+        stops publish no platform: dep_platform is then None
+        with platform_note "platform shown at station"."""
+        from_query = self._normalise_station(str(from_id or "")) \
+            or (from_name or "").strip()
+        to_query = self._normalise_station(str(to_id or "")) \
+            or (to_name or "").strip()
+        if not from_query or not to_query:
+            raise RuntimeError(
+                f"{self.label} journey search needs both stations")
+        anchor = self._anchor(when)
+        payload = self._connections_raw(from_query, to_query,
+                                        anchor)
+        if not isinstance(payload, dict) \
+                or not isinstance(payload.get("connections"), list):
+            raise RuntimeError(
+                f"{self.label} returned no connections data for "
+                f"{from_query} -> {to_query}")
+
+        def endpoint_mismatch(block, query: str) -> bool:
+            # A numeric id that resolved to a different station
+            # id upstream: the id was not this station's.
+            if not query.isdigit() or not isinstance(block, dict):
+                return False
+            resolved = str(block.get("id") or "")
+            return bool(resolved) and resolved != query
+
+        name_from = (from_name or "").strip()
+        name_to = (to_name or "").strip()
+        if (name_from or name_to) and (
+                not payload["connections"]
+                or endpoint_mismatch(payload.get("from"), from_query)
+                or endpoint_mismatch(payload.get("to"), to_query)):
+            retry_from = name_from or from_query
+            retry_to = name_to or to_query
+            if (retry_from, retry_to) != (from_query, to_query):
+                retry = self._connections_raw(retry_from, retry_to,
+                                              anchor)
+                if isinstance(retry, dict) and isinstance(
+                        retry.get("connections"), list) \
+                        and retry["connections"]:
+                    payload = retry
+
+        journeys: list[dict] = []
+        seen: set[tuple] = set()
+        for con in payload["connections"]:
+            if not isinstance(con, dict):
+                continue
+            legs: list[dict] = []
+            broken = False
+            for sec in con.get("sections") or []:
+                if not isinstance(sec, dict):
+                    continue
+                jny = sec.get("journey")
+                if not isinstance(jny, dict):
+                    continue  # walk section: not a rail leg
+                dep_stop = sec.get("departure") or {}
+                arr_stop = sec.get("arrival") or {}
+                dep_dt = self._parse_iso(dep_stop.get("departure"))
+                arr_dt = self._parse_iso(arr_stop.get("arrival"))
+                if dep_dt is None or arr_dt is None:
+                    broken = True
+                    break
+
+                def station_of(stop: dict) -> dict:
+                    station = stop.get("station") or {}
+                    _learn_opendata_station(station)
+                    station_id = str(station.get("id") or "")
+                    return _station(
+                        str(station.get("name") or "").strip()
+                        or _known_names.get(station_id)
+                        or station_id,
+                        station_id,
+                        _country_for_id(station_id) or "")
+
+                delay = _delay_value(dep_stop.get("delay"))
+                if delay is None:
+                    delay = _delay_value(arr_stop.get("delay"))
+                cancelled = bool(
+                    jny.get("cancelled") or sec.get("cancelled")
+                    or dep_stop.get("cancelled")
+                    or arr_stop.get("cancelled"))
+                train = _train_number(jny.get("name"))
+                trip = jny.get("trip") or {}
+                trip_id = str(trip.get("id") or "").strip()
+                service_id = None
+                if trip_id and train is not None:
+                    trip_day = _parse_yyyymmdd(trip.get("date")) \
+                        or dep_dt.date()
+                    service_id = (f"CH:{trip_day:%Y%m%d}:{train}:"
+                                  f"{trip_id}")
+                occupancy = _occupancy(jny.get("capacity2nd"))
+                if occupancy is None:
+                    occupancy = _occupancy(
+                        (dep_stop.get("prognosis") or {})
+                        .get("capacity2nd"))
+                dep_platform = _platform(dep_stop) or None
+                legs.append(_leg(
+                    uid=_uid(jny.get("category"),
+                             jny.get("number"), jny.get("name")),
+                    operator=_operator(jny.get("operator")),
+                    from_station=station_of(dep_stop),
+                    to_station=station_of(arr_stop),
+                    dep=dep_dt, arr=arr_dt,
+                    dep_platform=dep_platform,
+                    arr_platform=_platform(arr_stop) or None,
+                    platform_note=(None if dep_platform else
+                                   "platform shown at station"),
+                    delay_minutes=delay,
+                    cancelled=cancelled,
+                    service_id=service_id,
+                    service_country="ch",
+                    occupancy=occupancy))
+            if broken or not legs:
+                continue
+            key = tuple((leg["uid"], leg["dep_ts"], leg["arr_ts"])
+                        for leg in legs)
+            if key in seen:
+                continue
+            seen.add(key)
+            journeys.append(_journey(legs=legs, source=self.source,
+                                     note=self.note))
+        return sort_journeys(journeys)[:8]
 
     def find_journey(self, number, date_yyyymmdd, station_id,
                      approx_hhmm=None) -> dict | None:
