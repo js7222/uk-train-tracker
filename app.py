@@ -2256,6 +2256,12 @@ function showRetainedTrain() {
 // Treviso Centrale got 17079 Venezia -> Portogruaro, retained
 // from earlier browsing, search box still saying Treviso.)
 async function openTrainFromStationToggle(station) {
+  const startCurrentKey = trackCurrent
+    ? serviceKey(trackCurrent.serviceId) : null;
+  const superseded = () => trackMode !== 'train' || !trackSelected
+    || trackSelected.key !== station.key
+    || (trackCurrent ? serviceKey(trackCurrent.serviceId) : null)
+      !== startCurrentKey;
   const calls = retainedTrainCallsAtStation(station);
   if (calls === true) { showRetainedTrain(); return; }
   if (calls === null && trackCurrent) {
@@ -2264,8 +2270,7 @@ async function openTrainFromStationToggle(station) {
     document.getElementById('trackInfo').innerHTML =
       '<p>Loading train…</p>';
     await loadRoute(false);
-    if (trackMode !== 'train' || !trackSelected
-        || trackSelected.key !== station.key) return;
+    if (superseded()) return;
     if (retainedTrainCallsAtStation(station) === true) return;
   }
   // Next departure from this station, from the loaded board
@@ -2281,8 +2286,7 @@ async function openTrainFromStationToggle(station) {
       deps = await fetchBoard(station.country, station.key,
         'departure', 30);
     } catch (e) { deps = null; }
-    if (trackMode !== 'train' || !trackSelected
-        || trackSelected.key !== station.key) return;
+    if (superseded()) return;
   }
   const nowS = Date.now() / 1000;
   const upcoming = ((deps && deps.services) || [])
@@ -2401,6 +2405,12 @@ function startTracking(countryArg, serviceIdArg, hint) {
     return;
   }
   const country = countryArg || countryFromServiceId(serviceId);
+  // A pick wins over every async completion already in flight:
+  // late search/board/graph renders for the previous selection
+  // must not repaint over this train (end-user report 6 Dec
+  // 2026: picked train showed briefly, then the diagram
+  // reverted to the general all-trains diagram).
+  trackSearchSeq++;
   const sameTrain = trackCurrent
     && serviceKey(trackCurrent.serviceId) === serviceKey(serviceId);
   if (!sameTrain) {
@@ -2853,6 +2863,7 @@ function submitTrackSearch(event) {
   trackUnifiedSearch();
 }
 function trackPickStation(country, name, code) {
+  trackSearchSeq++;  // late search renders must not repaint results
   const st = {name: name, code: code};
   trackSearchStation = {country: country,
     key: stationKeyFor(country, st), name: name};
@@ -4074,7 +4085,11 @@ function renderStopsList(r, clockMs, rebuild) {
 // background refresh runs: the list is never blanked to "Loading…"
 // over data we already have.
 function renderLoadedRoute(r, fit, myKey) {
-  updateTrackInfo(r, replayClockMs());
+  if (!trackCurrent
+      || serviceKey(trackCurrent.serviceId) !== serviceKey(r.service_id)) {
+    return;  // superseded selection: never repaint over the pick
+  }
+  if (trackMode === 'train') updateTrackInfo(r, replayClockMs());
   // Stops come from this same payload: render them with the
   // route, from cache or fresh fetch alike, no extra request.
   renderStopsList(r, replayClockMs(), true);
@@ -4090,7 +4105,7 @@ function renderLoadedRoute(r, fit, myKey) {
   }
   const others = sanitizeOthers(trackData.others, r.service_id);
   trackData.others = others;
-  if (others.length) renderNearbyList(others);
+  if (others.length && trackMode === 'train') renderNearbyList(others);
   // Only write "Loading…" when a nearby fetch is about to start
   // and nothing is on hand: a refresh while one is already in
   // flight must leave the section alone, a refresh after a nearby
@@ -4099,7 +4114,8 @@ function renderLoadedRoute(r, fit, myKey) {
   // starting a load is exactly the oscillation that made the
   // section look stuck for ever — and a cached list (even an empty
   // one) is applied by loadNearby without a fetch.
-  else if (!nearbyHit && nearbyInFlightKey !== myKey && !nearbyFailed) {
+  else if (trackMode === 'train' && !nearbyHit
+      && nearbyInFlightKey !== myKey && !nearbyFailed) {
     document.getElementById('nearbyList').innerHTML = '<p>Loading other trains…</p>';
   }
   // Fit the map bounds only the first time a route loads (when the
@@ -4246,7 +4262,10 @@ async function loadRoute(fit, force) {
 // Put an other-trains list (fresh fetch or cache) on screen:
 // list first, then branches. Returns false when rendering failed
 // (the failure latch is set and "unavailable" is shown).
-function applyNearby(others, note) {
+function applyNearby(others, note, myKey) {
+  if (!trackCurrent) return false;
+  if (myKey && trackCurrent.country + ':' + trackCurrent.serviceId
+      !== myKey) return false;
   const box = document.getElementById('nearbyList');
   // Drop anything unusable before rendering: a null or
   // position-less summary would throw inside nearbyRow /
@@ -4294,7 +4313,7 @@ async function loadNearby(myKey, force) {
     // Switching back to a train, or a refresh within the TTL:
     // the list is already on hand — apply it, fetch nothing.
     nearbyTotalOthers = cached.value.totalOthers || 0;
-    applyNearby(cached.value.others, cached.value.note);
+    applyNearby(cached.value.others, cached.value.note, myKey);
     return;
   }
   // Stale-while-revalidate: a stale list (revisit, reload from
@@ -4303,7 +4322,7 @@ async function loadNearby(myKey, force) {
   const refreshingStale = !!(cached && !cached.fresh);
   if (refreshingStale) {
     nearbyTotalOthers = cached.value.totalOthers || 0;
-    applyNearby(cached.value.others, cached.value.note);
+    applyNearby(cached.value.others, cached.value.note, myKey);
     setUpdating(1);
   }
   const seq = ++nearbySeq;
@@ -4336,7 +4355,7 @@ async function loadNearby(myKey, force) {
         routeCacheKey(trackCurrent.country, trackCurrent.serviceId, atParam),
         data.tracked, 48);
     }
-    applyNearby(others, data.note);
+    applyNearby(others, data.note, myKey);
   } catch (e) {
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     if (seq !== nearbySeq) return;
@@ -4921,7 +4940,7 @@ async function computeStationLines(country, key, name, depsBoard, arrsBoard,
   const retainedCurrent = retained
     && retained.bucket === stationLinesBucket()
     && retained.signature === signature;
-  const selectedHere = () => trackSelected
+  const selectedHere = () => trackMode === 'station' && trackSelected
     && trackSelected.kind === 'station'
     && trackSelected.key === key && trackSelected.country === country;
   if (retainedCurrent && retained.complete) {
@@ -5082,7 +5101,15 @@ async function computeStationLines(country, key, name, depsBoard, arrsBoard,
   };
   const updateStatus = () => {
     if (prefetch || !selectedHere()) return;
-    if (wave1Done >= wave1Total) { setDiagramStatus(''); return; }
+    const elapsed = Date.now() - startedAt;
+    // Counter completes with the default-tier graph: once most
+    // wave-1 routes are drawn (or a hard cap passes) the slow
+    // tail and wave-2 superset finish silently — Venezia graph
+    // sat on "Drawing routes… 10 of 13" for ~a minute while the
+    // main routes were visible in seconds (6 Dec 2026).
+    if (wave1Done >= wave1Total
+        || (elapsed > 6000 && wave1Done > 0)
+        || elapsed > 12000) { setDiagramStatus(''); return; }
     // Plain wording first; a count only once it is genuinely
     // taking a while (>2s), so fast draws never flash numbers.
     setDiagramStatus(Date.now() - startedAt > 2000
@@ -7647,6 +7674,11 @@ function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
     loadingDeps: !!(loading && loading.dep),
     loadingArrs: !!(loading && loading.arr),
     noPastBoards: !!noPastBoards};
+  // Retained station is not the shown view: a late board/graph
+  // completion after picking a train must not rebuild the panel,
+  // overwrite the search box/hash, or start the general graph
+  // over the picked train. State above is retained for toggle.
+  if (trackMode !== 'station') return;
   if (trackSelected && trackSelected.key === key
       && trackSelected.country === country) {
     trackSelected.name = titleName;
@@ -7847,7 +7879,7 @@ async function showStationDetails(country, station, nameArg, force) {
   let arrs = arrsHit ? arrsHit.value : null;
   const needDeps = force || !depsHit || !depsHit.fresh;
   const needArrs = force || !arrsHit || !arrsHit.fresh;
-  const stillSelected = () => trackSelected
+  const stillSelected = () => trackMode === 'station' && trackSelected
     && trackSelected.kind === 'station' && trackSelected.key === key
     && trackSelected.country === country;
   // Heading is already up. Boards render progressively: cached

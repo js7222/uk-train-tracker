@@ -344,8 +344,12 @@ fetched in priority chunks of 3 via `GET /api/station-routes`
 concurrency-capped at 6, slim station-point geometry, assembled
 chunk SWR-cached per ids+anchor), two chunks in flight, graph
 redrawing progressively as each chunk lands ("Drawing routes…
-X of Y" only after 2s); wave 2 (zoom superset) loads silently
-behind. Hover/touch on a station search result or stop row
+X of Y" only after 2s, and the counter clears once the main
+routes are drawn / after ~6s — a slow tail and wave 2, the
+zoom superset, finish silently behind it). A user pick always
+wins over async completions: late board/graph/nearby/search
+renders for a previous selection never repaint over the picked
+train/station. Hover/touch on a station search result or stop row
 prefetches boards + graph, so the click lands drawn. Leaflet
 polylines use the canvas renderer where available. Station map
 fit is hub-centred and bounded (~0.45°/0.75° cap) — a far
