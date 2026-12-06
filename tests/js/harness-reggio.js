@@ -23,6 +23,30 @@ const DOTS = [
   {name:'ROMA Termini',country:'it',lat:41.901,lon:12.501,code:'S08409',imp:1,tier:1},
   {name:'Milano Centrale',country:'it',lat:45.486,lon:9.205,code:'S01700',imp:1,tier:1},
   {name:'Torino Porta Nuova',country:'it',lat:45.062,lon:7.679,code:'',imp:1,tier:1},
+  // Coastal hubs seeded 6 Dec 2026 (Nominatim): without them
+  // Messina->Palermo / Reggio->Catania chorded the sea and
+  // Reggio->Roma detoured via Messina.
+  {name:'Milazzo',country:'it',lat:38.19786,lon:15.25812,code:'',imp:3,tier:3},
+  {name:'Barcellona Castroreale',country:'it',lat:38.15401,lon:15.19946,code:'',imp:3,tier:3},
+  {name:'Patti s Piero Patti',country:'it',lat:38.14698,lon:14.97536,code:'',imp:3,tier:3},
+  {name:'Sant Agata di Militello',country:'it',lat:38.07367,lon:14.64091,code:'',imp:3,tier:3},
+  {name:'Cefalu',country:'it',lat:38.0328,lon:14.01956,code:'',imp:3,tier:3},
+  {name:'Termini Imerese',country:'it',lat:37.97986,lon:13.70412,code:'',imp:3,tier:3},
+  {name:'Taormina Giardini',country:'it',lat:37.8454,lon:15.28273,code:'',imp:3,tier:3},
+  {name:'Giarre Riposto',country:'it',lat:37.73026,lon:15.19365,code:'',imp:3,tier:3},
+  {name:'Acireale',country:'it',lat:37.59571,lon:15.16176,code:'',imp:3,tier:3},
+  {name:'Augusta',country:'it',lat:37.24335,lon:15.21859,code:'',imp:3,tier:3},
+  {name:'Gioia Tauro',country:'it',lat:38.42351,lon:15.8975,code:'',imp:3,tier:3},
+  {name:'Rosarno',country:'it',lat:38.4887,lon:15.9701,code:'',imp:3,tier:3},
+  {name:'Vibo Valentia Pizzo',country:'it',lat:38.71467,lon:16.13989,code:'',imp:3,tier:3},
+  {name:'Amantea',country:'it',lat:39.13429,lon:16.0684,code:'',imp:3,tier:3},
+  {name:'Sapri',country:'it',lat:40.07797,lon:15.62717,code:'',imp:3,tier:3},
+  {name:'Ascea',country:'it',lat:40.14,lon:15.17,code:'',imp:4,tier:3},
+  {name:'Scalea s Domenica Talao',country:'it',lat:39.8084,lon:15.80131,code:'',imp:5,tier:3},
+  {name:'Diamante Buonvicino',country:'it',lat:39.67691,lon:15.82438,code:'',imp:5,tier:3},
+  {name:'Maratea',country:'it',lat:39.99503,lon:15.7098,code:'',imp:5,tier:3},
+  {name:'Policastro Bussentino',country:'it',lat:40.07651,lon:15.5285,code:'',imp:5,tier:3},
+  {name:'Praja Ajeta Tortora',country:'it',lat:39.90081,lon:15.78051,code:'',imp:5,tier:3},
 ];
 const hhmm = ms => { const d = new Date(ms);
   return String(d.getHours()).padStart(2,'0') + ':'
@@ -116,12 +140,21 @@ async function scenario(label, hash, chunkDelayMs, waitMs) {
   })()`);
   const markers = d.querySelectorAll('#trackMap .map-train-marker');
   const status = (d.getElementById('diagramStatus') || {}).textContent;
+  // Ferry label must be a real visible element (permanent
+  // marker / line label), not just text in a hidden tooltip:
+  // live Reggio map showed dashed strait but NO label.
+  const ferryLabels = [...d.querySelectorAll(
+    '.ferry-label-visible')].map(el => ({
+      text: el.textContent,
+      display: w.getComputedStyle(el).display,
+      visibility: w.getComputedStyle(el).visibility,
+      fontSize: w.getComputedStyle(el).fontSize}));
   console.log(label, JSON.stringify({firstMarkersAt, ferryAt,
-    markers: markers.length, status, state,
+    markers: markers.length, status, state, ferryLabels,
     chunkCalls: calls.filter(u => u.includes('station-routes')).length}));
   w.close();
   return {firstMarkersAt, ferryAt, markers: markers.length,
-    status, state};
+    status, state, ferryLabels};
 }
 (async () => {
   // Slow chunks (4s each, server cap territory): spines +
@@ -136,6 +169,11 @@ async function scenario(label, hash, chunkDelayMs, waitMs) {
   check('Reggio: traghetto label renders',
     reggio.ferryAt != null && reggio.ferryAt < 2500,
     'ferryAt=' + reggio.ferryAt);
+  check('Reggio map: ferry label element visible, readable',
+    reggio.ferryLabels.some(l => /traghetto \/ ferry/.test(l.text)
+      && l.display !== 'none' && l.visibility !== 'hidden'
+      && parseFloat(l.fontSize) >= 12),
+    JSON.stringify(reggio.ferryLabels));
   check('Reggio: map fit bounded near hub (zoom>=7, centre near Reggio)',
     reggio.state.zoom >= 7 && reggio.state.center
     && Math.abs(reggio.state.center[0] - 38.10) < 1.2
@@ -172,6 +210,77 @@ async function scenario(label, hash, chunkDelayMs, waitMs) {
     + '&view=map', 500, 3000);
   check('unknown hub: no placeholder loop, page alive',
     unknown.state.zoom != null, JSON.stringify(unknown.state));
+  // Line view: ferry label element visible there too.
+  const reggioLine = await scenario('reggio-line',
+    '#pane=track&mode=station&country=it&station=S11781'
+    + '&stationName=' + encodeURIComponent('REGGIO CAL CLE')
+    + '&view=line', 4000, 6000);
+  check('Reggio line: ferry label element visible',
+    reggioLine.ferryLabels.some(
+      l => /traghetto \/ ferry/.test(l.text)
+        && l.display !== 'none' && l.visibility !== 'hidden'),
+    JSON.stringify(reggioLine.ferryLabels));
+  // No non-ferry segment crosses the strait/Tyrrhenian sea
+  // box: Reggio spines/expansions stay coastal, Roma spine
+  // must not detour via Messina.
+  const dom2 = loadPage({fetch: makeFetch([], 100), hash: '',
+    width: 390});
+  const w2 = dom2.window;
+  w2.eval(`stationDotsData = ${JSON.stringify(DOTS)};`);
+  const sea = w2.eval(`(() => {
+    const hub = {name:'Reggio Calabria Centrale',
+      lat:38.10381, lon:15.63594};
+    const ends = {Palermo:[38.11,13.367], Roma:[41.901,12.501],
+      Siracusa:[37.06909,15.28074], Milano:[45.486,9.205]};
+    // Tyrrhenian/strait sea box west of the Calabria coast,
+    // north of Sicily: sampled segment points inside it are
+    // sea chords unless the segment is the ferry crossing.
+    const inSea = p =>
+      // Tyrrhenian west of the Calabria coast.
+      (p[0] > 38.3 && p[0] < 39.95 && p[1] > 13.0 && p[1] < 15.3)
+      // Strait / sea north of Sicily.
+      || (p[0] > 38.24 && p[0] < 38.7
+        && p[1] > 13.3 && p[1] < 15.52);
+    const bad = [];
+    const spines = {};
+    for (const [k, v] of Object.entries(ends)) {
+      const spine = spineStations('it', hub,
+        {name:k, lat:v[0], lon:v[1]}, false);
+      spines[k] = spine.map(s => s.name);
+      const seqs = [spine.map(s => [s.lat, s.lon])];
+      if (k !== 'Milano') {
+        seqs.push(expandCorridor([[hub.lat, hub.lon], v]).pts);
+      }
+      seqs.forEach(pts => {
+        for (let i = 1; i < pts.length; i++) {
+          const a = pts[i - 1], b = pts[i];
+          if (isFerryCrossing(a[0], a[1], b[0], b[1])) continue;
+          for (let t = 0.05; t < 1; t += 0.05) {
+            const p = [a[0] + (b[0] - a[0]) * t,
+                       a[1] + (b[1] - a[1]) * t];
+            if (inSea(p)) {
+              bad.push(k + ' ' + a + '->' + b);
+              break;
+            }
+          }
+        }
+      });
+    }
+    return {bad, spines};
+  })()`);
+  w2.close();
+  check('no non-ferry segment crosses strait/Tyrrhenian box',
+    sea.bad.length === 0, sea.bad.join('; '));
+  check('Reggio->Roma spine avoids Messina detour',
+    !sea.spines.Roma.some(n => /Messina/.test(n)),
+    sea.spines.Roma.join('>'));
+  check('Reggio->Palermo spine coastal via ferry ports',
+    sea.spines.Palermo.some(n => /Villa San Giovanni/.test(n))
+    && sea.spines.Palermo.some(n => /Cefalu|Milazzo|Barcellona/.test(n)),
+    sea.spines.Palermo.join('>'));
+  check('Reggio->Siracusa spine via Taormina coast',
+    sea.spines.Siracusa.some(n => /Taormina/.test(n)),
+    sea.spines.Siracusa.join('>'));
   summary('harness-reggio');
   process.exit(process.exitCode || 0);
 })().catch(e => { console.error(e); process.exitCode = 1; });

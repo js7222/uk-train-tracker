@@ -64,6 +64,21 @@ class TestStationDots(unittest.TestCase):
             geo.geocode_station("Gallipoli", "it"),
             (40.0575, 17.98806))
 
+    def test_sicily_calabria_coastal_dots_seeded(self):
+        # Without these, Reggio spines chorded Messina->Palermo
+        # across the Tyrrhenian and Reggio->Catania across the
+        # Ionian (live Reggio map, 6 Dec 2026). Nominatim
+        # railway coords, importance 3 so corridor routing
+        # picks them.
+        by_name = {d["name"]: d for d in self.dots
+                   if d["country"] == "it"}
+        for name in ["Milazzo", "Cefalu", "Termini Imerese",
+                     "Taormina Giardini", "Acireale", "Augusta",
+                     "Gioia Tauro", "Rosarno",
+                     "Vibo Valentia Pizzo", "Amantea"]:
+            self.assertIn(name, by_name)
+            self.assertEqual(by_name[name]["imp"], 3, name)
+
     def test_messina_strait_dots_carry_codes(self):
         # Reggio/Villa/Messina map hang (6 Dec 2026): dots had
         # no code and board names are abbreviated, so hub

@@ -754,6 +754,10 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 #diagramStatusSlot p{margin:0;line-height:20px}
 .lod-label{background:rgba(255,255,255,.85);border:1px solid #cbd5e1;border-radius:4px;padding:0 4px;font-size:11px;font-weight:bold;color:#b45309;box-shadow:none}
 .lod-label:before{display:none}
+.ferry-label-visible{display:block;background:rgba(255,255,255,.95);border:1.5px solid #b45309;border-radius:5px;padding:2px 7px;font-size:13px;font-weight:bold;color:#92400e;white-space:nowrap;box-shadow:0 1px 4px rgba(0,0,0,.25);z-index:1200}
+.ferry-label-marker{background:none;border:none}
+.station-graph-label.ferry-label-visible{font-size:12px;text-align:center}
+#trackLineInner .station-graph-label.ferry-label-visible{font-size:calc(12px*var(--lzc,1));line-height:calc(15px*var(--lzc,1))}
 .lod-station-label{color:#0b2a6b;font-weight:normal}
 .jump-to{display:inline-flex;gap:4px;align-items:center;white-space:nowrap}
 .jump-to input{min-width:0}
@@ -2801,7 +2805,10 @@ function setTrackView(view) {
 // view, spread note) so a failed or superseded load can never leave
 // a stale train on the map.
 function clearTrackRender() {
-  if (trackLayerGroup) trackLayerGroup.clearLayers();
+  if (trackLayerGroup) {
+    trackLayerGroup.clearLayers();
+    trackLayerGroup._ferryLabel = null;
+  }
   const lineInner = document.getElementById('trackLineInner');
   lineInner.innerHTML = '';
   lineInner.style.transform = '';
@@ -5709,9 +5716,38 @@ function isFerryCrossing(aLat, aLon, bLat, bLon) {
   const a = ferrySide(aLat, aLon), b = ferrySide(bLat, bLon);
   return !!a && !!b && a !== b;
 }
+// Broad strait side: Sicily island vs mainland Italy. A route
+// Reggio->Palermo crosses the strait even though Palermo is
+// far from it, so ferry ports must be inserted; a route
+// Reggio->Roma must NOT detour via Messina (same side), which
+// drew a long NW chord across the Tyrrhenian (live Reggio map,
+// 6 Dec 2026). Narrow isFerryCrossing above still decides
+// which single subsegment is dashed/labelled.
+function straitSide(lat, lon) {
+  if (lat == null || lon == null) return null;
+  if (lat < 36.6 || lat > 47.2 || lon < 6.5 || lon > 18.6) {
+    return null;
+  }
+  if (lat < 38.35 && lon < 15.585) return 'sicily';
+  return 'mainland';
+}
+function crossesStrait(aLat, aLon, bLat, bLon) {
+  const a = straitSide(aLat, aLon), b = straitSide(bLat, bLon);
+  return !!a && !!b && a !== b;
+}
+// Corridor candidates on the wrong side of the strait are
+// excluded when both endpoints are on the same side.
+function straitCandidateOk(fromLat, fromLon, toLat, toLon,
+                           candLat, candLon) {
+  const a = straitSide(fromLat, fromLon);
+  const b = straitSide(toLat, toLon);
+  if (!a || !b || a !== b) return true;
+  const c = straitSide(candLat, candLon);
+  return !c || c === a;
+}
 function ferryWaypoints(fromLat, fromLon, toLat, toLon) {
-  if (!isFerryCrossing(fromLat, fromLon, toLat, toLon)) return [];
-  const ordered = ferrySide(fromLat, fromLon) === 'mainland'
+  if (!crossesStrait(fromLat, fromLon, toLat, toLon)) return [];
+  const ordered = straitSide(fromLat, fromLon) === 'mainland'
     ? [FERRY_VILLA, FERRY_MARITTIMA]
     : [FERRY_MARITTIMA, FERRY_VILLA];
   // Skip a ferry port the segment already starts/ends at.
@@ -5745,6 +5781,24 @@ function pickCorridorCandidates(cands, len, maxPick) {
     if (picked.some(y => Math.abs(y.t - x.t) < minT)) return;
     picked.push(x);
   });
+  // Gap-fill: best-scoring picks can cluster at one end and
+  // leave a multi-degree chord at the other (Reggio->Roma
+  // expand picked only Latina, chord across the Tyrrhenian).
+  // Fill any progress gap longer than ~1deg with the
+  // best-scoring remaining candidate inside it.
+  for (let guard = 0; guard < maxPick; guard++) {
+    const sorted = picked.slice().sort((a, b) => a.t - b.t);
+    const bounds = [0].concat(sorted.map(x => x.t), [1]);
+    let filled = false;
+    for (let i = 1; i < bounds.length; i++) {
+      if ((bounds[i] - bounds[i - 1]) * len < 1.0) continue;
+      const inGap = byScore.find(x => !picked.includes(x)
+        && x.t > bounds[i - 1] + minT / 2
+        && x.t < bounds[i] - minT / 2);
+      if (inGap) { picked.push(inGap); filled = true; break; }
+    }
+    if (!filled) break;
+  }
   return picked.sort((a, b) => a.t - b.t);
 }
 function corridorWaypoints(country, from, to) {
@@ -5765,7 +5819,9 @@ function corridorWaypoints(country, from, to) {
       return {t: t, dist: dist, imp: dotImportance(d), d: d};
     })
     .filter(x => x.t > 0.02 && x.t < 0.98
-      && x.dist < Math.max(0.34, 0.22 * len));
+      && x.dist < Math.max(0.34, 0.22 * len)
+      && straitCandidateOk(from.lat, from.lon, to.lat, to.lon,
+        x.d.lat, x.d.lon));
   const picked = pickCorridorCandidates(cands, len, 14)
     .map(x => ({name: x.d.name, code: x.d.code || '',
       lat: x.d.lat, lon: x.d.lon, mapped: true,
@@ -7168,7 +7224,7 @@ function renderStationPlaceholder() {
   document.getElementById('trackFallback').style.display = 'none';
   if (typeof L === 'undefined') return;
   ensureTrackMap();
-  trackLayerGroup.clearLayers();
+  trackLayerGroup.clearLayers(); trackLayerGroup._ferryLabel = null;
   trackMapTrainMarkers = [];
   trackMapStationMarkers = [];
   const hubPt = hubCoordsForSelected();
@@ -7624,9 +7680,16 @@ function corridorHubPoints(p, q) {
       const dist = Math.hypot(d.lat - projLat, d.lon - projLon);
       return {t: t, dist: dist, imp: dotImportance(d), d: d};
     })
-    .filter(x => x.t > 0.08 && x.t < 0.92
-      && x.dist < Math.min(0.28, Math.max(0.06, 0.18 * len)));
-  const picked = pickCorridorCandidates(cands, len, 10)
+    .filter(x => x.t > (len > 2 ? 0.02 : 0.08) && x.t < 0.92
+      // Long sparse segments (Reggio->Roma) bend far from the
+      // chord along the coast; a 0.28deg cap excluded every
+      // Calabria hub and chorded the Tyrrhenian.
+      && x.dist < (len > 2
+        ? Math.min(0.95, 0.22 * len)
+        : Math.min(0.28, Math.max(0.06, 0.18 * len)))
+      && straitCandidateOk(p[0], p[1], q[0], q[1],
+        x.d.lat, x.d.lon));
+  const picked = pickCorridorCandidates(cands, len, 16)
     .map(x => ({pt: [x.d.lat, x.d.lon], t: x.t}));
   ferry.forEach(w => picked.push({pt: [w.lat, w.lon],
     t: ((w.lat - p[0]) * dLat + (w.lon - p[1]) * dLon) / len2}));
@@ -7651,7 +7714,10 @@ function expandCorridor(pts) {
     if (i > 0) {
       const q = pts[i - 1];
       const hubs = corridorHubPoints(q, p);
-      const ferry = isFerryCrossing(q[0], q[1], p[0], p[1]);
+      const seq = [q].concat(hubs, [p]);
+      const ferry = seq.some((pt, j) => j > 0
+        && isFerryCrossing(seq[j - 1][0], seq[j - 1][1],
+          pt[0], pt[1]));
       const approx = !ferry && !hubs.length
         && Math.hypot(p[0] - q[0], p[1] - q[1]) > 1.2;
       if (approx) approximate = true;
@@ -7664,29 +7730,62 @@ function expandCorridor(pts) {
   });
   return {pts: out, approximate: approximate, segments: segments};
 }
+// Permanent ferry label: an explicit marker at the strait
+// midpoint, offset above the segment. A permanent Leaflet
+// tooltip on the polyline never showed on the live Reggio map
+// (6 Dec 2026) — tooltips on paths have no anchor until hover.
+// One label per layer group, readable at any zoom.
+function addFerryLabel(group) {
+  if (!group || group._ferryLabel || typeof L === 'undefined') {
+    return;
+  }
+  const mid = [(FERRY_VILLA.lat + FERRY_MARITTIMA.lat) / 2,
+               (FERRY_VILLA.lon + FERRY_MARITTIMA.lon) / 2];
+  const marker = L.marker(mid, {
+    icon: L.divIcon({className: 'ferry-label-marker',
+      html: '<span class="ferry-label ferry-label-visible">'
+        + FERRY_LABEL + '</span>',
+      iconSize: [124, 24], iconAnchor: [62, 34]}),
+    interactive: false, keyboard: false, zIndexOffset: 1200,
+    title: FERRY_LABEL});
+  marker._ferryLabel = true;
+  group._ferryLabel = marker;
+  marker.addTo(group);
+  const el = marker.getElement && marker.getElement();
+  if (el) el.dataset.labelKind = 'ferry';
+}
 function drawRouteSegments(expanded, style, group) {
   // Solid through stops/hubs; dashed only on approximate legs
-  // and the Messina ferry leg (labelled traghetto / ferry).
+  // and the Messina ferry subsegment (labelled traghetto /
+  // ferry) — not the whole Reggio->Palermo route.
   (expanded.segments && expanded.segments.length
     ? expanded.segments
     : [{pts: expanded.pts, approximate: expanded.approximate}])
     .forEach(seg => {
       if (seg.pts.length < 2) return;
-      const line = L.polyline(seg.pts, {...style,
-        ...(seg.ferry
-          ? {dashArray: '2 7', opacity: 0.95,
-             className: 'ferry-segment'}
-          : seg.approximate
-            ? {dashArray: '6 6', opacity: 0.7} : {})})
-        .addTo(group);
-      if (seg.ferry && line.bindTooltip) {
-        const mid = seg.pts[Math.floor(seg.pts.length / 2)];
-        line.bindTooltip(FERRY_LABEL,
-          {permanent: true, direction: 'center',
-           className: 'lod-label ferry-label',
-           interactive: false});
-        line._ferryMid = mid;
+      let run = [seg.pts[0]], runFerry = null;
+      const flush = () => {
+        if (run.length < 2) return;
+        L.polyline(run, {...style,
+          ...(runFerry
+            ? {dashArray: '2 7', opacity: 0.95,
+               className: 'ferry-segment'}
+            : seg.approximate
+              ? {dashArray: '6 6', opacity: 0.7} : {})})
+          .addTo(group);
+        if (runFerry) addFerryLabel(group);
+      };
+      for (let i = 1; i < seg.pts.length; i++) {
+        const ferry = isFerryCrossing(seg.pts[i - 1][0],
+          seg.pts[i - 1][1], seg.pts[i][0], seg.pts[i][1]);
+        if (runFerry !== null && ferry !== runFerry) {
+          flush();
+          run = [seg.pts[i - 1]];
+        }
+        runFerry = ferry;
+        run.push(seg.pts[i]);
       }
+      flush();
     });
 }
 function renderTrackMap(r, fit, others) {
@@ -7695,7 +7794,7 @@ function renderTrackMap(r, fit, others) {
   fb.style.display = 'none';
   const fresh = !trackMap;
   ensureTrackMap();
-  trackLayerGroup.clearLayers();
+  trackLayerGroup.clearLayers(); trackLayerGroup._ferryLabel = null;
   trackMapTrainMarkers = [];
   trackMapStationMarkers = [];
   const poly = r.polyline;
@@ -7916,7 +8015,7 @@ function renderStationLinesMap(fit) {
   if (typeof L === 'undefined') return;
   const fresh = !trackMap;
   ensureTrackMap();
-  trackLayerGroup.clearLayers();
+  trackLayerGroup.clearLayers(); trackLayerGroup._ferryLabel = null;
   trackMapTrainMarkers = [];
   trackMapStationMarkers = [];
   const hub = stationLines.hub;
@@ -7952,9 +8051,9 @@ function renderStationLinesMap(fit) {
   const inView = p => !viewBounds
     || viewBounds.pad(0.05).contains(L.latLng(p[0], p[1]));
   // Clip a segment to the viewport (Liang-Barsky in lat/lon).
-  const clipSegment = (p, q) => {
+  const clipSegment = (p, q, pad) => {
     if (!viewBounds) return [p, q];
-    const b = viewBounds.pad(0.05);
+    const b = viewBounds.pad(pad == null ? 0.05 : pad);
     let t0 = 0, t1 = 1;
     const dLat = q[0] - p[0], dLon = q[1] - p[1];
     const clip = (pk, qk) => {
@@ -7984,43 +8083,65 @@ function renderStationLinesMap(fit) {
     const far = pts.some(p => !inView(p));
     e.far = far;
     const weight = e.width * (tier < 2 && e.count <= 1 ? 0.6 : 1);
-    if (far) {
-      // Direction continuing off-map: faded dashed underlay.
-      L.polyline(pts, {color: e.color, weight: weight,
-        opacity: 0.3, dashArray: '4 6',
-        className: 'station-graph-edge station-graph-edge-far'})
-        .addTo(trackLayerGroup);
-    }
-    const clipped = [];
-    for (let i = 1; i < pts.length; i++) {
-      const seg = clipSegment(pts[i - 1], pts[i]);
-      if (!seg) continue;
-      if (!clipped.length
-          || Math.abs(clipped[clipped.length - 1][0] - seg[0][0]) > 1e-9
-          || Math.abs(clipped[clipped.length - 1][1] - seg[0][1]) > 1e-9) {
-        clipped.push(seg[0]);
+    const clipPts = pad => {
+      const out = [];
+      for (let i = 1; i < pts.length; i++) {
+        const seg = clipSegment(pts[i - 1], pts[i], pad);
+        if (!seg) continue;
+        if (!out.length
+            || Math.abs(out[out.length - 1][0] - seg[0][0]) > 1e-9
+            || Math.abs(out[out.length - 1][1] - seg[0][1]) > 1e-9) {
+          out.push(seg[0]);
+        }
+        out.push(seg[1]);
       }
-      clipped.push(seg[1]);
+      return out;
+    };
+    if (far) {
+      // Direction continuing off-map: faded dashed underlay,
+      // clipped just past the viewport — the unclipped version
+      // drew faint dashes the whole way to Roma/Palermo across
+      // the Tyrrhenian (live Reggio map, 6 Dec 2026).
+      const under = clipPts(0.35);
+      if (under.length >= 2) {
+        L.polyline(under, {color: e.color, weight: weight,
+          opacity: 0.3, dashArray: '4 6',
+          className: 'station-graph-edge station-graph-edge-far'})
+          .addTo(trackLayerGroup);
+      }
     }
+    const clipped = clipPts(0.05);
     if (clipped.length < 2) return;
-    const ferry = isFerryCrossing(a.lat, a.lon, b.lat, b.lon)
-      || pts.some((pt, i) => i > 0
-        && isFerryCrossing(pts[i - 1][0], pts[i - 1][1],
-          pt[0], pt[1]));
-    const edgeLine = L.polyline(clipped, {color: e.color,
-      weight: weight,
-      opacity: tier < 2 && e.count <= 1 ? 0.55 : 0.95,
-      ...(ferry ? {dashArray: '2 7'} : {}),
-      className: 'station-graph-edge'
-        + (ferry ? ' ferry-segment' : '')})
-      .bindTooltip(ferry ? FERRY_LABEL
-        : a.name + ' — ' + b.name + ' · ' + e.count
-          + (e.count === 1 ? ' train' : ' trains'),
-        ferry ? {permanent: true, direction: 'center',
-          className: 'lod-label ferry-label', interactive: false}
-          : {})
-      .addTo(trackLayerGroup);
-    if (ferry) edgeLine._ferry = true;
+    // Only the strait subsegment is dashed + labelled; the
+    // rest of a Reggio->Palermo edge stays solid coastal.
+    let run = [clipped[0]], runFerry = null;
+    const flushEdge = () => {
+      if (run.length < 2) return;
+      const edgeLine = L.polyline(run, {color: e.color,
+        weight: weight,
+        opacity: tier < 2 && e.count <= 1 ? 0.55 : 0.95,
+        ...(runFerry ? {dashArray: '2 7'} : {}),
+        className: 'station-graph-edge'
+          + (runFerry ? ' ferry-segment' : '')})
+        .bindTooltip(a.name + ' — ' + b.name + ' · ' + e.count
+          + (e.count === 1 ? ' train' : ' trains'))
+        .addTo(trackLayerGroup);
+      if (runFerry) {
+        edgeLine._ferry = true;
+        addFerryLabel(trackLayerGroup);
+      }
+    };
+    for (let i = 1; i < clipped.length; i++) {
+      const ferry = isFerryCrossing(clipped[i - 1][0],
+        clipped[i - 1][1], clipped[i][0], clipped[i][1]);
+      if (runFerry !== null && ferry !== runFerry) {
+        flushEdge();
+        run = [clipped[i - 1]];
+      }
+      runFerry = ferry;
+      run.push(clipped[i]);
+    }
+    flushEdge();
   });
   graph.nodes.forEach(n => {
     if (n.lat == null || n.lon == null) return;
@@ -8934,7 +9055,14 @@ function renderStationLinesLine() {
     el.dataset.from = a.name;
     el.dataset.to = b.name;
     el.dataset.count = String(e.count);
-    const ferry = isFerryCrossing(a.lat, a.lon, b.lat, b.lon);
+    const viaPts = [[a.lat, a.lon]]
+      .concat((e.via || []).map(s => [s.lat, s.lon]),
+        [[b.lat, b.lon]]);
+    const ferry = viaPts.some((pt, i) => i > 0
+      && pt[0] != null && viaPts[i - 1][0] != null
+      && isFerryCrossing(viaPts[i - 1][0], viaPts[i - 1][1],
+        pt[0], pt[1]))
+      || crossesStrait(a.lat, a.lon, b.lat, b.lon);
     if (ferry) {
       // Messina traghetto: dashed + labelled, over water is
       // correct here and only here.
@@ -8942,10 +9070,11 @@ function renderStationLinesLine() {
       el.classList.add('ferry-segment');
       el.style.background = 'repeating-linear-gradient(90deg, '
         + e.color + ' 0 6px, transparent 6px 12px)';
-      const lab = addEl('station-graph-label ferry-label', {
-        left: ((pa.x + pb.x) / 2 - 52) + 'px',
-        top: ((pa.y + pb.y) / 2 - 20) + 'px',
-        width: '104px', height: '15px'}, FERRY_LABEL);
+      const lab = addEl(
+        'station-graph-label ferry-label ferry-label-visible', {
+        left: ((pa.x + pb.x) / 2 - 62) + 'px',
+        top: ((pa.y + pb.y) / 2 - 26) + 'px',
+        width: '124px', height: '20px'}, FERRY_LABEL);
       lab.dataset.labelKind = 'ferry';
     }
     el.title = (ferry ? FERRY_LABEL + ' · ' : '')
