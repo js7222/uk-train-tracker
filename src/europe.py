@@ -53,6 +53,8 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as _FuturesTimeout
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -317,8 +319,41 @@ def _dt_from_epoch(value, tz: ZoneInfo) -> datetime | None:
 IT_NOTE = (
     "ViaggiaTreno (Trenitalia/RFI) — unofficial, undocumented API; "
     "may change without notice. Covers Trenitalia and regional RFI "
-    "operators, NOT Italo."
+    "operators, NOT Italo. Cross-border Railjet/Nightjet/EC trains "
+    "are merged into the same board from ÖBB Scotty."
 )
+# Italian stations whose Scotty extId is verified and is NOT the
+# S-code transform (Venezia S.lucia S02593 -> 8300094). Others are
+# resolved by name through Scotty LocMatch and cached.
+_IT_SCOTTY_EXTID = {"S02593": "8300094", "S02589": "8300093"}
+# Categories that are cross-border by nature on Italian boards:
+# ViaggiaTreno truncates RJ/EC at the border (RJ 84 Venezia ->
+# Brennero) and omits Nightjets entirely, so these come from
+# Scotty and merge into the SAME chronological board — never a
+# separate section (James, 6 Dec 2026: "I expect the railjet to
+# appear with the Trenitalia services").
+_CROSS_BORDER_CATS = {"RJ", "RJX", "NJ", "EN", "EC", "ICE"}
+
+
+def _bare_train_number(uid, service_id="") -> str:
+    for text in (str(uid or ""), str(service_id or "")):
+        nums = re.findall(r"\d+", text)
+        if nums:
+            # uid "RJ 84" -> 84; service id AT:84:... -> 84,
+            # IT:S02593:84:... -> 84 (station code digits first
+            # only when uid gave nothing).
+            if text == str(uid or ""):
+                return nums[-1].lstrip("0") or "0"
+            parts = text.split(":")
+            if len(parts) >= 3 and parts[0] in ("IT", "AT", "FR", "CH"):
+                return parts[2 if parts[0] == "IT" else 1].lstrip("0") or "0"
+            return nums[-1].lstrip("0") or "0"
+    return ""
+
+
+def _train_category(uid) -> str:
+    m = re.match(r"\s*([A-Za-z]+)", str(uid or ""))
+    return m.group(1).upper() if m else ""
 IT_FALLBACK = [
     {"stationName": "Roma Termini", "stationId": "S08409"},
     {"stationName": "Milano Centrale", "stationId": "S01700"},
@@ -562,6 +597,7 @@ class ItalyProvider:
             # station's own name is derivable from trains that
             # start/end there (cold deep link showed "S02712"
             # because station_name only knew a 10-station list).
+            svc["country"] = "it"
             svc["origin"] = _title(item.get("origine") or "")
             svc["origin_crs"] = item.get("codOrigine") or ""
             svc["destination"] = _title(item.get("destinazione") or "")
@@ -685,9 +721,158 @@ class ItalyProvider:
                     station_name = svc["destination"]
                     break
         station_name = station_name or station
+        # Railjets/Nightjets/ECs with the Trenitalia services,
+        # one board (James, 6 Dec 2026) — see _merge_cross_border.
+        services = self._merge_cross_border(
+            station, station_name, kind, services, anchor, rows,
+            cap, to)
         return _board(source=self.source, country=self.country,
                       station_id=station, station_name=station_name,
                       kind=kind, services=services, filter_to=to, note=self.note)
+
+
+    def _scotty_ext_id(self, station: str, station_name: str):
+        """Scotty extId for this Italian station, or None.
+        Verified map first; otherwise LocMatch by name (retains
+        foreign stations), accepting only an Italian (83*) extId
+        so a loose name match can never board the wrong country.
+        Cached incl. negatives: station identity is stable, and
+        nearby fan-out asks for several Italian boards at once."""
+        if station in _IT_SCOTTY_EXTID:
+            return _IT_SCOTTY_EXTID[station]
+        if not station_name or station_name == station:
+            return None
+
+        def resolve():
+            provider = PROVIDERS.get("at")
+            resolver = getattr(provider, "resolve_ext_id", None)
+            if resolver is None:
+                return None
+            try:
+                resolved = resolver(station_name)
+            except Exception:  # noqa: BLE001 — merge is best-effort
+                return None
+            ext_id = str(resolved[0]) if resolved else ""
+            return ext_id if ext_id.startswith("83") else None
+
+        return _upstream_cache.get_or_fetch(
+            ("it-scotty-extid", station), 3600.0, resolve)
+
+    def _merge_cross_border(self, station: str, station_name: str,
+                            kind: str, services: list, anchor,
+                            rows: int, cap: int,
+                            to: str | None) -> list:
+        """Merge Scotty cross-border trains (RJ/NJ/EC/EN/ICE and
+        other foreign-endpoint services) into the Trenitalia
+        board: one chronological list, deduped by bare number +
+        scheduled time, Scotty's fuller row winning (full
+        destination München Hbf, not ViaggiaTreno's truncated
+        Brennero) with Trenitalia platform/delay filling gaps.
+        Best-effort and time-bounded: Scotty failing or slow
+        leaves the Trenitalia board untouched, never blocks it."""
+        def fetch():
+            ext_id = self._scotty_ext_id(station, station_name)
+            if not ext_id:
+                return []
+            provider = PROVIDERS.get("at")
+            if provider is None:
+                return []
+            board = provider.get_board(
+                ext_id, kind=kind, rows=50, when=anchor,
+                recent_cap=max(cap, 10))
+            return board.get("services") or []
+
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                scotty = pool.submit(fetch).result(timeout=3.5)
+        except Exception:  # noqa: BLE001 — incl. timeout: Trenitalia only
+            return services
+        if not scotty:
+            return services
+
+        def is_cross_border(svc) -> bool:
+            cat = _train_category(svc.get("uid"))
+            if cat in _CROSS_BORDER_CATS:
+                return True
+            if cat in ("S", "R", "U", "MEX"):
+                return False
+            endpoint = str(svc.get("destination_crs")
+                           or svc.get("origin_crs") or "")
+            # Foreign endpoint (UIC not 83 Italy): a cross-border
+            # IC/RE the Trenitalia board truncates or omits.
+            return endpoint.isdigit() and not endpoint.startswith("83")
+
+        merged = list(services)
+        for raw in scotty:
+            if not is_cross_border(raw):
+                continue
+            svc = dict(raw)
+            svc["country"] = "at"
+            svc["cross_border"] = True
+            op = str(svc.get("operator") or "")
+            if op.upper().startswith("ÖBB") or op.upper().startswith("OBB"):
+                svc["operator"] = "ÖBB"
+            # Both ends named, like Trenitalia rows: Scotty
+            # departures carry only destination, arrivals only
+            # origin — the board station is the other end.
+            if kind == "departure":
+                svc.setdefault("origin", station_name)
+                svc["origin_crs"] = station
+            else:
+                svc.setdefault("destination", station_name)
+                svc["destination_crs"] = station
+            if to:
+                other = (svc.get("destination") if kind == "departure"
+                         else svc.get("origin")) or ""
+                code = (svc.get("destination_crs")
+                        if kind == "departure"
+                        else svc.get("origin_crs")) or ""
+                if str(code).upper() != to.upper() \
+                        and to.lower() not in str(other).lower():
+                    continue
+            number = _bare_train_number(svc.get("uid"),
+                                         svc.get("service_id"))
+            ts = svc.get("scheduled_ts")
+            dup_idx = None
+            for i, existing in enumerate(merged):
+                if _bare_train_number(existing.get("uid"),
+                                      existing.get("service_id")) != number:
+                    continue
+                ets = existing.get("scheduled_ts")
+                if ts is not None and ets is not None \
+                        and abs(int(ts) - int(ets)) <= 600:
+                    dup_idx = i
+                    break
+                if ts is None and existing.get("scheduled") == svc.get("scheduled"):
+                    dup_idx = i
+                    break
+            if dup_idx is None:
+                merged.append(svc)
+            else:
+                # Same train, two providers: Scotty row wins
+                # (category uid, full destination, ÖBB operator),
+                # Trenitalia fills platform/delay gaps.
+                existing = merged[dup_idx]
+                for field in ("platform", "delay_minutes", "expected",
+                              "status"):
+                    if not svc.get(field) and existing.get(field):
+                        svc[field] = existing[field]
+                merged[dup_idx] = svc
+        # One chronological board, recent/upcoming caps re-applied
+        # exactly as the Trenitalia selection applied them, so an
+        # RJ slots in by time among Trenitalia services.
+        anchor_ts = int(anchor.timestamp())
+        window_start = anchor_ts - 2 * 3600
+        ordered = sorted(
+            (s for s in merged
+             if s.get("scheduled_ts") is not None
+             and int(s["scheduled_ts"]) >= window_start),
+            key=lambda s: int(s["scheduled_ts"]))
+        recent = [s for s in ordered
+                  if int(s["scheduled_ts"]) < anchor_ts]
+        upcoming = [s for s in ordered
+                    if int(s["scheduled_ts"]) >= anchor_ts]
+        return (recent[-cap:] if cap else []) + upcoming[:rows]
 
     def search_train(self, number: str) -> list[dict]:
         """Direct train-number lookup (cercaNumeroTreno): resolves

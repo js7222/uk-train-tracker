@@ -1013,8 +1013,25 @@ function serviceKey(id) {
 // The tracked train is never its own neighbour, and no train is
 // listed/drawn twice — whatever the payload says. Applied to
 // every others list before it is rendered or remembered.
+// Cross-provider identity: the same Railjet can arrive as an
+// Italian id (IT:S02593:84:...) and a Scotty id (AT:84:...).
+// Same bare number + same scheduled time = same train, whichever
+// provider spelled it — it must never list/draw twice, and the
+// tracked RJ must never be its own neighbour under the other
+// spelling.
+function crossProviderKey(id, scheduled) {
+  const parts = String(id || '').split(':');
+  let num = null;
+  if (parts[0] === 'IT' && parts.length === 4) num = parts[2];
+  else if ((parts[0] === 'AT' || parts[0] === 'FR') && parts.length >= 3) {
+    num = parts[1];
+  }
+  if (!num || !scheduled) return null;
+  return 'X:' + String(num).replace(/^0+(?=\d)/, '') + '@' + scheduled;
+}
 function sanitizeOthers(others, trackedId) {
   const seen = new Set();
+  const seenCross = new Set();
   if (trackedId) seen.add(serviceKey(trackedId));
   if (typeof trackCurrent !== 'undefined' && trackCurrent) {
     seen.add(serviceKey(trackCurrent.serviceId));
@@ -1023,7 +1040,10 @@ function sanitizeOthers(others, trackedId) {
     if (!o || !o.service_id || !o.position) return false;
     const k = serviceKey(o.service_id);
     if (seen.has(k)) return false;
+    const xk = crossProviderKey(o.service_id, o.scheduled);
+    if (xk && seenCross.has(xk)) return false;
     seen.add(k);
+    if (xk) seenCross.add(xk);
     return true;
   });
 }
@@ -4966,13 +4986,19 @@ function selectStationBoardTrains(depsBoard, arrsBoard) {
   countTraffic(depsBoard, 'destination');
   countTraffic(arrsBoard, 'origin');
   const seen = new Set();
+  const seenCross = new Set();
   const candidates = [];
   const add = (board, kind) => {
     ((board && board.services) || []).forEach(s => {
       if (!s.service_id || s.cancelled) return;
       const k = serviceKey(s.service_id);
       if (seen.has(k)) return;
+      // RJ 84 as IT id on one board and AT id on the other is
+      // one train in the graph, not two triangles.
+      const xk = crossProviderKey(s.service_id, s.scheduled);
+      if (xk && seenCross.has(xk)) return;
       seen.add(k);
+      if (xk) seenCross.add(xk);
       const diff = diffMins(s);
       candidates.push({service: s, kind: kind,
         soonMins: diff,

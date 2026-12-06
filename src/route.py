@@ -1207,6 +1207,24 @@ def _route_label(country: str, service_id: str) -> str:
     return service_id
 
 
+_CROSS_BORDER_CATS = {"RJ", "RJX", "NJ", "EN", "EC", "ICE"}
+
+
+def _category_bonus(uid) -> float:
+    """Long-distance category relevance (RJ/EC/NJ/ICE high, IC
+    next) — shared by nearby hint/classify scoring so a Railjet
+    on the corridor ranks with Trenitalia long-distance trains,
+    never segregated below locals by provider (James, 6 Dec
+    2026). Mirrors the client's trainCategoryScore tiers."""
+    m = re.match(r"\s*([A-Za-z]+)", str(uid or ""))
+    cat = m.group(1).upper() if m else ""
+    if cat in _CROSS_BORDER_CATS or cat in ("TGV", "AVE", "FR"):
+        return 18.0
+    if cat in ("IC", "IR", "ICN", "ECN"):
+        return 10.0
+    return 0.0
+
+
 def _route_summary(route: dict, match: str = "same-route",
                    direction: str = "same", shared_stations: int = 0) -> dict:
     """Slimmed route for the other trains on the map: position and
@@ -1332,6 +1350,7 @@ def _classify_other(tracked: dict, other: dict, hint_direction: str,
                          if route_wide else
                          min(30.0, abs(main_pos - tracked_idx) * 6))
     score = (len(shared) * 24 + span * 8
+             + _category_bonus(other.get("uid"))
              + (36 if same_route else 0)
              + (34 if active else -min(36.0, outside_minutes * 0.45))
              - proximity_penalty
@@ -1588,12 +1607,20 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
 
         tracked_number = _train_number(country, service_id)
         candidates: dict[str, dict] = {}
+        cross_seen: dict[tuple, str] = {}
         for board_idx, kind, board in boards:
-            svc_country = board.get("country") or country
+            board_country = board.get("country") or country
             for svc in board.get("services") or []:
                 sid = svc.get("service_id")
                 if not sid or svc.get("cancelled"):
                     continue
+                # A merged Italian board carries Scotty AT rows
+                # among Trenitalia IT rows: the service's own
+                # country (or its id prefix) decides routing,
+                # never the board's — otherwise RJ 84 would be
+                # routed as an Italian id and dropped.
+                svc_country = svc.get("country") or _country_from_service_id(
+                    sid, board_country)
                 if tracked_number and svc_country in ("it", "at", "fr", "ch") \
                         and country in ("it", "at", "fr", "ch") \
                         and _train_number(svc_country, sid) == tracked_number:
@@ -1618,6 +1645,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
                                min(12.0, abs(board_idx - tracked_idx) * 3))
                 if board_ts is not None:
                     hint -= min(30.0, abs(board_ts - anchor_ts) / 360.0)
+                hint += _category_bonus(svc.get("uid"))
                 if delta is None:
                     # Destination/origin off the tracked route: a
                     # possible partial-corridor train (Roma ->
@@ -1643,6 +1671,26 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
                         "board_idx": board_idx, "board_ts": board_ts,
                         "endpoint_idx": endpoint_idx, "delta": delta,
                         "kind": kind}
+                # Same cross-border train from two providers
+                # (IT:...:84:... truncated + AT:84:... full):
+                # one candidate, the richer Scotty row wins.
+                cross_key = None
+                if svc_country in ("it", "at") and board_ts is not None:
+                    num = _train_number(svc_country, sid)
+                    if num:
+                        cross_key = (num, board_ts // 600)
+                if cross_key and cross_key in cross_seen \
+                        and cross_seen[cross_key] != key:
+                    old_key = cross_seen[cross_key]
+                    old_cand = candidates.get(old_key)
+                    if old_cand is not None and not (
+                            svc_country == "at"
+                            and old_cand["country"] == "it"):
+                        continue
+                    if old_cand is not None:
+                        del candidates[old_key]
+                if cross_key:
+                    cross_seen[cross_key] = key
                 existing = candidates.get(key)
                 if existing is None or hint > existing["hint"]:
                     candidates[key] = cand
@@ -1937,21 +1985,30 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
             for cand in ranked:
                 if len(others) >= MAX_OTHERS:
                     break
-                if cand["key"] in have or cand["delta"] is None \
-                        or cand["delta"] == 0:
+                cross_border = bool(cand["svc"].get("cross_border")) \
+                    or _category_bonus(cand["svc"].get("uid")) >= 18.0
+                if cand["key"] in have or cand["delta"] == 0 \
+                        or (cand["delta"] is None and not cross_border):
+                    # A Railjet whose destination (München) is off
+                    # the tracked route still belongs in the list
+                    # from its board station on the corridor.
                     continue
                 st = stations[cand["board_idx"]]
                 if st.get("lat") is None or st.get("lon") is None:
                     continue
                 svc = cand["svc"]
-                direction = "same" if cand["delta"] > 0 else "reverse"
+                direction = ("same" if (cand["delta"] or 0) > 0
+                             else "reverse" if (cand["delta"] or 0) < 0
+                             else cand["hint_direction"])
                 termini = {cand["board_idx"], cand["endpoint_idx"]}
                 others.append({
                     "service_id": svc["service_id"],
                     "match": "same-route" if termini == {0, n - 1}
                              else "nearby",
                     "direction": direction,
-                    "shared_stations": min(abs(cand["delta"]) + 1, n),
+                    "shared_stations": (min(abs(cand["delta"]) + 1, n)
+                                        if cand["delta"] is not None
+                                        else 1),
                     "label": svc.get("uid") or _route_label(
                         cand["country"], svc["service_id"]),
                     "country": cand["country"],

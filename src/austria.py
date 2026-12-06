@@ -716,6 +716,7 @@ class AustriaProvider:
                     or _known_names.get(other_crs)
                     or dir_txt)
             svc = {
+                "country": "at",
                 "service_id": service_id,
                 "uid": _uid(prod),
                 "operator": operator,
