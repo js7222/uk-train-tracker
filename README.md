@@ -105,7 +105,7 @@ DARWIN_API_KEY=<your key> .venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
 | `GET /api/arrivals?station=HRH&rows=10` | Arrival board |
 | `GET /api/service?serviceId=...` | Calling points for one service |
 | `GET /api/route?country=uk\|it\|be\|de&serviceId=...` | Route polyline + train position for the map (see below) |
-| `GET /api/nearby?country=uk\|it\|be\|de&serviceId=...` | Tracked route + up to 8 other trains: same-route (max 5) + nearby at stations along the route (max 3 extra), each with a `match` field (see below) |
+| `GET /api/nearby?country=uk\|it\|be\|de&serviceId=...` | Tracked route + up to 12 other trains (LOD superset; 8 drawn at default zoom), each with a `match` field (see below) |
 | `GET /api/history?station=HRH&date=YYYY-MM-DD` | Stored snapshots |
 | `GET /api/stats?station=HRH&days=7` | Punctuality stats from history |
 | `GET/POST/DELETE /api/watchlist` | Stations polled automatically |
@@ -201,7 +201,7 @@ stop's station if that board fails) whose destination is the
 tracked train's destination, or one of its calling points *after*
 that board station — stops already passed do not count, so an
 opposite-direction train is not matched. Nearby trains (up to 3
-extra, 8 others in total) are services departing from up to the
+extra, 12 others in total — the zoom LOD superset) are services departing from up to the
 next 2 stations along the tracked train's route, any destination —
 trains at stations along the corridor, not necessarily going the
 same way. The origin board is fetched with 20 rows (not 10) so
@@ -223,7 +223,59 @@ stations" off hides all station markers/dots (map + line); the
 route line and the train markers stay. Toggling either re-draws
 from the data already loaded — no need to re-track — and both
 are encoded in the URL hash (`others=on|off`,
-`stations=on|off`) and restored on load.
+`stations=on|off`) and restored on load. The toggles win over
+zoom at every level.
+
+**Zoom level-of-detail.** Zooming in shows more trains, zooming
+out fewer — always the most relevant first. Five detail tiers
+(0 furthest out … 4 closest in); tier 2 is the default and
+matches the original appearance. A ranked superset is fetched
+once through the existing caches (12 nearby others, 18 station
+board trains, 8 representative station routes) and zoom only
+filters what is already on hand — no refetch on zoom. A
+"Showing X of Y trains — zoom in for more" hint appears when
+detail is hidden.
+
+| Tier | Other trains | Branch lines | Station trains | Station routes | Diagram scale |
+|---|---|---|---|---|---|
+| 0 | 2 | 1 | 4 | 3 | 0.72× |
+| 1 | 4 | 3 | 7 | 5 | 0.86× |
+| 2 (default) | 8 | 5 | 12 | 6 | 1× |
+| 3 | 12 | 6 | 18 | 8 | 1.35× |
+| 4 | 12 | 8 | 18 | 8 | 1.8× |
+
+Relevance ranking (shared by map, line and station graph):
+tracked train/hub always; same-route over partial-share over
+no-share; category long-distance (RJ/EC/ICE/TGV/AVE/NJ/EN/
+Lyria/Frecciarossa) > IC/IR > RE/REX/TER/Intercity > local
+(R/S/Cercanías), bare numbers between regional and local; route
+traffic (board trains toward the same destination, log-scaled);
+shared stations; proximity/soonness as tiebreak. Zoomed out,
+only major stations (endpoints, forks, hub, branching,
+selected, next stop) and hub/major labels show; zooming in
+reveals minor stops, minor branches and — on the map —
+permanent train-number labels (tier 3+) and station names
+(tier 4). Map LOD follows Leaflet zoom relative to the zoom
+the current route/station fitted at (fit = tier 2, each step
+in/out moves one tier). Line/graph zoom uses the −/+ buttons
+(thumb-sized, beside the toggles; in Map view they drive
+Leaflet), ctrl/cmd+wheel, or pinch; the diagram scales and
+scrolls, keeping its scroll focus.
+
+**View/mode stickiness + re-centring.** Map/Line and
+Train/Station change only on explicit user action (toggle,
+search selection, deliberate click). Refresh, zoom, pan,
+replay, late-arriving nearby/branch data and the app's own
+hash writes never change them; a partial hash (no mode/view)
+arriving via hashchange preserves the current view/mode. A
+pan/pinch/scroll gesture ending on a marker does not select
+it (clicks within 400ms of a map move, or after travelling
+>8px on the diagram, are suppressed). On train/station
+*change* — never on refresh — the map re-centres: full route
+for a train, hub + stations within two graph hops for a
+station (fitting a whole representative network left Venezia
+at the edge of a Paris-centred map; invalid/(0,0) coordinates
+never reach the bounds).
 
 **Find a train or station.** At the top of the Track tab, above
 the map/line view, a search section lets you pick a train or a

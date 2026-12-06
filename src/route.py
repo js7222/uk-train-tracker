@@ -44,26 +44,28 @@ TZ = {
     "ch": ZoneInfo("Europe/Zurich"),
 }
 AT_STATION_WINDOW = 120  # seconds either side of a point's expected time
-MAX_OTHERS = 8  # total cap on other trains shown on the map / in /api/nearby
+MAX_OTHERS = 12  # LOD superset cap on other trains in /api/nearby;
+# the client draws 8 at the default zoom tier and reveals the
+# rest (relevance-ranked) as the user zooms in — no refetch
 # Nearby selection reserves room for trains coming the other way:
 # aim for 2-3 reverse-direction neighbours when they exist around
 # the anchor, without letting them (or same-direction trains) take
 # every slot. Candidates are routed in parallel from a bounded
 # pool — serial routing burned the whole budget on busy corridors
 # (8506 Napoli -> Bolzano returned one neighbour in 24s live).
-MAX_REVERSE_OTHERS = 3
+MAX_REVERSE_OTHERS = 4
 # Route only pre-selected finalists, all in ONE parallel wave.
 # Live corridor evidence (8506, 6 Dec 2026): boards took ~2s but
 # candidate detail calls took several seconds each, so a pool of
 # 15 through 5 workers needed multiple waves and the 20s budget
 # expired with only the first — reverse-heavy, because the pool
 # was hint-sorted — wave routed: 2 others, both reverse, in
-# 19.7s. Finalists are quota'd by hint direction (reverse 3 /
-# same 4 / other 4, capped at 10; "other" is mostly partial-
+# 19.7s. Finalists are quota'd by hint direction (reverse 4 /
+# same 6 / other 4, capped at 14; "other" is mostly partial-
 # corridor same-direction trains whose destination is off the
 # tracked route) and submitted interleaved, so even the first
 # completions contain a direction mix. 10 workers is a wider
-# burst than 5, but total detail calls drop from 15-25 to 10
+# burst than 5, but total detail calls drop from 15-25 to 14 (LOD superset)
 # (backups only on shortfall), identical calls coalesce, routes
 # cache for 60s and the nearby result for 90s — so the burst
 # happens at most once per train per cache window, not per
@@ -71,7 +73,7 @@ MAX_REVERSE_OTHERS = 3
 # in both directions have landed (see _route_wave), otherwise
 # keep waiting to the hard budget; abandoned calls still finish
 # into the route cache for the next build.
-NEARBY_CANDIDATES_TO_ROUTE = 10
+NEARBY_CANDIDATES_TO_ROUTE = 14
 NEARBY_ROUTE_WORKERS = 10
 NEARBY_BOARD_WORKERS = 4
 # Soft deadline for a cold build: with >=6 eligible others in
@@ -1345,7 +1347,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                 taken += 1
 
         _take("reverse", MAX_REVERSE_OTHERS)
-        _take("same", 4)
+        _take("same", 6)
         _take("other", 4)
         # Fill remaining finalist slots, but not with a 4th reverse
         # train while alternatives exist: selection caps reverse at
@@ -1402,14 +1404,14 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
             # Count only what selection can actually take under
             # the direction caps — 4 reverse + 1 same + 1 other
             # is 5 selectable, not 6.
-            caps = {"reverse": MAX_REVERSE_OTHERS, "same": 6, "other": 3}
+            caps = {"reverse": MAX_REVERSE_OTHERS, "same": 8, "other": 4}
             selectable = sum(
                 min(caps[d], sum(1 for r in eligible
                                  if r["direction"] == d))
                 for d in caps)
-            if selectable >= 7:
+            if selectable >= 10:
                 return True
-            return (selectable >= 6
+            return (selectable >= 8
                     and time.monotonic() - started
                     >= NEARBY_SOFT_DEADLINE_SECONDS)
 
@@ -1464,14 +1466,14 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
         eligible = [r for r in routed if r["shared_stations"] >= 1]
         dirs = {r["direction"] for r in eligible}
         missing = [d for d in ("same", "reverse") if d not in dirs]
-        if remaining and _budget_left() > 6 and (len(eligible) < 6 or missing):
+        if remaining and _budget_left() > 6 and (len(eligible) < 8 or missing):
             backups: list[dict] = []
             # "other" backups can classify as either direction, so
             # they count towards a missing same/reverse alike.
             wanted = set(missing) | {"other"} if missing else \
                 {"same", "reverse", "other"}
             for cand in remaining:
-                if len(backups) >= 6:
+                if len(backups) >= 8:
                     break
                 if cand["hint_direction"] in wanted:
                     backups.append(cand)
@@ -1495,7 +1497,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
         for item in reverse_eligible[:2]:
             if len(selected) < MAX_OTHERS:
                 _accept(item)
-        caps = {"reverse": MAX_REVERSE_OTHERS, "same": 6, "other": 3}
+        caps = {"reverse": MAX_REVERSE_OTHERS, "same": 8, "other": 4}
         counts = {d: sum(1 for r in selected if r["direction"] == d)
                   for d in caps}
         for item in by_score:
@@ -1507,7 +1509,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                 continue
             _accept(item)
             counts[item["direction"]] = counts.get(item["direction"], 0) + 1
-        # Caps are hard (total <=8, reverse <=3, same <=6): the
+        # Caps are hard (total <=12, reverse <=4, same <=8): the
         # old uncapped final fill could return 4 reverse trains.
 
         # List order reads by the time the train is at a station

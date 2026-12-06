@@ -23,7 +23,7 @@ app runs in demo mode with clearly labelled generated data.
   GET  /api/route?country=uk|it|be|de|at|es|fr|ch&serviceId=...
          -> route polyline + live/estimated train position for the map
   GET  /api/nearby?country=uk|it|be|de|at|es|fr|ch&serviceId=...
-         -> the tracked route + up to 8 other trains in both
+         -> the tracked route + up to 12 other trains in both
             directions, classified by shared stations, each with
             "match" (same-route/nearby) and "direction" fields
   GET  /api/history?station=HRH&date=YYYY-MM-DD
@@ -490,6 +490,13 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .track-search input{flex:1;min-width:210px;font-size:16px}
 .track-controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:8px 0}
 .track-controls .spacer{flex:1}
+.zoom-controls{display:inline-flex;gap:4px;align-items:center}
+.zoom-controls button{min-width:40px;min-height:40px;padding:6px 10px;font-size:18px;line-height:1;border:1px solid #888;border-radius:6px;background:#eee}
+.zoom-controls button:disabled{opacity:.4;cursor:not-allowed}
+#lodHint{margin:4px 0;color:#475569}
+.lod-label{background:rgba(255,255,255,.85);border:1px solid #cbd5e1;border-radius:4px;padding:0 4px;font-size:11px;font-weight:bold;color:#b45309;box-shadow:none}
+.lod-label:before{display:none}
+.lod-station-label{color:#0b2a6b;font-weight:normal}
 .jump-to{display:inline-flex;gap:4px;align-items:center;white-space:nowrap}
 .jump-to input{min-width:0}
 .replay-panel{margin:8px 0 10px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc}
@@ -653,6 +660,7 @@ small{color:#555}
 <button id="lineViewBtn" class="viewbtn" onclick="setTrackView('line')">Line</button></span>
 <label><input type="checkbox" id="showOthersToggle" checked onchange="setTrackToggles()"> Other trains</label>
 <label><input type="checkbox" id="showStationsToggle" checked onchange="setTrackToggles()"> Stations</label>
+<span class="zoom-controls" role="group" aria-label="Zoom: more detail in, less out"><button type="button" id="zoomOutBtn" aria-label="Zoom out — fewer, most relevant trains" onclick="diagramZoomStep(-1)">−</button><button type="button" id="zoomInBtn" aria-label="Zoom in — more trains and detail" onclick="diagramZoomStep(1)">+</button></span>
 <span class="spacer"></span>
 <span class="jump-to"><label>Jump to <input type="date" id="replayDate" onchange="replaySeek()" aria-label="Replay date"></label>
 <label><input type="time" id="replayTime" onchange="replaySeek()" aria-label="Replay time"></label></span>
@@ -670,6 +678,7 @@ small{color:#555}
 </div>
 <div id="beDisturbances" style="display:none"><h3>Disruptions in Belgium</h3><div id="beDisturbancesList"></div></div>
 <div id="trackInfo"><p>Search for a station or train number.</p></div>
+<p id="lodHint" style="display:none" aria-live="polite"><small></small></p>
 <div id="trackDiagram">
 <div id="trackMap"></div>
 <div id="trackLine" style="display:none"><div id="trackLineInner"></div></div>
@@ -1281,6 +1290,244 @@ let nearbyCtrl = null;
 let nearbyFailed = false;
 let showOthers = true;    // "Show other trains" toggle
 let showStations = true;  // "Show stations" toggle
+// ------------------------------------------------- zoom level-of-detail
+// James: "When I zoom in I expect to see more trains and when I
+// zoom out less. Pick the ones that are most relevant i.e most
+// popular routes/most traffic." Five detail tiers (0 = furthest
+// out, 4 = closest in); tier 2 is the default and matches the
+// pre-LOD appearance exactly (8 other trains / 5 branches /
+// 12 station trains / 6 representative routes). A ranked
+// SUPERSET is fetched once (12 nearby others, 18 station board
+// trains, 8 representative routes — all through the existing
+// caches) and zoom only filters what is already on hand: no
+// refetch on zoom, least relevant hidden first.
+//   others:        other trains drawn in Train view
+//   branches:      branch lines drawn (of those others)
+//   stationTrains: board trains drawn in Station view
+//   repRoutes:     representative routes merged into the graph
+//   scale:         line/graph diagram scale (scrolls when > 1)
+const LOD_TIERS = [
+  {others: 2,  branches: 1, stationTrains: 4,  repRoutes: 3, scale: 0.72},
+  {others: 4,  branches: 3, stationTrains: 7,  repRoutes: 5, scale: 0.86},
+  {others: 8,  branches: 5, stationTrains: 12, repRoutes: 6, scale: 1},
+  {others: 12, branches: 6, stationTrains: 18, repRoutes: 8, scale: 1.35},
+  {others: 12, branches: 8, stationTrains: 18, repRoutes: 8, scale: 1.8},
+];
+const LOD_DEFAULT_TIER = 2;
+let diagramZoom = 0;      // line/graph zoom step, -2..+2 (tier - 2)
+let mapBaseZoom = null;   // Leaflet zoom the current view fitted at
+let mapLodTier = LOD_DEFAULT_TIER;
+let mapZoomTimer = null;
+// Selection whose geography the map must fit on next render.
+// Set ONLY on train/station change (never on refresh), so a
+// retained hash selection can never pin the old geography and
+// user pan/zoom within a view is never fought.
+let mapFitPendingKey = null;
+function validLatLon(p) {
+  return p && isFinite(p[0]) && isFinite(p[1])
+    && Math.abs(p[0]) <= 90 && Math.abs(p[1]) <= 180
+    && !(p[0] === 0 && p[1] === 0);
+}
+// Fit the map to points (selection change only) and record the
+// fit zoom as the LOD tier-2 base BEFORE fitting, so the fit's
+// own zoomend lands exactly on tier 2 and a user zoom straight
+// afterwards still steps the tier.
+function fitMapBounds(pts) {
+  const bounds = L.latLngBounds(
+    pts.map(p => L.latLng(p[0], p[1]))).pad(0.15);
+  if (trackMap.getBoundsZoom) mapBaseZoom = trackMap.getBoundsZoom(bounds);
+  trackMap.fitBounds(bounds, {animate: false});
+  if (!trackMap.getBoundsZoom && trackMap.getZoom) {
+    mapBaseZoom = trackMap.getZoom();
+  }
+  mapLodTier = LOD_DEFAULT_TIER;
+}
+function currentLodTier() {
+  return trackView === 'map' ? mapLodTier : diagramZoom + LOD_DEFAULT_TIER;
+}
+function lodTierConfig(tier) {
+  return LOD_TIERS[Math.max(0, Math.min(LOD_TIERS.length - 1, tier))];
+}
+// Relevance ranking, shared by every view. Highest first:
+//   1. the tracked train / hub always (callers pin those);
+//   2. same-route trains over partial-share over no-share;
+//   3. category: long-distance (RJ/EC/ICE/TGV/AVE/NJ/EN/Lyria/
+//      Frecciarossa) > IC/IR > RE/REX/TER/Intercity > local
+//      (R/S/Cercanías); an uncategorised number (Italian
+//      regional, UK headcode) sits between regional and local;
+//   4. route traffic/popularity: how many board trains head to
+//      the same destination (or use the same segment), log-
+//      scaled so a busy corridor beats a quiet one without
+//      swamping category;
+//   5. shared stations with the tracked route / hub;
+//   6. proximity (distance to the tracked train, or minutes
+//      from the station clock) as the tiebreak.
+// Deterministic: label, then service id, break final ties.
+function trainCategoryScore(label, operator) {
+  const op = String(operator || '').toLowerCase();
+  if (/frecciarossa|lyria|tgv|ave\b|railjet|nightjet|eurocity/.test(op)) return 100;
+  if (/cercan/.test(op)) return 10;
+  const m = /^([A-Za-zÀ-ÿ]+)/.exec(String(label || '').trim());
+  const cat = m ? m[1].toUpperCase()
+    .normalize('NFD').replace(/[\\u0300-\\u036f]/g, '') : '';
+  if (['RJ', 'EC', 'ICE', 'TGV', 'AVE', 'NJ', 'EN', 'LYRIA', 'FR',
+       'FRECCIAROSSA'].includes(cat)) return 100;
+  if (['IC', 'IR', 'AVANT', 'AVLO', 'OUIGO', 'ICN', 'ECN'].includes(cat)) return 70;
+  if (['RE', 'REX', 'TER', 'INTERCITES', 'INTERCITY', 'REG', 'REGIONAL',
+       'MD', 'RV'].includes(cat)) return 40;
+  if (['R', 'S', 'C', 'L', 'U', 'RB', 'MEX'].includes(cat)) return 10;
+  return 25;  // bare number: regional-ish, above known locals
+}
+function relevanceScore(item) {
+  // item: {label, operator, matchKind: 'same'|'partial'|'none'|null,
+  //        traffic, shared, proximityKm, soonMins, isTracked}
+  if (item.isTracked) return Infinity;
+  let score = trainCategoryScore(item.label, item.operator);
+  if (item.matchKind === 'same') score += 60;
+  else if (item.matchKind === 'partial') score += 25;
+  if (item.traffic) {
+    score += Math.min(40, 8 * Math.log2(1 + item.traffic));
+  }
+  if (item.shared) score += Math.min(30, item.shared * 3);
+  if (item.proximityKm != null && isFinite(item.proximityKm)) {
+    score -= Math.min(20, item.proximityKm / 10);
+  }
+  if (item.soonMins != null && isFinite(item.soonMins)) {
+    score -= Math.min(20, Math.abs(item.soonMins) / 6);
+  }
+  return score;
+}
+function rankByRelevance(items, describe) {
+  return items.map(item => ({item: item, score: relevanceScore(describe(item))}))
+    .sort((a, b) => (b.score - a.score)
+      || String(describe(a.item).label || '').localeCompare(
+           String(describe(b.item).label || ''))
+      || String(describe(a.item).serviceId || '').localeCompare(
+           String(describe(b.item).serviceId || '')))
+    .map(x => x.item);
+}
+// "Showing 5 of 12 trains — zoom in for more" when LOD hides
+// things; hidden entirely when everything fetched is shown or
+// the Other-trains toggle is off (the toggle wins over zoom).
+function setLodHint(shown, total, noun) {
+  const el = document.getElementById('lodHint');
+  if (!el) return;
+  if (total == null || shown >= total) {
+    el.style.display = 'none';
+    el.firstChild.textContent = '';
+    return;
+  }
+  el.firstChild.textContent = 'Showing ' + shown + ' of ' + total + ' '
+    + noun + ' — zoom in for more.';
+  el.style.display = 'block';
+}
+function clearLodHint() { setLodHint(0, 0, 'trains'); }
+function updateZoomButtons() {
+  const out = document.getElementById('zoomOutBtn');
+  const inn = document.getElementById('zoomInBtn');
+  if (!out || !inn) return;
+  const tier = currentLodTier();
+  // In Map view the buttons drive Leaflet itself: never disable
+  // geographic zoom just because LOD detail is maxed/minned.
+  out.disabled = trackView !== 'map' && tier <= 0;
+  inn.disabled = trackView !== 'map' && tier >= LOD_TIERS.length - 1;
+}
+// Zoom buttons: in Map view they drive Leaflet (LOD follows the
+// zoom level); in Line view they step the diagram zoom, keeping
+// the scroll position proportional so the focus does not jump.
+function diagramZoomStep(delta) {
+  if (trackView === 'map' && trackMap) {
+    if (delta > 0) trackMap.zoomIn(); else trackMap.zoomOut();
+    return;
+  }
+  const next = Math.max(-2, Math.min(2, diagramZoom + delta));
+  if (next === diagramZoom) return;
+  const container = document.getElementById('trackLine');
+  const inner = document.getElementById('trackLineInner');
+  const ratio = container && inner && inner.scrollWidth > container.clientWidth
+    ? (container.scrollLeft + container.clientWidth / 2) / inner.scrollWidth
+    : null;
+  diagramZoom = next;
+  renderTrackView(trackData ? trackData.tracked : null, false,
+    trackData ? trackData.others || [] : []);
+  if (ratio != null && inner.scrollWidth > container.clientWidth) {
+    container.scrollLeft = Math.max(0,
+      ratio * inner.scrollWidth - container.clientWidth / 2);
+  }
+  updateZoomButtons();
+}
+// Map LOD follows Leaflet zoom relative to the zoom the current
+// route/station fitted at: default fit = tier 2 (today's
+// appearance), each step in reveals the next tier, each step
+// out hides the least relevant. Re-renders from data on hand —
+// never a refetch, never a re-fit.
+function onMapZoomEnd() {
+  if (!trackMap) return;
+  const zoom = trackMap.getZoom();
+  if (mapBaseZoom == null) mapBaseZoom = zoom;
+  const tier = Math.max(0, Math.min(LOD_TIERS.length - 1,
+    LOD_DEFAULT_TIER + Math.round(zoom - mapBaseZoom)));
+  updateZoomButtons();
+  if (tier === mapLodTier) return;
+  clearTimeout(mapZoomTimer);
+  mapZoomTimer = setTimeout(() => {
+    mapLodTier = tier;
+    if (trackView === 'map') {
+      renderTrackView(trackData ? trackData.tracked : null, false,
+        trackData ? trackData.others || [] : []);
+    }
+    updateZoomButtons();
+  }, 80);
+}
+// Station-marker LOD for Train view: zoomed out, only the
+// endpoints, branch forks, the selected station and the next
+// stop; one step out from default keeps every other stop.
+function stationLodVisible(index, count, tier, isFork, isSelected, isNext) {
+  if (tier >= LOD_DEFAULT_TIER) return true;
+  if (index === 0 || index === count - 1 || isFork || isSelected || isNext) {
+    return true;
+  }
+  return tier === 1 && index % 2 === 0;
+}
+// Station-graph node LOD: hub, branching stations and endpoints
+// always; minor through-stops far from the hub appear as you
+// zoom in (their edges stay, so routes never break).
+function graphNodeLodVisible(node, tier) {
+  if (tier >= LOD_DEFAULT_TIER || node.isHub || node.endpoint
+      || node.degree !== 2) return true;
+  return node.dist <= (tier === 0 ? 3 : 5);
+}
+// View/mode stickiness: a pan/pinch/scroll gesture ending on a
+// marker must not select it ("screen changes completely from
+// Map to train route, without selecting it" — a pinch ending
+// with a finger on a train triangle flipped Station -> Train).
+// Map move/zoom gestures suppress marker clicks briefly after
+// they end; line-diagram dots ignore clicks that travelled.
+let suppressMarkerClickUntil = 0;
+function guardedMarkerClick(fn) {
+  return function (event) {
+    if (Date.now() < suppressMarkerClickUntil) return;
+    fn(event);
+  };
+}
+function addDotClick(el, fn) {
+  let downX = null, downY = null, downScroll = 0;
+  el.addEventListener('pointerdown', e => {
+    downX = e.clientX; downY = e.clientY;
+    const c = document.getElementById('trackLine');
+    downScroll = c ? c.scrollLeft : 0;
+  });
+  el.addEventListener('click', e => {
+    if (Date.now() < suppressMarkerClickUntil) return;
+    const c = document.getElementById('trackLine');
+    const travelled = downX == null ? 0
+      : Math.hypot(e.clientX - downX, e.clientY - downY);
+    const scrolled = c ? Math.abs(c.scrollLeft - downScroll) : 0;
+    downX = downY = null;
+    if (travelled > 8 || scrolled > 8) return;
+    fn(e);
+  });
+}
 let trackSearchStation = null;  // station context for train-number search
 let trackStationSearchResults = [];  // last station-search results
 let trackSearchSeq = 0;  // unified-search race guard
@@ -1443,6 +1690,7 @@ function clearTrackRender() {
   document.getElementById('trackLineInner').innerHTML = '';
   document.getElementById('trackSpreadNote').style.display = 'none';
   document.getElementById('trackFallback').style.display = 'none';
+  clearLodHint();
 }
 function startTracking(countryArg, serviceIdArg) {
   const serviceId = (serviceIdArg || '').trim();
@@ -1459,6 +1707,9 @@ function startTracking(countryArg, serviceIdArg) {
   trackMode = 'train';
   trackCurrent = {country: country, serviceId: serviceId};
   if (!sameTrain) {
+    // New train: the map must centre on ITS route, whatever
+    // geography a retained station/hash selection left behind.
+    mapFitPendingKey = country + ':' + serviceId;
     trackRouteKey = null;
     nearbySeq++;  // abandon any in-flight nearby load for the old train
     if (nearbyCtrl) nearbyCtrl.abort();  // stop it upstream too
@@ -3073,10 +3324,11 @@ async function loadNearby(myKey, force) {
 }
 // Other trains' full routes: classification (same route / branch /
 // no shared station) needs each train's calling points, so they
-// are loaded for up to 8 nearby trains. At most 5 branch lines
-// are DRAWN (see renderLineView); loading all 8 means same-route
-// trains beyond the branch cap still get their dot on the main
-// line. Routes come from the client route cache when fresh —
+// are loaded for up to 12 nearby trains (the LOD superset —
+// zooming in reveals the extras with no refetch). Branch lines
+// drawn are capped by zoom tier (5 at the default tier; see
+// classifyFetched); loading all 12 means same-route trains
+// beyond the branch cap still get their dot on the main line. Routes come from the client route cache when fresh —
 // they were usually just on screen as branches of the previous
 // train, or fetched a refresh ago — assembled synchronously so
 // branches appear in the same tick as the main line; only
@@ -3087,7 +3339,8 @@ async function loadNearby(myKey, force) {
 // already loaded (a nearby refresh); it still respects the route
 // cache, so a refresh within the TTL fetches nothing. Otherwise a
 // repeat call for the same train at the same anchor is a no-op.
-const BRANCH_COLORS = ['#2563eb', '#3b82f6', '#60a5fa', '#93c5fd', '#bfdbfe'];
+const BRANCH_COLORS = ['#2563eb', '#3b82f6', '#60a5fa', '#93c5fd', '#bfdbfe',
+  '#1d4ed8', '#38bdf8', '#a5c8f5'];
 const HUB_COLORS = ['#0b2a6b', '#1d4ed8', '#3b82f6', '#60a5fa', '#93c5fd', '#bfdbfe'];
 async function loadBranches(tracked, others, force) {
   const myKey = tracked.country + ':' + tracked.service_id;
@@ -3098,7 +3351,7 @@ async function loadBranches(tracked, others, force) {
   const anchor = nearbyAnchorMs();
   const branchKey = myKey + '@' + (replay ? 'replay'
     : anchor ? String(Math.round(anchor / 1000)) : 'live');
-  const list = sanitizeOthers(others || [], tracked.service_id).slice(0, 8);
+  const list = sanitizeOthers(others || [], tracked.service_id).slice(0, 12);
   const sourceKey = branchKey + '|' + list.map(o =>
     serviceKey(o.service_id)).join(',');
   if (!showOthers) {
@@ -3197,7 +3450,11 @@ async function loadBranches(tracked, others, force) {
 // near the hub always stay) so the graph fits a phone; a pruned
 // stop's trains still interpolate along the compressed edge.
 const STATION_GRAPH_MAX_NODES = 32;
-const STATION_BOARD_TRAINS = 12;
+// LOD superset fetched once: 18 board trains + 8 representative
+// routes. The default zoom tier draws 12 trains / 6 routes (the
+// pre-LOD appearance); zooming in reveals the rest from cache.
+const STATION_BOARD_TRAINS = 18;
+const STATION_REP_ROUTES = 8;
 function buildStationGraph(hub, lines, trains) {
   const nodes = [];
   const alias = new Map();  // stationMatchKeys -> node id
@@ -3450,21 +3707,37 @@ function stationGraphNodeFor(graph, station) {
   }
   return null;
 }
-// Board trains to show on the graph: departures + arrivals,
-// deduplicated, soonest first around the current/replay clock.
+// Board trains fetched for the graph (LOD superset): departures
+// + arrivals, deduplicated. The six soonest around the
+// current/replay clock are always kept; the remaining slots go
+// to the most relevant (category + route traffic toward their
+// destination/origin + soonness — see relevanceScore), so
+// zooming in reveals popular/long-distance trains, not just
+// the next locals. Display caps per zoom tier are applied at
+// render time by rankStationTrains.
 function selectStationBoardTrains(depsBoard, arrsBoard) {
   const clock = new Date(replayClockMs());
   const clockMins = clock.getHours() * 60 + clock.getMinutes();
-  const score = s => {
+  const diffMins = s => {
     const t = isClockTime(s.expected) ? s.expected : s.scheduled;
-    if (!isClockTime(t)) return 9999;
+    if (!isClockTime(t)) return null;
     let diff = (parseInt(t.slice(0, 2), 10) * 60
       + parseInt(t.slice(3, 5), 10)) - clockMins;
     if (diff < -720) diff += 1440;
     if (diff > 720) diff -= 1440;
-    // Slight preference for upcoming over just-gone.
-    return Math.abs(diff) - (diff >= 0 ? 2 : 0);
+    return diff;
   };
+  // Route traffic from the boards already fetched: departures
+  // per destination + arrivals per origin.
+  const traffic = {};
+  const countTraffic = (board, field) => {
+    ((board && board.services) || []).forEach(s => {
+      const k = s[field] || '';
+      if (k) traffic[k] = (traffic[k] || 0) + 1;
+    });
+  };
+  countTraffic(depsBoard, 'destination');
+  countTraffic(arrsBoard, 'origin');
   const seen = new Set();
   const candidates = [];
   const add = (board, kind) => {
@@ -3473,18 +3746,58 @@ function selectStationBoardTrains(depsBoard, arrsBoard) {
       const k = serviceKey(s.service_id);
       if (seen.has(k)) return;
       seen.add(k);
-      candidates.push({service: s, kind: kind, score: score(s)});
+      const diff = diffMins(s);
+      candidates.push({service: s, kind: kind,
+        soonMins: diff,
+        // Slight preference for upcoming over just-gone.
+        score: diff == null ? 9999 : Math.abs(diff) - (diff >= 0 ? 2 : 0),
+        traffic: traffic[kind === 'departure' ? s.destination : s.origin] || 0});
     });
   };
   add(depsBoard, 'departure');
   add(arrsBoard, 'arrival');
-  candidates.sort((a, b) => a.score - b.score);
-  return candidates.slice(0, STATION_BOARD_TRAINS);
+  const describe = c => ({
+    label: c.service.uid || c.service.service_id,
+    operator: c.service.operator, traffic: c.traffic,
+    soonMins: c.soonMins, serviceId: c.service.service_id});
+  const soonest = candidates.slice().sort((a, b) => a.score - b.score)
+    .slice(0, 6);
+  const rest = rankByRelevance(
+    candidates.filter(c => !soonest.includes(c)), describe);
+  return soonest.concat(rest).slice(0, STATION_BOARD_TRAINS);
+}
+// Station board trains in display (relevance) order for a zoom
+// tier: most relevant first, capped per tier. Trains carry
+// their board service + traffic/soonness from selection time.
+function rankStationTrains(trains) {
+  return rankByRelevance(trains || [], t => ({
+    label: t.label, operator: (t.service && t.service.operator)
+      || t.route.operator,
+    traffic: t.traffic || 0, soonMins: t.soonMins,
+    serviceId: t.route.service_id}));
+}
+// The station graph for a zoom tier: busiest representative
+// routes + most relevant board trains for that tier, merged as
+// before. Cached per tier on the retained stationLines, so
+// zooming back and forth rebuilds nothing and fetches nothing.
+function stationGraphForTier(tier) {
+  const cfg = lodTierConfig(tier);
+  stationLines.graphCache = stationLines.graphCache || {};
+  if (!stationLines.graphCache[tier]) {
+    const lines = (stationLines.lines || []).slice(0, cfg.repRoutes);
+    const trains = rankStationTrains(stationLines.trains)
+      .slice(0, cfg.stationTrains);
+    stationLines.graphCache[tier] = {
+      graph: buildStationGraph(stationLines.hub, lines, trains),
+      trains: trains};
+  }
+  return stationLines.graphCache[tier];
 }
 // Station graph data: representative routes (departures grouped
-// by destination, ranked by traffic, top 6 — arrivals grouped by
+// by destination, ranked by traffic, top 8 — arrivals grouped by
 // origin when there are no departures) merged with the routes of
-// up to 12 board trains. Every route goes through the client
+// up to 18 board trains (LOD superset; the default tier draws
+// 6 routes / 12 trains as before). Every route goes through the client
 // route cache/coalescing, and representative reps are usually
 // board trains themselves, so the union is what is fetched.
 // A refresh with the same board services re-renders the retained
@@ -3516,7 +3829,7 @@ async function computeStationLines(country, key, name, depsBoard, arrsBoard) {
   const ranked = Object.entries(groups).map(([g, list]) => (
     {dest: depServices.length ? list[0].destination : list[0].origin,
      count: list.length, rep: list[0]}))
-    .sort((a, b) => b.count - a.count).slice(0, 6);
+    .sort((a, b) => b.count - a.count).slice(0, STATION_REP_ROUTES);
   const boardTrains = selectStationBoardTrains(depsBoard, arrsBoard);
   const myKey = country + ':' + key;
   const seq = ++stationLinesSeq;
@@ -3557,12 +3870,15 @@ async function computeStationLines(country, key, name, depsBoard, arrsBoard) {
     const route = routeByTrainIndex[i];
     if (!route) return null;
     return {route: route, kind: t.kind, service: t.service,
+      traffic: t.traffic, soonMins: t.soonMins,
       label: t.service.uid || trackLabel(country, route.service_id)};
   }).filter(Boolean);
   const hub = {country: country, key: key, name: name};
   stationLines = {hub: hub, lines: lines.filter(Boolean),
-    trains: trains,
-    graph: buildStationGraph(hub, lines.filter(Boolean), trains)};
+    trains: trains, graphCache: {}};
+  // Default-tier graph up front (also the retained fallback);
+  // other tiers build lazily from the same fetched superset.
+  stationLines.graph = stationGraphForTier(LOD_DEFAULT_TIER).graph;
   stationLinesKey = myKey;
   stationLinesSignature = signature;
   renderTrackView(null, false, []);
@@ -3798,12 +4114,18 @@ function interpAnchors(anchors, x) {
   return {x: last.x, y: last.y, angleDeg: 0};
 }
 // Classify every fetched other train against the main route and
-// decide what is drawn: at most 5 branch lines; same-route trains
-// and partial trains wholly on the main line get a dot on it;
-// no-share trains (and partial trains beyond the branch cap) stay
-// in the nearby list only. Shared by the line view and the map so
-// both follow the same rules.
-function classifyFetched(main) {
+// decide what is drawn at this zoom tier: other trains are
+// relevance-ranked (see relevanceScore) and capped per tier —
+// zooming out hides the least relevant first, zooming in
+// reveals the superset. Branch lines are capped per tier too
+// (5 at the default tier, as before); same-route trains and
+// partial trains wholly on the main line get a dot on it;
+// no-share trains (and partial trains beyond the branch cap)
+// stay in the nearby list only. Shared by the line view and the
+// map so both follow the same rules. The returned array carries
+// totalOthers/shownOthers for the "Showing X of Y" hint.
+function classifyFetched(main, tier) {
+  const cfg = lodTierConfig(tier == null ? currentLodTier() : tier);
   // Last line of defence for both views: a fetched route that IS
   // the tracked train (Italy id alias) or a duplicate of another
   // fetched route is never drawn as an "other" train.
@@ -3815,16 +4137,39 @@ function classifyFetched(main) {
     seenKeys.add(k);
     return true;
   });
-  const fetched = branchesIn.map(b => {
+  // Route traffic: how many fetched trains share each
+  // destination — a proxy for departures-per-hour toward it on
+  // this corridor, from data already fetched.
+  const destCounts = {};
+  branchesIn.forEach(b => {
+    const d = b.route.destination || '';
+    destCounts[d] = (destCounts[d] || 0) + 1;
+  });
+  const mainPos = displayPosition(main);
+  const classified = branchesIn.map(b => {
     const cls = classifyOther(main, b.route);
     const runs = cls.kind === 'partial' ? branchRuns(b.route, cls.shared) : [];
+    const pos = displayPosition(b.route);
+    const proximityKm = (mainPos && pos)
+      ? Math.hypot((pos.lat - mainPos.lat) * 111,
+          (pos.lon - mainPos.lon) * 111
+            * Math.cos(mainPos.lat * Math.PI / 180))
+      : null;
     return {branch: b, route: b.route, label: b.label, cls: cls,
-            runs: runs,
+            runs: runs, proximityKm: proximityKm,
+            traffic: destCounts[b.route.destination || ''] || 0,
             dirSign: directionSignForOther(main, b.route, cls, runs)};
   });
+  const ranked = rankByRelevance(classified, c => ({
+    label: c.label, operator: c.route.operator,
+    matchKind: c.cls.kind, traffic: c.traffic,
+    shared: c.cls.shared.length, proximityKm: c.proximityKm,
+    serviceId: c.route.service_id}));
+  const fetched = ranked.slice(0, cfg.others);
   let branchCount = 0;
   fetched.forEach(c => {
-    c.drawBranch = c.cls.kind === 'partial' && c.runs.length > 0 && branchCount < 5;
+    c.drawBranch = c.cls.kind === 'partial' && c.runs.length > 0
+      && branchCount < cfg.branches;
     if (c.drawBranch) {
       c.color = BRANCH_COLORS[branchCount % BRANCH_COLORS.length];
       branchCount++;
@@ -3832,6 +4177,8 @@ function classifyFetched(main) {
     c.drawDot = c.cls.kind === 'same'
       || (c.cls.kind === 'partial' && (c.drawBranch || !c.runs.length));
   });
+  fetched.totalOthers = ranked.length;
+  fetched.shownOthers = fetched.filter(c => c.drawDot || c.drawBranch).length;
   return fetched;
 }
 // ------------------------------------------------- line label layout
@@ -3995,6 +4342,7 @@ function renderTrackView(r, fit, others) {
   // refreshes must not draw over Station view, and retained
   // station graph must not draw over Train view.
   setDiagramLegend(trackMode === 'station');
+  updateZoomButtons();
   if (trackMode === 'station') {
     if (stationLines && trackSelected
         && stationLines.hub.key === trackSelected.key
@@ -4081,6 +4429,26 @@ function ensureTrackMap() {
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
   }).addTo(trackMap);
   trackLayerGroup = L.layerGroup().addTo(trackMap);
+  // Zoom drives level-of-detail (see onMapZoomEnd): pinch, wheel
+  // and Leaflet's own +/- all land here. No refetch on zoom.
+  trackMap.on('zoomend', onMapZoomEnd);
+  // A pan/pinch must not select the marker it ends on.
+  let gestureStart = null;
+  trackMap.on('movestart', () => {
+    gestureStart = {center: trackMap.getCenter(), zoom: trackMap.getZoom()};
+  });
+  trackMap.on('moveend', () => {
+    if (!gestureStart) return;
+    const c = trackMap.getCenter();
+    const movedPx = trackMap.latLngToContainerPoint
+      ? trackMap.latLngToContainerPoint(gestureStart.center)
+          .distanceTo(trackMap.latLngToContainerPoint(c))
+      : 999;
+    if (movedPx > 8 || trackMap.getZoom() !== gestureStart.zoom) {
+      suppressMarkerClickUntil = Date.now() + 400;
+    }
+    gestureStart = null;
+  });
   return trackMap;
 }
 function renderTrackMap(r, fit, others) {
@@ -4092,8 +4460,17 @@ function renderTrackMap(r, fit, others) {
   trackLayerGroup.clearLayers();
   trackMapTrainMarkers = [];
   trackMapStationMarkers = [];
-  const fetched = classifyFetched(r);
   const poly = r.polyline;
+  // A fit (new train) resets LOD to the default tier; that fit
+  // zoom becomes the base the user's zoom steps are measured from.
+  const routeKey = r.country + ':' + r.service_id;
+  const fitting = (fit || fresh || trackRouteKey !== routeKey
+    || mapFitPendingKey === routeKey) && poly.length;
+  if (fitting) mapLodTier = LOD_DEFAULT_TIER;
+  const tier = currentLodTier();
+  const fetched = classifyFetched(r, tier);
+  const forkMainIdxs = new Set(fetched.filter(c => c.drawBranch)
+    .flatMap(c => c.runs.map(run => run.fork.mainIdx)));
   // The tracked route: one dark blue line, start to end, slightly
   // thicker where the train has already travelled.
   L.polyline(poly, {color: '#0b2a6b', weight: 4}).addTo(trackLayerGroup);
@@ -4115,12 +4492,16 @@ function renderTrackMap(r, fit, others) {
       if (pts.length >= 2) {
         L.polyline(pts, {color: c.color, weight: 3, opacity: 0.9}).addTo(trackLayerGroup);
       }
-      (showStations ? runStations : []).forEach(s => {
+      // Branch stations are detail: all at the default tier and
+      // closer, run endpoints one tier out, none furthest out.
+      (showStations ? runStations.filter((s, j) => tier >= 2
+          || (tier === 1 && (j === 0 || j === runStations.length - 1))) : [])
+        .forEach(s => {
         const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
         const marker = L.marker([s.lat, s.lon],
           {icon: mapStationIcon(s, !!isSel, false, true)})
           .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled + ' · Expected ' + expectedTime(s))
-          .on('click', () => showStationDetails(c.route.country, s))
+          .on('click', guardedMarkerClick(() => showStationDetails(c.route.country, s)))
           .addTo(trackLayerGroup);
         trackMapStationMarkers.push({marker: marker,
           expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
@@ -4131,16 +4512,26 @@ function renderTrackMap(r, fit, others) {
   });
   // Stations are hollow circles; clicking one opens its
   // departures and arrivals in the details panel below the map.
-  // Hidden entirely when the "Stations" toggle is off.
-  (showStations ? r.stations : []).forEach(s => {
+  // Hidden entirely when the "Stations" toggle is off; zoomed
+  // out, only major stations (endpoints, forks, selected, next).
+  let shownStations = 0;
+  (showStations ? r.stations : []).forEach((s, i) => {
     const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
+    if (!stationLodVisible(i, r.stations.length, tier,
+        forkMainIdxs.has(i), !!isSel, !!s.is_next)) return;
+    shownStations++;
     const marker = L.marker([s.lat, s.lon],
       {icon: mapStationIcon(s, !!isSel, false, false)})
       .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled
         + ' · Expected ' + expectedTime(s) + (s.platform ? '<br>Platform ' + s.platform : '')
         + '<br>Click the station for departures &amp; arrivals')
-      .on('click', () => showStationDetails(r.country, s))
+      .on('click', guardedMarkerClick(() => showStationDetails(r.country, s)))
       .addTo(trackLayerGroup);
+    if (tier >= 4 && (i === 0 || i === r.stations.length - 1
+        || forkMainIdxs.has(i) || isSel)) {
+      marker.bindTooltip(s.name, {permanent: true, direction: 'top',
+        className: 'lod-label lod-station-label', interactive: false});
+    }
     trackMapStationMarkers.push({marker: marker,
       expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
       isSel: !!isSel, isHub: false, small: false,
@@ -4166,13 +4557,23 @@ function renderTrackMap(r, fit, others) {
     const display = spread.positions[i];
     const marker = L.marker(display,
       {icon: mapTrainIcon(t.route, pos.progress, t.isTracked)})
-      .bindTooltip(t.label + ' → ' + t.route.destination)
-      .on('click', () => trackTrain(t.route.service_id))
+      .bindTooltip(tier >= 3 ? t.label
+          : t.label + ' → ' + t.route.destination,
+        tier >= 3 ? {permanent: true, direction: 'top',
+          className: 'lod-label', interactive: false} : {})
+      .on('click', guardedMarkerClick(() => trackTrain(t.route.service_id)))
       .addTo(trackLayerGroup);
     trackMapTrainMarkers.push({marker: marker, route: t.route,
       isTracked: t.isTracked,
       spread: [display[0] - pos.lat, display[1] - pos.lon]});
   });
+  if (showOthers && fetched.shownOthers < fetched.totalOthers) {
+    setLodHint(fetched.shownOthers, fetched.totalOthers, 'trains');
+  } else if (showStations && shownStations < r.stations.length) {
+    setLodHint(shownStations, r.stations.length, 'stations');
+  } else {
+    clearLodHint();
+  }
   // Fit the bounds when the caller asked for it, or when this route
   // has never been fitted yet: a freshly created Leaflet map has no
   // view (world zoom), and a train first loaded in line view has
@@ -4180,10 +4581,13 @@ function renderTrackMap(r, fit, others) {
   // Refreshes, view switches and dot clicks for the SAME route never
   // re-fit (trackRouteKey records the last fitted route), so the
   // user's pan/zoom is respected afterwards.
-  const routeKey = r.country + ':' + r.service_id;
-  if ((fit || fresh || trackRouteKey !== routeKey) && poly.length) {
-    trackMap.fitBounds(L.latLngBounds(poly.map(p => L.latLng(p[0], p[1]))).pad(0.15));
-    trackRouteKey = routeKey;
+  if (fitting) {
+    const fitPts = poly.filter(validLatLon);
+    if (fitPts.length) {
+      fitMapBounds(fitPts);
+      trackRouteKey = routeKey;
+      if (mapFitPendingKey === routeKey) mapFitPendingKey = null;
+    }
   }
   // A map created in the same tick its container became visible may
   // have measured a zero size: recalculate now so tiles load.
@@ -4205,9 +4609,13 @@ function renderStationLinesMap(fit) {
   trackMapTrainMarkers = [];
   trackMapStationMarkers = [];
   const hub = stationLines.hub;
-  const graph = stationLines.graph
-    || buildStationGraph(hub, stationLines.lines, stationLines.trains);
-  stationLines.graph = graph;
+  const routeKey = 'station:' + hub.country + ':' + hub.key;
+  const fitting = fit || fresh || trackRouteKey !== routeKey
+    || mapFitPendingKey === routeKey;
+  if (fitting) mapLodTier = LOD_DEFAULT_TIER;
+  const tier = currentLodTier();
+  const tierGraph = stationGraphForTier(tier);
+  const graph = tierGraph.graph;
   const allPts = [];
   graph.edges.forEach(e => {
     const a = graph.nodeById.get(e.a);
@@ -4217,7 +4625,9 @@ function renderStationLinesMap(fit) {
       .concat([[b.lat, b.lon]])
       .filter(p => p[0] != null && p[1] != null);
     if (pts.length < 2) return;
-    L.polyline(pts, {color: e.color, weight: e.width, opacity: 0.95,
+    L.polyline(pts, {color: e.color,
+      weight: e.width * (tier < 2 && e.count <= 1 ? 0.6 : 1),
+      opacity: tier < 2 && e.count <= 1 ? 0.55 : 0.95,
       className: 'station-graph-edge'})
       .bindTooltip(a.name + ' — ' + b.name + ' · ' + e.count
         + (e.count === 1 ? ' train' : ' trains'))
@@ -4227,19 +4637,25 @@ function renderStationLinesMap(fit) {
   graph.nodes.forEach(n => {
     if (n.lat == null || n.lon == null) return;
     if (!showStations && !n.isHub) return;
+    if (showStations && !graphNodeLodVisible(n, tier)) return;
     const marker = L.marker([n.lat, n.lon],
       {icon: mapStationIcon(n, false, n.isHub, !n.isHub)})
       .bindPopup('<strong>' + n.name + '</strong>'
         + (n.isHub ? '<br>Routes in and out' : ''))
-      .on('click', () => showStationDetails(hub.country, n))
+      .on('click', guardedMarkerClick(() => showStationDetails(hub.country, n)))
       .addTo(trackLayerGroup);
+    if (tier >= 4 || (tier >= 3 && (n.isHub || n.endpoint
+        || n.degree !== 2))) {
+      marker.bindTooltip(n.name, {permanent: true, direction: 'top',
+        className: 'lod-label lod-station-label', interactive: false});
+    }
     trackMapStationMarkers.push({marker: marker, expectedTs: null,
       isSel: false, isHub: n.isHub, small: !n.isHub,
       passedShown: false});
     allPts.push([n.lat, n.lon]);
   });
   if (showOthers) {
-    const trains = stationLines.trains || [];
+    const trains = tierGraph.trains;
     const displayPos = trains.map(t => displayPosition(t.route));
     const spread = spreadTrainPositions(displayPos.map(
       p => ({position: p || {lat: 0, lon: 0}})));
@@ -4251,8 +4667,11 @@ function renderStationLinesMap(fit) {
       const display = spread.positions[i];
       const marker = L.marker(display,
         {icon: mapTrainIcon(t.route, pos.progress, false)})
-        .bindTooltip(t.label + ' → ' + t.route.destination)
-        .on('click', () => trackTrain(t.route.service_id))
+        .bindTooltip(tier >= 3 ? t.label
+            : t.label + ' → ' + t.route.destination,
+          tier >= 3 ? {permanent: true, direction: 'top',
+            className: 'lod-label', interactive: false} : {})
+        .on('click', guardedMarkerClick(() => trackTrain(t.route.service_id)))
         .addTo(trackLayerGroup);
       trackMapTrainMarkers.push({marker: marker, route: t.route,
         isTracked: false,
@@ -4261,11 +4680,28 @@ function renderStationLinesMap(fit) {
   } else {
     document.getElementById('trackSpreadNote').style.display = 'none';
   }
-  const routeKey = 'station:' + hub.country + ':' + hub.key;
-  if ((fit || fresh || trackRouteKey !== routeKey) && allPts.length) {
-    trackMap.fitBounds(L.latLngBounds(
-      allPts.map(p => L.latLng(p[0], p[1]))).pad(0.15));
-    trackRouteKey = routeKey;
+  if (showOthers) {
+    setLodHint(tierGraph.trains.length,
+      (stationLines.trains || []).length, 'trains');
+  } else {
+    clearLodHint();
+  }
+  if (fitting) {
+    // Centre on the HUB, not the whole network: fitting every
+    // representative route (Venezia -> Paris/München/Roma) left
+    // the map over northern France with Venezia at the edge,
+    // and one bad coordinate zoomed Zürich out to the world.
+    // Fit hub + stations within two graph hops; fall back to
+    // all valid points. Invalid/(0,0) points never reach bounds.
+    let fitPts = graph.nodes
+      .filter(n => n.dist <= 2 && validLatLon([n.lat, n.lon]))
+      .map(n => [n.lat, n.lon]);
+    if (fitPts.length < 2) fitPts = allPts.filter(validLatLon);
+    if (fitPts.length) {
+      fitMapBounds(fitPts);
+      trackRouteKey = routeKey;
+      if (mapFitPendingKey === routeKey) mapFitPendingKey = null;
+    }
   }
   if (fresh) trackMap.invalidateSize();
 }
@@ -4315,16 +4751,31 @@ function renderLineView(r, others) {
   const main = r.stations || [];
   const n = main.length;
   const container = document.getElementById('trackLine');
-  const W = (container && container.clientWidth) || 600;
+  const containerW = (container && container.clientWidth) || 600;
+  // Diagram zoom scales the whole layout: zoomed in the diagram
+  // widens past the container and scrolls (more trains, more
+  // labels); zoomed out it compresses with only the most
+  // relevant trains/stations. Tier 2 (scale 1) is unchanged.
+  const tier = currentLodTier();
+  const W = Math.round(containerW * lodTierConfig(tier).scale);
   // PAD keeps the end station circles (and a spread tracked
   // triangle) fully inside the box; end LABELS are clamped as
   // boxes by planStationLabels, so the whole diagram — labels
-  // included — fits the container width. Only a very long route
-  // scrolls.
+  // included — fits the diagram width. Only a very long route
+  // (or a zoomed-in diagram) scrolls.
   const PAD = 18;
   const DX = 30;  // fork station -> first branch station, px
-  const fetched = classifyFetched(r);
+  const fetched = classifyFetched(r, tier);
   const branches = fetched.filter(c => c.drawBranch);
+  const forkMainIdxs = new Set(branches.flatMap(c =>
+    c.runs.map(run => run.fork.mainIdx)));
+  const selStationEarly = trackSelected && trackSelected.kind === 'station'
+    ? trackSelected : null;
+  const mainStationVisible = (s, i) => stationLodVisible(i, n, tier,
+    forkMainIdxs.has(i),
+    !!(selStationEarly && (s.code === selStationEarly.key
+      || s.name === selStationEarly.name)),
+    !!s.is_next);
 
   // ---- horizontal layout: main spacing/offset + branch spacing --
   // A branch segment must extend from its fork in the branch
@@ -4343,7 +4794,8 @@ function renderLineView(r, others) {
     forkIdx: run.fork.mainIdx, side: segmentSide(c, run),
     need: DX + Math.max(0, run.to - run.from) * bs})));
   const spacing0 = n > 1
-    ? Math.max(28, Math.min(110, (W - 2 * PAD) / (n - 1))) : 0;
+    ? Math.max(28, Math.min(110 * lodTierConfig(tier).scale,
+        (W - 2 * PAD) / (n - 1))) : 0;
   const tryLayout = (s, bs) => {
     let lo = PAD;
     let hi = W - PAD - Math.max(0, n - 1) * s;
@@ -4374,7 +4826,8 @@ function renderLineView(r, others) {
     const sCandidates = [spacing0];
     for (let s = Math.floor(spacing0); s >= 28; s--) sCandidates.push(s);
     for (const s of sCandidates) {
-      for (let bs = 72; bs >= 24; bs -= 2) {
+      for (let bs = Math.round(72 * lodTierConfig(tier).scale);
+           bs >= 24; bs -= 2) {
         const cand = tryLayout(s, bs);
         if (!cand) continue;
         const score = [Math.min(s, bs), s, bs];
@@ -4459,18 +4912,23 @@ function renderLineView(r, others) {
   // ---- label plans (explicit boxes; see planStationLabels) ----
   const mainPlan = showStations
     ? planStationLabels(main.map((s, i) => ({
-        station: s, x: mainX(i), endpoint: i === 0 || i === n - 1})),
+        station: s, x: mainX(i), endpoint: i === 0 || i === n - 1}))
+        .filter((item, i) => mainStationVisible(main[i], i)),
         {spacing: spacing || 56, diagramWidth: width})
     : {labels: [], aboveH: 0, belowH: 0};
   branches.forEach(c => {
     c.segments.forEach(seg => {
+      // Branch station labels are detail: all at default tier
+      // and closer, segment endpoints one tier out, none at 0.
       seg.plan = showStations
         ? planStationLabels(seg.xs.map((x, j) => {
             const idx = seg.run.from + j;
             return {station: c.route.stations[idx], x: x,
               endpoint: idx === 0
                 || idx === (c.route.stations || []).length - 1};
-          }), {spacing: seg.spacing, diagramWidth: width,
+          }).filter((item, j) => tier >= 2
+            || (tier === 1 && (j === 0 || j === seg.xs.length - 1))),
+          {spacing: seg.spacing, diagramWidth: width,
                outward: c.side})
         : {labels: [], aboveH: 0, belowH: 0};
     });
@@ -4524,8 +4982,7 @@ function renderLineView(r, others) {
     inner.appendChild(el);
     return el;
   };
-  const selStation = trackSelected && trackSelected.kind === 'station' ? trackSelected : null;
-  const forkMainIdxs = new Set(branches.flatMap(c => c.runs.map(run => run.fork.mainIdx)));
+  const selStation = selStationEarly;
 
   const mainLab = addEl('line-row-label main-line-label', {
     left: '2px', top: '4px', width: mainLabelWidth + 'px',
@@ -4559,6 +5016,8 @@ function renderLineView(r, others) {
       segEl.dataset.direction = c.dirSign < 0 ? 'left' : 'right';
       if (showStations) {
         for (let j = 0; j < seg.xs.length; j++) {
+          if (!(tier >= 2 || (tier === 1
+              && (j === 0 || j === seg.xs.length - 1)))) continue;
           const s = c.route.stations[run.from + j];
           const x = seg.xs[j];
           const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
@@ -4569,7 +5028,7 @@ function renderLineView(r, others) {
           dot.dataset.marker = 'station';
           dot.dataset.name = s.name;
           dot.dataset.routeServiceId = c.route.service_id;
-          dot.addEventListener('click', () => showStationDetails(c.route.country, s));
+          addDotClick(dot, () => showStationDetails(c.route.country, s));
           trackLineStationDots.push({el: dot,
             expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
             isSel: !!isSel, isHub: false, passedShown: !!s.passed});
@@ -4616,8 +5075,11 @@ function renderLineView(r, others) {
   lineEl.dataset.y = String(mainY);
 
   // Main station circles and their planned labels.
+  let shownStations = 0;
   if (showStations) {
     main.forEach((s, i) => {
+      if (!mainStationVisible(s, i)) return;
+      shownStations++;
       const x = mainX(i);
       const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
       const isJoin = forkMainIdxs.has(i);
@@ -4628,7 +5090,7 @@ function renderLineView(r, others) {
         + (isJoin ? ' (branch joins here)' : '');
       dot.dataset.marker = 'station';
       dot.dataset.name = s.name;
-      dot.addEventListener('click', () => showStationDetails(r.country, s));
+      addDotClick(dot, () => showStationDetails(r.country, s));
       trackLineStationDots.push({el: dot,
         expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
         isSel: !!isSel, isHub: false, passedShown: !!s.passed});
@@ -4764,7 +5226,7 @@ function renderLineView(r, others) {
     dot.title = t.label + ' → ' + t.route.destination;
     dot.dataset.serviceId = t.route.service_id;
     dot.dataset.kind = t.kind;
-    dot.addEventListener('click', () => trackTrain(t.route.service_id));
+    addDotClick(dot, () => trackTrain(t.route.service_id));
     const lab = addEl('line-train-label', {
       left: clampLabelLeft(p.x + p.labelDx, t.labelWidth, width) + 'px',
       top: (p.y + p.labelDy) + 'px',
@@ -4777,6 +5239,13 @@ function renderLineView(r, others) {
       place: t.place, isTracked: t.isTracked, dirSign: t.dirSign,
       width: width, labelWidth: t.labelWidth});
   });
+  if (showOthers && fetched.shownOthers < fetched.totalOthers) {
+    setLodHint(fetched.shownOthers, fetched.totalOthers, 'trains');
+  } else if (showStations && shownStations < n) {
+    setLodHint(shownStations, n, 'stations');
+  } else {
+    clearLodHint();
+  }
   const trackedDot = trackLineTrainDots.find(d => d.isTracked);
   updateLineScroll(trackedDot ? parseFloat(trackedDot.el.style.left) : 0,
     'train:' + r.service_id);
@@ -4796,17 +5265,21 @@ function renderStationLinesLine() {
   trackLineTrainDots = [];
   trackLineStationDots = [];
   const hub = stationLines.hub;
-  const graph = stationLines.graph
-    || buildStationGraph(hub, stationLines.lines, stationLines.trains);
-  stationLines.graph = graph;
+  // Zoom tier picks the graph: busiest routes + most relevant
+  // trains zoomed out, minor branches + more trains zoomed in.
+  const tier = currentLodTier();
+  const tierGraph = stationGraphForTier(tier);
+  const graph = tierGraph.graph;
   const container = document.getElementById('trackLine');
-  const W = (container && container.clientWidth) || 390;
+  const containerW = (container && container.clientWidth) || 390;
+  const W = Math.round(containerW * lodTierConfig(tier).scale);
   const PAD_X = 30;
   const layers = graph.maxLeft + graph.maxRight;
   const spacing = layers > 0 ? (W - 2 * PAD_X) / layers : 0;
   const hubX = PAD_X + graph.maxLeft * spacing;
   const rowH = graph.leafSlots > 1
-    ? Math.max(38, Math.min(58, 380 / (graph.leafSlots - 1))) : 0;
+    ? Math.max(34, Math.min(58 * lodTierConfig(tier).scale,
+        380 * lodTierConfig(tier).scale / (graph.leafSlots - 1))) : 0;
   const height = Math.max(250, 116 + (graph.leafSlots - 1) * rowH);
   const pos = new Map();
   graph.nodes.forEach(n => {
@@ -4833,10 +5306,12 @@ function renderStationLinesLine() {
     const b = graph.nodeById.get(e.b);
     const pa = pos.get(e.a), pb = pos.get(e.b);
     const dx = pb.x - pa.x, dy = pb.y - pa.y;
+    const minorEdge = tier < 2 && e.count <= 1;
     const el = addEl('station-graph-edge', {
       left: pa.x + 'px', top: (pa.y - e.width / 2) + 'px',
-      width: Math.hypot(dx, dy) + 'px', height: e.width + 'px',
-      background: e.color,
+      width: Math.hypot(dx, dy) + 'px',
+      height: (e.width * (minorEdge ? 0.6 : 1)) + 'px',
+      background: e.color, opacity: minorEdge ? '0.55' : '1',
       transform: 'rotate(' + Math.atan2(dy, dx) + 'rad)'});
     el.dataset.from = a.name;
     el.dataset.to = b.name;
@@ -4856,7 +5331,11 @@ function renderStationLinesLine() {
   const labelPriority = n => n.isHub ? 0
     : (n.degree !== 2 || n.endpoint) ? 1 : 2;
   const labelNodes = graph.nodes
-    .filter(n => showStations || n.isHub)
+    .filter(n => (showStations || n.isHub)
+      // Zoomed out: hub/major labels only; minor stop labels
+      // appear as you zoom in (all planned at default tier).
+      && (tier >= 2 || labelPriority(n) < 2
+        || (tier === 1 && n.dist <= 2)))
     .sort((a, b) => labelPriority(a) - labelPriority(b)
       || a.dist - b.dist || b.traffic - a.traffic);
   labelNodes.forEach(n => {
@@ -4886,9 +5365,10 @@ function renderStationLinesLine() {
         break;
       }
     }
-    if (!chosen && labelPriority(n) < 2) {
-      // Hub/branch/endpoint labels always show: take the
-      // candidate with the least overlap.
+    if (!chosen && (labelPriority(n) < 2 || tier >= 3)) {
+      // Hub/branch/endpoint labels always show, and zoomed in
+      // every minor label shows too: take the candidate with
+      // the least overlap.
       let bestArea = Infinity;
       candidates.forEach(c => {
         const box = {
@@ -4919,6 +5399,7 @@ function renderStationLinesLine() {
   // Station nodes (hollow circles; hub halo-ringed).
   graph.nodes.forEach(n => {
     if (!showStations && !n.isHub) return;
+    if (showStations && !graphNodeLodVisible(n, tier)) return;
     const p = pos.get(n.id);
     const dot = addEl('line-dot station-graph-node '
       + stationMarkerClass(n, false, n.isHub),
@@ -4927,7 +5408,7 @@ function renderStationLinesLine() {
     dot.dataset.name = n.name;
     if (n.code) dot.dataset.code = n.code;
     dot.title = n.name + (n.isHub ? ' — routes in and out' : '');
-    dot.addEventListener('click', () => showStationDetails(hub.country, n));
+    addDotClick(dot, () => showStationDetails(hub.country, n));
     trackLineStationDots.push({el: dot, expectedTs: null,
       isSel: false, isHub: n.isHub, passedShown: false});
   });
@@ -4936,7 +5417,13 @@ function renderStationLinesLine() {
   // points that are graph nodes; pruned/unmapped stops
   // interpolate between the neighbouring anchors by station
   // index, so a triangle travels along the compressed edge.
-  const trains = showOthers ? (stationLines.trains || []) : [];
+  const trains = showOthers ? tierGraph.trains : [];
+  if (showOthers) {
+    setLodHint(tierGraph.trains.length,
+      (stationLines.trains || []).length, 'trains');
+  } else {
+    clearLodHint();
+  }
   const clock = replayClockMs();
   const trainObjs = trains.map(t => {
     const anchors = [];
@@ -5036,7 +5523,7 @@ function renderStationLinesLine() {
     dot.title = o.label + ' → ' + o.route.destination;
     dot.dataset.serviceId = o.route.service_id;
     dot.dataset.kind = o.train.kind;
-    dot.addEventListener('click', () => trackTrain(o.route.service_id));
+    addDotClick(dot, () => trackTrain(o.route.service_id));
     const lab = addEl('line-train-label', {
       left: clampLabelLeft(p.x + p.labelDx, o.labelWidth, W) + 'px',
       top: (p.y + p.labelDy) + 'px',
@@ -5260,6 +5747,11 @@ async function showStationDetails(country, station, nameArg, force) {
   const changedStation = !trackSelected
     || trackSelected.key !== key || trackSelected.country !== country;
   if (changedStation) {
+    // New station: the map must centre on IT (live bug 6 Dec
+    // 2026: Paris -> Venezia kept the map over northern France,
+    // EC 14 -> Zürich zoomed out to the world). Refresh ticks
+    // call this with the same station and do not re-centre.
+    mapFitPendingKey = 'station:' + country + ':' + key;
     stationToFilter = '';
     stationFromFilter = '';
     stationLines = null;
@@ -5491,13 +5983,24 @@ function applyHashState(hashString, initial) {
     const stationCountry = stationParam
       ? (countryOk || countryFromStationKey(stationParam)) : null;
     const modeParam = params.get('mode');
+    // View/mode stickiness: only an explicit mode/view in the
+    // hash (or first load, where old links without mode infer
+    // from their selection) may change them. A partial hash
+    // arriving via hashchange must never flip Map->Line or
+    // Station->Train under the user.
     const desiredMode = (modeParam === 'train' || modeParam === 'station')
       ? modeParam
-      : (serviceId ? 'train' : stationParam ? 'station' : 'train');
+      : initial
+        ? (serviceId ? 'train' : stationParam ? 'station' : 'train')
+        : trackMode;
     const view = params.get('view');
     if (view === 'line' || view === 'map') trackView = view;
-    showOthers = params.get('others') !== 'off';
-    showStations = params.get('stations') !== 'off';
+    if (initial || params.get('others') != null) {
+      showOthers = params.get('others') !== 'off';
+    }
+    if (initial || params.get('stations') != null) {
+      showStations = params.get('stations') !== 'off';
+    }
     document.getElementById('showOthersToggle').checked = showOthers;
     document.getElementById('showStationsToggle').checked = showStations;
     const replayChanged = setReplayFromHash(params);
@@ -5579,6 +6082,40 @@ window.addEventListener('hashchange', () => {
   applyHashState(location.hash, false);
 });
 document.getElementById('histDate').value = new Date().toISOString().slice(0, 10);
+// Diagram zoom gestures (line/graph): ctrl/cmd+wheel and
+// two-finger pinch step the LOD zoom; plain wheel/touch still
+// scrolls, and a pinch suppresses the dot click it ends on.
+(function initDiagramZoomGestures() {
+  const el = document.getElementById('trackLine');
+  if (!el) return;
+  el.addEventListener('wheel', e => {
+    if (!e.ctrlKey && !e.metaKey) return;
+    e.preventDefault();
+    diagramZoomStep(e.deltaY < 0 ? 1 : -1);
+  }, {passive: false});
+  let pinchDist = null;
+  el.addEventListener('touchstart', e => {
+    if (e.touches.length === 2) {
+      pinchDist = Math.hypot(
+        e.touches[0].clientX - e.touches[1].clientX,
+        e.touches[0].clientY - e.touches[1].clientY);
+    }
+  }, {passive: true});
+  el.addEventListener('touchmove', e => {
+    if (e.touches.length !== 2 || pinchDist == null) return;
+    const d = Math.hypot(
+      e.touches[0].clientX - e.touches[1].clientX,
+      e.touches[0].clientY - e.touches[1].clientY);
+    if (Math.abs(d - pinchDist) > 40) {
+      diagramZoomStep(d > pinchDist ? 1 : -1);
+      pinchDist = d;
+      suppressMarkerClickUntil = Date.now() + 400;
+    }
+  }, {passive: true});
+  el.addEventListener('touchend', () => { pinchDist = null; },
+    {passive: true});
+})();
+updateZoomButtons();
 restoreFromHash();
 updateReplayControls();
 // One-second clock for the live thumb/readout and the advancing
