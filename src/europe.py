@@ -276,26 +276,41 @@ def _title(name: str) -> str:
 
 
 def _get_json(url: str, label: str, headers: dict | None = None,
-              timeout: float | None = None):
-    req = urllib.request.Request(url, headers=headers or {"User-Agent": UA})
-    try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT if timeout is None else timeout) as resp:
-            body = resp.read().decode()
-            if not body.strip():
-                # ViaggiaTreno answers 204 No Content for a train/origin
-                # combination it has no data for — not a client error.
-                raise RuntimeError(
-                    f"{label} returned no data (HTTP {resp.status}) for this train")
-            try:
-                return json.loads(body)
-            except ValueError as exc:
-                raise RuntimeError(
-                    f"{label} returned non-JSON data: {body[:200]}") from exc
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode(errors="replace")[:300]
-        raise RuntimeError(f"{label} HTTP {exc.code}: {body}") from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"{label} request failed: {exc}") from exc
+              timeout: float | None = None, retries: int = 0):
+    """GET JSON. ``retries`` re-asks once per retry on the
+    transient failures boards actually hit (timeout, connection
+    reset, upstream 5xx — Lecce intermittent 502s, 6 Dec 2026);
+    4xx and non-JSON are deterministic and never retried."""
+    attempt = 0
+    while True:
+        attempt += 1
+        req = urllib.request.Request(
+            url, headers=headers or {"User-Agent": UA})
+        try:
+            with urllib.request.urlopen(
+                    req, timeout=TIMEOUT if timeout is None else timeout) as resp:
+                body = resp.read().decode()
+                if not body.strip():
+                    # ViaggiaTreno answers 204 No Content for a train/origin
+                    # combination it has no data for — not a client error.
+                    raise RuntimeError(
+                        f"{label} returned no data (HTTP {resp.status}) for this train")
+                try:
+                    return json.loads(body)
+                except ValueError as exc:
+                    raise RuntimeError(
+                        f"{label} returned non-JSON data: {body[:200]}") from exc
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode(errors="replace")[:300]
+            if attempt <= retries and exc.code >= 500:
+                time.sleep(0.4 * attempt)
+                continue
+            raise RuntimeError(f"{label} HTTP {exc.code}: {body}") from exc
+        except urllib.error.URLError as exc:
+            if attempt <= retries:
+                time.sleep(0.4 * attempt)
+                continue
+            raise RuntimeError(f"{label} request failed: {exc}") from exc
 
 
 def _parse_iso(value: str) -> datetime | None:
@@ -551,11 +566,16 @@ class ItalyProvider:
         endpoint = "arrivi" if kind == "arrival" else "partenze"
         url = (f"{self.base}/{endpoint}/{station}/"
                f"{urllib.parse.quote(self._date_str(bucket))}")
+        # 9s + one retry, not a single 20s wait: a hung slice
+        # used to eat the client's whole 25s budget (plus the
+        # recent slice and Scotty merge) and surface as
+        # "Could not load departures or arrivals" (Lecce).
         data = _upstream_cache.get_or_fetch(
             ("it-slice", station, kind, int(bucket.timestamp())),
             BOARD_CACHE_TTL_SECONDS,
             lambda: _get_json(url, self.label,
-                              headers={"User-Agent": UA_IT}))
+                              headers={"User-Agent": UA_IT},
+                              timeout=9, retries=1))
         return data or []
 
     def _parse_slice(self, data: list, station: str, kind: str,
@@ -1418,7 +1438,7 @@ class BelgiumProvider:
             bucket = int(anchor.replace(second=0, microsecond=0).timestamp())
         data = _upstream_cache.get_or_fetch(
             ("be-board", station, bucket), BOARD_CACHE_TTL_SECONDS,
-            lambda: _get_json(url, self.label))
+            lambda: _get_json(url, self.label, timeout=12, retries=1))
         key = "arrivals" if kind == "arrival" else "departures"
         raw = (data.get(key) or {}).get("departure" if kind == "departure" else "arrival") or []
         if isinstance(raw, dict):

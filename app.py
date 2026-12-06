@@ -50,6 +50,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 
 from src import darwin, europe, geo, history, journey, route
 from src import upstash_store
+from src.cache import TTLCache
 
 ROOT = Path(__file__).resolve().parent
 DATA_DIR = ROOT / "data"
@@ -90,6 +91,40 @@ async def _api_cache_headers(request: Request, call_next):
 
 POLL_INTERVAL_SECONDS = 300  # 5 minutes
 _lock = threading.Lock()
+
+# Board-level stale-while-revalidate (Lecce intermittent board
+# failures, 6 Dec 2026). Upstream payloads are already cached
+# in src/europe.py, but keyed by anchor minute — a new minute
+# is a cold miss, so a slow/502 upstream surfaced straight to
+# the page as "Could not load departures or arrivals" even
+# though a good board existed a minute earlier. This cache is
+# keyed by station/kind (live boards only; replay anchors
+# bypass it): fresh 60s, then stale served instantly for up
+# to 15 minutes while one coalesced background refresh runs,
+# and a failed refresh never evicts the last good board.
+# Empty boards are returned but never cached, so a degraded
+# empty result cannot replace a fuller stale one.
+_board_cache = TTLCache(max_entries=200)
+BOARD_CACHE_TTL_SECONDS = 60.0
+BOARD_CACHE_STALE_SECONDS = 900.0
+
+
+def _error_kind(exc: Exception) -> str:
+    """Classify a board failure for the page/console: timeout vs
+    upstream HTTP vs other, so 'happens a lot' is diagnosable."""
+    text = str(exc).lower()
+    if "timed out" in text or "timeout" in text:
+        return "timeout"
+    if "http 5" in text or "502" in text or "503" in text:
+        return "upstream"
+    return "error"
+
+
+def _cached_board(key, fetch):
+    return _board_cache.get_or_fetch(
+        key, BOARD_CACHE_TTL_SECONDS, fetch,
+        stale_ttl=BOARD_CACHE_STALE_SECONDS,
+        should_cache=lambda b: bool(b and b.get("services")))
 
 
 # ------------------------------------------------------------ watchlist
@@ -195,10 +230,19 @@ def _board_response(kind: str, station: str, to: str | None, rows: int,
             {"error": "Past boards aren't available for live UK data"},
             status_code=501)
     try:
-        board = darwin.get_board(station, to=to, rows=rows, kind=kind,
-                                 when=when, recent_cap=recent)
+        if when is None:
+            board = _cached_board(
+                ("uk", station.upper(), kind, to, rows, recent),
+                lambda: darwin.get_board(station, to=to, rows=rows,
+                                         kind=kind, when=None,
+                                         recent_cap=recent))
+        else:
+            board = darwin.get_board(station, to=to, rows=rows, kind=kind,
+                                     when=when, recent_cap=recent)
     except Exception as exc:  # noqa: BLE001
-        return JSONResponse({"error": str(exc)}, status_code=502)
+        return JSONResponse({"error": str(exc),
+                             "error_kind": _error_kind(exc)},
+                            status_code=502)
     history.record_board(board, kind=kind)
     return board
 
@@ -283,12 +327,21 @@ def _europe_board(country: str, station: str, kind: str, rows: int,
                               "de": "Europe/Berlin", "at": "Europe/Vienna",
                               "es": "Europe/Madrid", "fr": "Europe/Paris",
                               "ch": "Europe/Zurich"}.get(provider.country, "Europe/Rome"))
-        board = provider.get_board(station, kind=kind, rows=rows, when=when,
-                                   recent_cap=recent)
+        if when is None:
+            board = _cached_board(
+                (provider.country, station, kind, rows, recent),
+                lambda: provider.get_board(station, kind=kind,
+                                           rows=rows, when=None,
+                                           recent_cap=recent))
+        else:
+            board = provider.get_board(station, kind=kind, rows=rows,
+                                       when=when, recent_cap=recent)
     except ValueError as exc:
         return JSONResponse({"error": str(exc)}, status_code=400)
     except Exception as exc:  # noqa: BLE001
-        return JSONResponse({"error": str(exc)}, status_code=502)
+        return JSONResponse({"error": str(exc),
+                             "error_kind": _error_kind(exc)},
+                            status_code=502)
     history.record_board(board, kind=kind)
     return board
 
@@ -963,7 +1016,8 @@ async function api(path, timeoutMs, onCtrl) {
   const limit = timeoutMs || 25000;
   const ctrl = new AbortController();
   if (onCtrl) onCtrl(ctrl);
-  const timer = setTimeout(() => ctrl.abort(), limit);
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, limit);
   // Cold Render instance: if nothing has answered yet and this
   // first fetch is still pending after 3s, say so in plain words
   // instead of leaving a blank box.
@@ -978,11 +1032,33 @@ async function api(path, timeoutMs, onCtrl) {
   try {
     const r = await fetch(path, {signal: ctrl.signal});
     const j = await r.json();
-    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    if (!r.ok) {
+      const err = new Error(j.error || ('HTTP ' + r.status));
+      err.status = r.status;
+      err.kind = j.error_kind
+        || (r.status >= 500 ? 'upstream' : 'error');
+      err.path = path;
+      throw err;
+    }
     noteServerAwake();
     return j;
   } catch (e) {
-    if (e.name === 'AbortError') throw new Error('Request timed out — the data source did not respond in ' + (limit / 1000) + ' seconds');
+    if (e.name === 'AbortError' && timedOut) {
+      const err = new Error('Request timed out — the data source did not respond in ' + (limit / 1000) + ' seconds');
+      err.kind = 'timeout';
+      err.path = path;
+      e = err;
+    } else if (!e.kind) {
+      e.kind = e.name === 'AbortError' ? 'aborted' : 'network';
+      e.path = path;
+    }
+    // Diagnostics (Lecce "happens a lot"): distinguish client
+    // timeout vs upstream 502 vs network in the console, with
+    // the path, so a screenshot report can be pinned down.
+    if (e.kind !== 'aborted' && window.console) {
+      console.warn('[tracker] api failed', e.kind,
+        e.status || '', path, e.message);
+    }
     throw e;
   } finally { clearTimeout(timer); }
 }
@@ -1102,7 +1178,8 @@ const inflightFetches = new Map();
 function cacheLookup(map, key, ttlMs) {
   const entry = map.get(key);
   if (!entry) return null;
-  return {value: entry.value, fresh: Date.now() - entry.at < ttlMs};
+  return {value: entry.value, at: entry.at,
+    fresh: Date.now() - entry.at < ttlMs};
 }
 function cacheStore(map, key, value, cap) {
   map.delete(key);  // refresh insertion order (oldest first)
@@ -1352,12 +1429,34 @@ function boardCacheKey(country, key, kind, rows, recent) {
   return country + ':' + key + ':' + kind + ':' + rows
     + (recent != null ? ':r' + recent : '') + '@' + bucket;
 }
-function fetchBoard(country, key, kind, rows, recent) {
+function fetchBoard(country, key, kind, rows, recent, opts) {
   const cacheKey = boardCacheKey(country, key, kind, rows, recent);
   return coalescedFetch('board:' + cacheKey, async () => {
-    const b = await api(boardPath(country, key, kind, rows, recent));
-    cacheStore(boardCache, cacheKey, b, 48);
-    return b;
+    // Board resilience (Lecce, 6 Dec 2026): one slow/502 board
+    // fetch used to surface immediately as "Could not load
+    // departures or arrivals" — it happens a lot on free
+    // Render + ViaggiaTreno. Retry twice with backoff before
+    // giving up (25s per attempt); 4xx/aborts never retry.
+    // opts.onRetry(attempt, err) lets the panel say it is
+    // still looking instead of flashing an error.
+    let lastErr = null;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const b = await api(boardPath(country, key, kind, rows, recent),
+          25000);
+        cacheStore(boardCache, cacheKey, b, 48);
+        return b;
+      } catch (e) {
+        lastErr = e;
+        const retryable = e.kind !== 'aborted'
+          && !(e.status >= 400 && e.status < 500);
+        if (!retryable || attempt === 3) throw e;
+        if (opts && opts.onRetry) opts.onRetry(attempt, e);
+        await new Promise(r => setTimeout(r,
+          attempt === 1 ? 700 : 1800));
+      }
+    }
+    throw lastErr;
   });
 }
 function showPane(name, btn) {
@@ -8763,9 +8862,34 @@ function boardRowHtml(country, s, kind) {
       + '</span>' : '') + '</td>'
     + '<td>' + (s.platform || '—') + '</td></tr>';
 }
+function boardClockLabel(board, cacheAt) {
+  const ms = board && board.generated_at
+    ? Date.parse(board.generated_at) : NaN;
+  const at = isNaN(ms) ? cacheAt : ms;
+  if (!at) return '';
+  const d = new Date(at);
+  return String(d.getHours()).padStart(2, '0') + ':'
+    + String(d.getMinutes()).padStart(2, '0');
+}
+function boardErrorDetail(kind, error) {
+  if (kind === 'timeout') return 'timed out';
+  if (kind === 'upstream') {
+    return 'upstream error' + (error && /502/.test(error) ? ' (502)' : '');
+  }
+  if (kind === 'network') return 'network error';
+  return error || 'error';
+}
 function stationBoardTable(board, kind, error) {
   const state = stationBoardState;
   if (!state || state.noPastBoards) return '';
+  const staleAt = kind === 'departure' ? state.depStaleAt : state.arrStaleAt;
+  const errKind = kind === 'departure' ? state.depErrKind : state.arrErrKind;
+  const staleNote = board && staleAt
+    ? '<p class="loading-note">Showing last ' + kind + 's — last update '
+      + boardClockLabel(board, staleAt)
+      + ' (refresh failed: ' + boardErrorDetail(errKind, error)
+      + '; retrying automatically).</p>'
+    : '';
   if (!board && (kind === 'departure' ? state.loadingDeps
       : state.loadingArrs)) {
     // Clear words in the box while this board is still loading,
@@ -8776,7 +8900,8 @@ function stationBoardTable(board, kind, error) {
       + '<div class="skeleton-row"></div>';
   }
   if (!board) {
-    return '<p style="color:#c00">Could not load ' + kind + 's: '
+    return '<p style="color:#c00">Could not load ' + kind + 's ('
+      + boardErrorDetail(errKind, error) + '): '
       + error + '</p>'
       + '<button type="button" class="board-retry">Try again</button>';
   }
@@ -8790,10 +8915,10 @@ function stationBoardTable(board, kind, error) {
       || String(code || '').toLowerCase().indexOf(filter) >= 0;
   }) : all.slice(0, 10);
   if (!services.length) {
-    return '<p>No ' + kind + 's'
+    return staleNote + '<p>No ' + kind + 's'
       + (filter ? ' matching “' + filter + '”' : ' right now') + '.</p>';
   }
-  return '<table class="board-table"><colgroup>'
+  return staleNote + '<table class="board-table"><colgroup>'
     + '<col class="board-col-train"><col class="board-col-time">'
     + '<col class="board-col-place"><col class="board-col-platform">'
     + '</colgroup><tr><th>Train</th><th>Time</th><th>'
@@ -8855,7 +8980,7 @@ function setStationBoardFilter(kind, value) {
   renderStationTables();
 }
 function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
-                            noPastBoards, loading) {
+                            noPastBoards, loading, meta) {
   const box = trackDetailsBox();
   const titleName = knownStationName(country, key,
     (deps && deps.station_name && deps.station_name !== key
@@ -8865,6 +8990,11 @@ function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
   stationBoardState = {country: country, key: key, name: name,
     titleName: titleName, deps: deps, arrs: arrs,
     depErr: depErr || '', arrErr: arrErr || '',
+    depErrKind: (meta && meta.depErrKind) || '',
+    arrErrKind: (meta && meta.arrErrKind) || '',
+    depStaleAt: (meta && meta.depStaleAt) || null,
+    arrStaleAt: (meta && meta.arrStaleAt) || null,
+    retryNote: (meta && meta.retryNote) || '',
     loadingDeps: !!(loading && loading.dep),
     loadingArrs: !!(loading && loading.arr),
     noPastBoards: !!noPastBoards};
@@ -8899,7 +9029,10 @@ function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
   if (bothFailed) {
     const p = document.createElement('p');
     p.style.color = '#c00';
-    p.textContent = 'Could not load departures or arrivals. Try again.';
+    p.textContent = 'Could not load departures or arrivals ('
+      + boardErrorDetail(stationBoardState.depErrKind
+          || stationBoardState.arrErrKind, depErr || arrErr)
+      + '). Try again.';
     const retry = document.createElement('button');
     retry.id = 'stationRetryBtn';
     retry.textContent = 'Try again';
@@ -8921,13 +9054,14 @@ function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
       status.id = 'stationStatus';
       status.className = 'loading-note';
       status.setAttribute('aria-live', 'polite');
-      status.textContent = !deps && !arrs
+      status.textContent = stationBoardState.retryNote
+        || (!deps && !arrs
         ? 'Looking for trains at ' + titleName + '…'
         : deps && stationBoardState.loadingArrs
           ? 'Found departures — still looking for arrivals…'
           : arrs && stationBoardState.loadingDeps
             ? 'Found arrivals — still looking for departures…'
-            : 'Looking for trains at ' + titleName + '…';
+            : 'Looking for trains at ' + titleName + '…');
       box.appendChild(status);
     }
     const filters = document.createElement('div');
@@ -9066,14 +9200,20 @@ async function showStationDetails(country, station, nameArg, force) {
   // "Looking for trains at …" wording in the box from this
   // instant — never a blank box while the boards load, and
   // departures never wait for arrivals (or the graph).
+  let depErr = '', arrErr = '';
+  let depErrKind = '', arrErrKind = '';
+  let depStaleAt = null, arrStaleAt = null;
+  let retryNote = '';
+  let depsSettled = !needDeps, arrsSettled = !needArrs;
   const render = () => {
     if (!stillSelected()) return;
     renderStationPanel(country, key, name, deps, arrs,
-      deps ? '' : depErr, arrs ? '' : arrErr, false,
-      {dep: needDeps && !depsSettled, arr: needArrs && !arrsSettled});
+      depErr, arrErr, false,
+      {dep: needDeps && !depsSettled, arr: needArrs && !arrsSettled},
+      {depErrKind: depErrKind, arrErrKind: arrErrKind,
+       depStaleAt: depStaleAt, arrStaleAt: arrStaleAt,
+       retryNote: retryNote});
   };
-  let depErr = '', arrErr = '';
-  let depsSettled = !needDeps, arrsSettled = !needArrs;
   if (deps || arrs || !stationBoardState
       || stationBoardState.key !== key || changedStation) {
     render();
@@ -9083,16 +9223,43 @@ async function showStationDetails(country, station, nameArg, force) {
   // say "Updating…" instead of blanking.
   const refreshing = !!(deps || arrs);
   if (refreshing) setUpdating(1);
+  const onRetry = kind => (attempt, e) => {
+    retryNote = 'Still looking for ' + kind + 's at ' + name
+      + ' — retrying (' + boardErrorDetail(e.kind, e.message) + ')…';
+    render();
+  };
   const jobs = [];
+  let depsJob = null;
   if (needDeps) {
-    jobs.push(fetchBoard(country, key, 'departure', rows)
-      .then(b => { deps = b; }, e => { depErr = e.message; })
-      .finally(() => { depsSettled = true; render(); }));
+    depsJob = fetchBoard(country, key, 'departure', rows, null,
+        {onRetry: onRetry('departure')})
+      .then(b => { deps = b; depErr = ''; depStaleAt = null; },
+        e => {
+          depErr = e.message; depErrKind = e.kind || '';
+          // Last good board beats an error: keep stale deps
+          // on screen with a "last update HH:MM" note.
+          if (deps && depsHit) depStaleAt = depsHit.at;
+        })
+      .finally(() => { depsSettled = true; retryNote = ''; render(); });
+    jobs.push(depsJob);
   }
   if (needArrs) {
-    jobs.push(fetchBoard(country, key, 'arrival', rows)
-      .then(b => { arrs = b; }, e => { arrErr = e.message; })
-      .finally(() => { arrsSettled = true; render(); }));
+    // Departures priority: arrivals start after a short delay
+    // (or as soon as departures settle) instead of both boards
+    // + graph + search saturating free Render at once — that
+    // burst is part of why boards timed out (Lecce).
+    const startArrs = () => fetchBoard(country, key, 'arrival', rows,
+        null, {onRetry: onRetry('arrival')})
+      .then(b => { arrs = b; arrErr = ''; arrStaleAt = null; },
+        e => {
+          arrErr = e.message; arrErrKind = e.kind || '';
+          if (arrs && arrsHit) arrStaleAt = arrsHit.at;
+        })
+      .finally(() => { arrsSettled = true; retryNote = ''; render(); });
+    jobs.push(needDeps
+      ? Promise.race([depsJob,
+          new Promise(r => setTimeout(r, 400))]).then(startArrs)
+      : startArrs());
   }
   try {
     await Promise.all(jobs);
