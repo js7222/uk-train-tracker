@@ -149,9 +149,15 @@ def cached_route(country: str, service_id: str, at: int | None = None) -> dict:
     identical requests share one build."""
     key = ("route", country,
            europe.canonical_service_key(country, service_id), at)
+    # Long stale window (15min): a refresh almost always hits
+    # SWR and returns instantly while rebuilding behind, even
+    # if the page was idle — hard expiry was what made a 30s
+    # refresh wait on ViaggiaTreno + the build semaphore queue
+    # and hit the client's 25s timeout (9584, 6 Dec 2026).
     return _response_cache.get_or_fetch(
         key, ROUTE_CACHE_TTL_SECONDS,
-        lambda: _build_route_capped(country, service_id, at=at))
+        lambda: _build_route_capped(country, service_id, at=at),
+        stale_ttl=900.0)
 
 
 def cached_nearby(country: str, service_id: str, at: int | None = None) -> dict:
@@ -161,17 +167,21 @@ def cached_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     returns its 502."""
     key = ("nearby", country,
            europe.canonical_service_key(country, service_id), at)
-    # Never cache an empty others list (unless boards are
-    # legitimately unavailable, which carries a note): a
+    # Never cache an empty OR THIN others list (unless boards
+    # are legitimately unavailable, which carries a note): a
     # budget-starved fan-out returning others=0 was SWR-cached
-    # and kept serving empty (8419 Venezia->Reggio, 6 Dec 2026,
-    # previously 8 others). Empty is returned once, next call
-    # retries; a degraded background refresh keeps non-empty
-    # stale instead of replacing it.
+    # and kept serving empty (8419, 6 Dec 2026), and a degraded
+    # others=1 (9584 Reggio->Torino at Roma, only a Fiumicino
+    # local) was cached and served in 0.65s with no trains at
+    # either end of a busy corridor. Thin is returned once,
+    # next call retries; a degraded background refresh keeps
+    # the fuller stale entry instead of replacing it.
     return _response_cache.get_or_fetch(
         key, NEARBY_CACHE_TTL_SECONDS,
         lambda: build_nearby(country, service_id, at=at),
-        should_cache=lambda v: bool(v.get("others") or v.get("note")))
+        stale_ttl=900.0,
+        should_cache=lambda v: bool(v.get("note")
+                                    or len(v.get("others") or []) >= 4))
 
 
 # ------------------------------------------------- station graph batch
@@ -1473,7 +1483,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                 # boards, with an extended budget that still
                 # reserves routing time. Sampling failure must
                 # never empty the list.
-                budget_seconds += 12.0
+                budget_seconds = min(budget_seconds + 12.0, 32.0)
                 local_pending = [f for f in pending
                                  if futures[f][0] not in sample_indices]
                 if local_pending:
@@ -1483,6 +1493,37 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                     _collect(done)
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
+        # Thin-board retry: boards that failed/timed out fast
+        # (ViaggiaTreno hiccup) left 9584 with effectively one
+        # usable board and others=1 on the Roma corridor, even
+        # though Firenze/Bologna/Salerno boards exist. If any
+        # board spec is missing, resubmit just those once on an
+        # extended budget before candidate selection — sampling
+        # failure must degrade to more waiting, not a thin list.
+        got_specs = {(idx, kind) for idx, kind, _b in boards}
+        missing_specs = [spec for spec in board_specs
+                         if spec not in got_specs]
+        if missing_specs:
+            budget_seconds = min(budget_seconds + 10.0, 32.0)
+            executor = ThreadPoolExecutor(
+                max_workers=NEARBY_BOARD_WORKERS)
+            try:
+                futures = {executor.submit(
+                    _station_board, country, stations[idx], kind,
+                    when): (idx, kind) for idx, kind in missing_specs}
+                done, _pending = wait(
+                    futures,
+                    timeout=max(0.1, min(_budget_left() - 8.0, 10.0)))
+                for fut in done:
+                    idx, kind = futures[fut]
+                    try:
+                        board = fut.result()
+                    except Exception:  # noqa: BLE001
+                        continue
+                    if board and board.get("services"):
+                        boards.append((idx, kind, board))
+            finally:
+                executor.shutdown(wait=False, cancel_futures=True)
 
         by_code, by_name = _station_index_maps(stations)
         # Cross-provider self-exclusion: the tracked train opened
@@ -1726,14 +1767,13 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
         eligible = [r for r in routed if r["shared_stations"] >= 1]
         dirs = {r["direction"] for r in eligible}
         missing = [d for d in ("same", "reverse") if d not in dirs]
-        if remaining and len(eligible) < 4 \
-                and (len(eligible) < 8 or missing) \
+        if remaining and len(eligible) < 8 \
                 and _budget_left() <= 6:
             # Thin/empty because the budget ran out (slow boards
             # or route builds queued behind the global build
             # cap), not because no corridor trains exist: extend
             # rather than return a near-empty list.
-            budget_seconds += 12.0
+            budget_seconds = min(budget_seconds + 12.0, 32.0)
         if remaining and _budget_left() > 6 and (len(eligible) < 8 or missing):
             backups: list[dict] = []
             # "other" backups can classify as either direction, so
@@ -1754,21 +1794,22 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
         # corridor trains exist — route the unattempted
         # candidates, then retry the original pool (abandoned
         # builds have been warming the route cache meanwhile),
-        # on an extended budget inside the client's 45s abort.
-        if not [r for r in routed if r["shared_stations"] >= 1] \
+        # on an extended budget capped at 32s (client abort 35s).
+        if len([r for r in routed
+                if r["shared_stations"] >= 1]) < 4 \
                 and (pool or remaining):
-            budget_seconds = max(
+            budget_seconds = min(32.0, max(
                 budget_seconds,
-                (time.monotonic() - started) + 14.0)
+                (time.monotonic() - started) + 14.0))
             unattempted = [c for c in pool + remaining
                            if c["key"] not in attempted_keys]
             if unattempted:
                 _route_wave(_interleave(unattempted[:14]))
-            if not [r for r in routed if r["shared_stations"] >= 1] \
-                    and pool:
-                budget_seconds = max(
+            if len([r for r in routed
+                    if r["shared_stations"] >= 1]) < 4 and pool:
+                budget_seconds = min(32.0, max(
                     budget_seconds,
-                    (time.monotonic() - started) + 10.0)
+                    (time.monotonic() - started) + 10.0))
                 _route_wave(pool[:14])
 
         # Selection: reserve reverse slots first, then fill by

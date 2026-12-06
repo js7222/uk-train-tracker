@@ -648,14 +648,16 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .legend .legend-item{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
 .legend .sw{display:inline-block;vertical-align:middle;margin:0}
 .legend .legend-line{width:16px;height:4px;border-radius:2px}
+.legend .legend-line-dashed{height:0;border-top:3px dashed #0b2a6b;background:transparent}
 .legend .legend-train{width:15px;height:15px;line-height:0}
 .legend .legend-train-tracked{width:19px;height:19px}
 .legend .legend-train svg{display:block;width:100%;height:100%;overflow:visible}
 .legend .legend-station{box-sizing:border-box;width:12px;height:12px;border-radius:50%;background:#fff;border:2px solid #2563eb}
 .legend .legend-station-passed{background:#f8fafc;border-color:#94a3b8;opacity:.42}
 .legend .legend-station-small{width:8px;height:8px}
-.other-station-dot{display:block;border-radius:50%;background:#e2e8f0;border:2px solid #64748b;box-sizing:border-box;cursor:pointer}
+.other-station-dot{display:block;border-radius:50%;background:#e2e8f0;border:2px solid #64748b;box-sizing:border-box;cursor:pointer;margin:auto}
 .other-station-dot-tier1{background:#fff;border-color:#334155}
+.other-station-icon{display:flex;align-items:center;justify-content:center;background:transparent;border:none;cursor:pointer}
 body{font-family:system-ui,sans-serif;max-width:900px;margin:2em auto;padding:0 1em}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 10px;text-align:left}
 th{background:#f0f0f0}
@@ -831,7 +833,8 @@ small{color:#555}
 <span class="legend-item"><span class="sw legend-train"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="4,3 21,12 4,21" fill="#f97316" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg></span><span id="legendOtherTrain">other train</span></span>
 <span class="legend-item" id="legendStopUpcoming"><span class="sw legend-station"></span><span id="legendStopUpcomingText">upcoming stop</span></span>
 <span class="legend-item" id="legendStopPassed"><span class="sw legend-station legend-station-passed"></span>already passed</span>
-<span class="legend-item"><span class="sw legend-station legend-station-small"></span>other station</span></p>
+<span class="legend-item"><span class="sw legend-station legend-station-small"></span>other station</span>
+<span class="legend-item" id="legendApproxItem"><span class="sw legend-line legend-line-dashed"></span>dashed = approximate route between stops</span></p>
 <div id="trackFallback" class="track-fallback" style="display:none"></div>
 </div>
 <div id="trackDetails" style="display:none"></div>
@@ -878,6 +881,7 @@ function noteServerAwake() {
   if (el) el.style.display = 'none';
 }
 let updatingCount = 0;
+let routeRefreshFailures = 0;
 function setUpdating(delta) {
   updatingCount = Math.max(0, updatingCount + delta);
   const el = document.getElementById('trackUpdating');
@@ -1180,7 +1184,7 @@ function prefetchNearby(country, serviceId) {
   if (!country || !serviceId || replay) return;
   queuePrefetch('nearby:' + country + ':' + serviceKey(serviceId),
     () => api('/api/nearby?country=' + country
-      + '&serviceId=' + encodeURIComponent(serviceId), 45000), false);
+      + '&serviceId=' + encodeURIComponent(serviceId), 35000), false);
 }
 function prefetchBoards(country, key, idle) {
   if (!country || !key) return;
@@ -1232,11 +1236,12 @@ function routeCacheAny(country, serviceId) {
 // Fetch a train's route (tracked, branch, or hub representative)
 // and remember it under the train's canonical identity + anchor,
 // so clicking that train later renders from here with no fetch.
-function fetchRoute(country, serviceId, atParam) {
+function fetchRoute(country, serviceId, atParam, timeoutMs) {
   const key = routeCacheKey(country, serviceId, atParam);
   return coalescedFetch('route:' + key, async () => {
     const r = await api('/api/route?country=' + country
-      + '&serviceId=' + encodeURIComponent(serviceId) + (atParam || ''), 25000);
+      + '&serviceId=' + encodeURIComponent(serviceId) + (atParam || ''),
+      timeoutMs || 25000);
     if (r && r.stations) {
       r._anchorBucket = routeAnchorBucket(atParam);
       cacheStore(routeCache, key, r, 48);
@@ -4204,9 +4209,14 @@ async function loadRoute(fit, force) {
     // Route FIRST, on its own: /api/route is the only thing the map
     // needs, and it must never wait for the other trains. Nearby
     // loads afterwards, in the background (loadNearby below).
+    // Refresh over stale data on screen: cap at 12s — the
+    // server SWR cache should answer instantly; a slow
+    // upstream must not block the refresh cycle for 25s
+    // (9584 at Roma, James 12:21). Initial load keeps 25s.
     const r = await fetchRoute(trackCurrent.country,
-      trackCurrent.serviceId, atParam);
+      trackCurrent.serviceId, atParam, refreshing ? 12000 : 25000);
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
+    routeRefreshFailures = 0;
     renderLoadedRoute(r, fit, myKey);
     if (refreshing) setUpdating(-1);
   } catch (e) {
@@ -4231,14 +4241,24 @@ async function loadRoute(fit, force) {
       ? trackData : null;
     if (prev) {
       if (trackMode !== 'train') return;
+      // Single slow cycle over stale data is not an alarm:
+      // amber "Updating… last update HH:MM", background retry
+      // on the normal 30s tick (server SWR + backoff). Only
+      // repeated failures (>=3) get a plain message. No red.
+      routeRefreshFailures++;
       let notice = document.getElementById('trackRefreshError');
       if (!notice) {
         notice = document.createElement('p');
         notice.id = 'trackRefreshError';
-        notice.style.color = '#c00';
         info.appendChild(notice);
       }
-      notice.textContent = 'Refresh failed — showing last update: ' + e.message;
+      notice.style.color = '#92400e';
+      const gen = prev.tracked.generated_at || '';
+      const hm = /(\d{2}:\d{2})/.exec(gen);
+      notice.textContent = routeRefreshFailures >= 3
+        ? 'Could not refresh — showing last update'
+          + (hm ? ' ' + hm[1] : '') + '. Retrying automatically.'
+        : 'Updating… last update' + (hm ? ' ' + hm[1] : '');
       return;
     }
     trackData = null;
@@ -4334,7 +4354,7 @@ async function loadNearby(myKey, force) {
     // list shows the trains around it, not this morning's.
     const atParam = nearbyAtParam();
     const data = await api('/api/nearby?country=' + trackCurrent.country
-      + '&serviceId=' + encodeURIComponent(trackCurrent.serviceId) + atParam, 45000,
+      + '&serviceId=' + encodeURIComponent(trackCurrent.serviceId) + atParam, 35000,
       c => { myCtrl = c; nearbyCtrl = c; });
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     if (seq !== nearbySeq) return;  // superseded by a newer nearby load
@@ -5984,7 +6004,7 @@ function loadStationDots() {
   if (stationDotsData) return Promise.resolve(stationDotsData);
   if (stationDotsPromise) return stationDotsPromise;
   try {
-    const cached = sessionStorage.getItem('stationDotsV1');
+    const cached = sessionStorage.getItem('stationDotsV2');
     if (cached) {
       stationDotsData = JSON.parse(cached);
       return Promise.resolve(stationDotsData);
@@ -5994,7 +6014,7 @@ function loadStationDots() {
     .then(r => {
       stationDotsData = r.stations || [];
       try {
-        sessionStorage.setItem('stationDotsV1',
+        sessionStorage.setItem('stationDotsV2',
           JSON.stringify(stationDotsData));
       } catch (e) { /* ignore */ }
       return stationDotsData;
@@ -6002,10 +6022,20 @@ function loadStationDots() {
     .catch(() => { stationDotsData = []; return stationDotsData; });
   return stationDotsPromise;
 }
-function stationDotTierForZoom(zoom) {
-  if (zoom <= 6) return 1;
-  if (zoom <= 8) return 2;
-  return 3;
+// Importance 1 (major terminus) .. 5 (local). Every zoom step
+// reveals the next level, so the map is never empty at mid
+// zoom (James 12:01: only Ancona visible over central Italy —
+// Pescara was tier 3, hidden until zoom 9, and the regional
+// capitals were missing from the dataset entirely).
+function stationDotImpForZoom(zoom) {
+  if (zoom <= 5) return 1;
+  if (zoom === 6) return 2;
+  if (zoom === 7) return 3;
+  if (zoom === 8) return 4;
+  return 5;
+}
+function dotImportance(d) {
+  return d.imp || (d.tier === 1 ? 1 : d.tier === 2 ? 3 : 5);
 }
 async function resolveStationDot(dot) {
   if (dot.code || dot.country === 'be') {
@@ -6046,7 +6076,7 @@ function renderOtherStationDots() {
   let bounds;
   try { bounds = trackMap.getBounds(); } catch (e) { return; }
   const zoom = trackMap.getZoom();
-  const maxTier = stationDotTierForZoom(zoom);
+  const maxImp = stationDotImpForZoom(zoom);
   // Exclude stations already drawn (tracked stops / graph nodes).
   const drawn = [];
   if (trackMode === 'station' && stationLines && stationLines.graph) {
@@ -6059,33 +6089,60 @@ function renderOtherStationDots() {
     });
   }
   const centre = bounds.getCenter();
-  const visible = stationDotsData
-    .filter(d => d.tier <= maxTier
+  const cap = zoom < 7 ? 80 : zoom < 9 ? 110 : 150;
+  // Thin clustered dots at low zoom (importance order wins),
+  // so raising density does not turn into a solid blob.
+  const minSep = zoom <= 5 ? 0.6 : zoom === 6 ? 0.32
+    : zoom === 7 ? 0.16 : zoom === 8 ? 0.08
+    : zoom === 9 ? 0.04 : 0.018;
+  const sorted = stationDotsData
+    .filter(d => dotImportance(d) <= maxImp
       && bounds.contains(L.latLng(d.lat, d.lon))
       && !drawn.some(p => Math.abs(p[0] - d.lat) < 0.003
         && Math.abs(p[1] - d.lon) < 0.004))
-    .sort((a, b) => (a.tier - b.tier)
+    .sort((a, b) => (dotImportance(a) - dotImportance(b))
       || (Math.hypot(a.lat - centre.lat, a.lon - centre.lng)
-        - Math.hypot(b.lat - centre.lat, b.lon - centre.lng)))
-    .slice(0, 60);
+        - Math.hypot(b.lat - centre.lat, b.lon - centre.lng)));
+  const visible = [];
+  for (const d of sorted) {
+    if (visible.length >= cap) break;
+    if (dotImportance(d) > 1 && visible.some(v =>
+        Math.hypot(v.lat - d.lat, v.lon - d.lon) < minSep)) {
+      continue;
+    }
+    visible.push(d);
+  }
+  let labelsDrawn = 0;
+  const labelPts = [];
   visible.forEach(d => {
-    const size = d.tier === 1 ? 10 : 8;
+    const imp = dotImportance(d);
+    const size = imp === 1 ? 11 : imp === 2 ? 10 : 8;
+    // Permanent labels: majors from zoom 7, regional from 9,
+    // capped and spaced; everything else labels on hover/tap.
+    const wantLabel = (imp === 1 && zoom >= 7)
+      || (imp === 2 && zoom >= 9);
+    const labelled = wantLabel && labelsDrawn < 14
+      && !labelPts.some(p => Math.hypot(p[0] - d.lat,
+          p[1] - d.lon) < minSep * 1.6);
+    if (labelled) { labelsDrawn++; labelPts.push([d.lat, d.lon]); }
     const marker = L.marker([d.lat, d.lon], {
+      // 30px hit area around an 8-11px dot: phone-tappable,
+      // and above route polylines (canvas) so taps land.
       icon: L.divIcon({className: 'other-station-icon',
         html: '<span class="other-station-dot'
-          + (d.tier === 1 ? ' other-station-dot-tier1' : '')
+          + (imp <= 2 ? ' other-station-dot-tier1' : '')
           + '" data-marker="other-station" data-name="'
           + d.name.replace(/"/g, '') + '" data-tier="' + d.tier
+          + '" data-imp="' + imp
           + '" style="width:' + size + 'px;height:' + size + 'px"></span>',
-        iconSize: [size, size], iconAnchor: [size / 2, size / 2]}),
-      zIndexOffset: 50})
-      .bindTooltip(d.name + (zoom >= 8 && d.tier === 1
-          ? '' : ''),
-        zoom >= 8 && d.tier === 1
+        iconSize: [30, 30], iconAnchor: [15, 15]}),
+      zIndexOffset: 650, keyboard: true, title: d.name})
+      .bindTooltip(d.name,
+        labelled
           ? {permanent: true, direction: 'top',
              className: 'lod-label lod-station-label',
              interactive: false}
-          : {})
+          : {direction: 'top', interactive: false})
       .on('click', guardedMarkerClick(() => openStationDot(d)))
       .addTo(otherStationLayer);
     marker.on('mouseover', () => {
@@ -6114,7 +6171,7 @@ function corridorHubPoints(p, q) {
   const len2 = dLat * dLat + dLon * dLon;
   if (len2 < 0.64) return [];  // < ~0.8deg: short enough as-is
   return stationDotsData
-    .filter(d => d.tier <= 2)
+    .filter(d => dotImportance(d) <= 3)
     .map(d => {
       const t = ((d.lat - p[0]) * dLat + (d.lon - p[1]) * dLon) / len2;
       const projLat = p[0] + t * dLat, projLon = p[1] + t * dLon;
@@ -6129,22 +6186,41 @@ function corridorHubPoints(p, q) {
     .map(x => x.pt);
 }
 function expandCorridor(pts) {
-  // Returns {pts, approximate}: pts with hub points inserted on
-  // long segments; approximate when a long segment had no hub.
+  // Returns {pts, approximate, segments}: pts with hub points
+  // inserted on long segments; segments are per-leg
+  // {pts, approximate} so ONLY a genuinely approximate leg
+  // (long, no corridor hub) draws dashed — one such leg used
+  // to dash the whole Bologna->Torino line (James 12:21).
   const out = [];
+  const segments = [];
   let approximate = false;
   (pts || []).forEach((p, i) => {
     if (i > 0) {
       const q = pts[i - 1];
       const hubs = corridorHubPoints(q, p);
+      const approx = !hubs.length
+        && Math.hypot(p[0] - q[0], p[1] - q[1]) > 1.2;
+      if (approx) approximate = true;
+      segments.push({pts: [q].concat(hubs, [p]),
+        approximate: approx});
       if (hubs.length) out.push(...hubs);
-      else if (Math.hypot(p[0] - q[0], p[1] - q[1]) > 1.2) {
-        approximate = true;
-      }
     }
     out.push(p);
   });
-  return {pts: out, approximate: approximate};
+  return {pts: out, approximate: approximate, segments: segments};
+}
+function drawRouteSegments(expanded, style, group) {
+  // Solid through stops/hubs; dashed only on approximate legs.
+  (expanded.segments && expanded.segments.length
+    ? expanded.segments
+    : [{pts: expanded.pts, approximate: expanded.approximate}])
+    .forEach(seg => {
+      if (seg.pts.length < 2) return;
+      L.polyline(seg.pts, {...style,
+        ...(seg.approximate
+          ? {dashArray: '6 6', opacity: 0.7} : {})})
+        .addTo(group);
+    });
 }
 function renderTrackMap(r, fit, others) {
   const fb = document.getElementById('trackFallback');
@@ -6169,9 +6245,8 @@ function renderTrackMap(r, fit, others) {
   // The tracked route: one dark blue line, start to end, slightly
   // thicker where the train has already travelled.
   const mainLine = expandCorridor(poly);
-  L.polyline(mainLine.pts, {color: '#0b2a6b', weight: 4,
-    ...(mainLine.approximate ? {dashArray: '6 6', opacity: 0.75} : {})})
-    .addTo(trackLayerGroup);
+  drawRouteSegments(mainLine, {color: '#0b2a6b', weight: 4},
+    trackLayerGroup);
   const prog = (displayPosition(r) || {}).progress || 0;
   const travelled = travelledPolyline(poly, prog);
   if (travelled.length > 1) L.polyline(travelled, {color: '#0b2a6b', weight: 6}).addTo(trackLayerGroup);
@@ -6194,12 +6269,9 @@ function renderTrackMap(r, fit, others) {
         .filter(validLatLon);
       const expanded = expandCorridor(rawPts);
       if (expanded.pts.length >= 2) {
-        L.polyline(expanded.pts, {color: c.color, weight: 3,
-          opacity: expanded.approximate ? 0.55 : 0.9,
-          ...(expanded.approximate ? {dashArray: '5 6'} : {}),
-          className: 'branch-line'
-            + (expanded.approximate ? ' branch-line-approx' : '')})
-          .addTo(trackLayerGroup);
+        drawRouteSegments(expanded,
+          {color: c.color, weight: 3, opacity: 0.9,
+           className: 'branch-line'}, trackLayerGroup);
       }
       // Branch stations are detail: all at the default tier and
       // closer, run endpoints one tier out, none furthest out.

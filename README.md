@@ -377,19 +377,31 @@ capped so routing always keeps its budget share, sampling
 failure falls back to waiting on the local segment boards
 (previous behaviour), an empty/thin routing result retries
 unattempted/pool candidates on an extended budget, and an
-empty nearby result is never SWR-cached (nor replaces a
-non-empty stale entry) — 8419 briefly returned others=0 live
-when 7 slow boards starved the routing wave. `GET /api/station-dots`
-ships seeded/cached stations (~280, ~6KB gzipped, long HTTP
-cache) with importance tiers (1 major interchange, 2
-centrale/Hbf/airport, 3 rest); the map draws dots in the
-viewport by zoom (≤6 tier 1, ≤8 tier ≤2, else all, cap 60),
-controlled by the Other-stations toggle, clickable to that
-station even when unconnected to the route (Ancona), board code
-resolved via station search on click/hover. Long sparse
+empty/thin (<4) nearby result is never SWR-cached (nor
+replaces a fuller stale entry) — 8419 briefly returned
+others=0 and 9584 Reggio→Torino others=1 (a Fiumicino local)
+live when slow/failed boards starved the routing wave; missing
+boards are retried once on an extended budget before candidate
+selection. `GET /api/station-dots` ships seeded/cached stations
+(~955, ~18KB gzipped, long HTTP cache; coords from seeds or
+Nominatim railway results, never invented) with importance
+1 (major) … 5 (local); the map draws dots in the viewport by
+zoom, each step revealing the next level (≤5 imp 1, 6 imp ≤2,
+7 imp ≤3, 8 imp ≤4, ≥9 all; clustered dots thinned, cap
+80–150), permanent labels for majors/regionals, 30px tap
+targets, controlled by the Other-stations toggle, clickable
+to that station even when unconnected to the route (Ancona,
+Pescara, Perugia…), board code resolved via station search
+on click/hover. Long sparse
 segments (Firenze→Roma) are routed via intermediate corridor
 hubs from the dots dataset instead of a straight chord; with no
-hub on the corridor they draw faded dashed as approximate.
+hub on the corridor only that leg draws dashed (legend:
+"dashed = approximate route between stops") — one approximate
+leg no longer dashes the whole line. Route/nearby server caches
+serve stale for 15min while refreshing behind, client refresh
+over stale data caps at 12s, and a single failed refresh shows
+amber "Updating… last update HH:MM" (plain message only after
+3 failures), never a red alarm over usable data.
 
 **Zoom level-of-detail.** Zooming in shows more trains, zooming
 out fewer — always the most relevant first. Five detail tiers

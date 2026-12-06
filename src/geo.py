@@ -385,6 +385,204 @@ _TIER2_WORDS = ("centrale", "central", "hbf", "hauptbahnhof",
                 "sint pieters", "guillemins", "porta nuova")
 
 
+# Explicit importance (1 major .. 5 local) for the denser dot
+# dataset added 6 Dec 2026 (James: only Ancona visible over
+# central Italy). Coords for these came from Nominatim railway
+# results into data/station_coords.json — never invented.
+# Keyed "country:norm name".
+_DOT_IMPORTANCE: dict[str, int] = {
+    'at:amstetten': 2, 'at:attnang puchheim': 2, 'at:bad ischl': 2, 'at:bischofshofen': 2,
+    'at:bludenz': 2, 'at:bregenz': 2, 'at:bruck an der mur': 2, 'at:dornbirn': 2,
+    'at:feldkirch': 2, 'at:floridsdorf': 2, 'at:gmuend': 2, 'at:gmunden': 2,
+    'at:goetzis': 2, 'at:hall in tirol': 2, 'at:hohenems': 2, 'at:hollabrunn': 2,
+    'at:imst pitztal': 2, 'at:jenbach': 2, 'at:kitzbuehel': 2, 'at:korneuburg': 2,
+    'at:krems an der donau': 2, 'at:kufstein': 2, 'at:landeck zams': 2, 'at:leoben hbf': 2,
+    'at:liezen': 2, 'at:lustenau': 2, 'at:moedling': 2, 'at:muerzzuschlag': 2,
+    'at:rankweil': 2, 'at:schladming': 2, 'at:schwaz': 2, 'at:selzthal': 2,
+    'at:st anton am arlberg': 2, 'at:st poelten hbf': 2, 'at:steyr': 2, 'at:stockerau': 2,
+    'at:voecklabruck': 2, 'at:wels hbf': 2, 'at:wien meidling': 2, 'at:wiener neustadt hbf': 2,
+    'at:woergl hbf': 2, 'at:zell am see': 2, 'be:aalst': 2, 'be:arlon': 2,
+    'be:ath': 2, 'be:blankenberge': 2, 'be:brugge': 2, 'be:charleroi central': 2,
+    'be:ciney': 2, 'be:deinze': 2, 'be:denderleeuw': 2, 'be:dendermonde': 2,
+    'be:dinant': 2, 'be:eupen': 2, 'be:gembloux': 2, 'be:genk': 2,
+    'be:geraardsbergen': 2, 'be:halle': 2, 'be:hasselt': 2, 'be:herentals': 2,
+    'be:ieper': 2, 'be:knokke': 2, 'be:kortrijk': 2, 'be:la louviere sud': 2,
+    'be:leuven': 2, 'be:libramont': 2, 'be:lier': 2, 'be:mechelen': 2,
+    'be:mons': 2, 'be:mouscron': 2, 'be:namur': 2, 'be:nivelles': 2,
+    'be:oostende': 2, 'be:ottignies': 2, 'be:oudenaarde': 2, 'be:roeselare': 2,
+    'be:sint niklaas': 2, 'be:tournai': 2, 'be:turnhout': 2, 'be:verviers central': 2,
+    'be:waregem': 2, 'be:wavre': 2, 'be:zottegem': 2, 'ch:aarau': 2,
+    'ch:airolo': 2, 'ch:altstetten': 2, 'ch:amriswil': 2, 'ch:appenzell': 2,
+    'ch:arbon': 2, 'ch:arth goldau': 2, 'ch:baden': 2, 'ch:bellinzona': 2,
+    'ch:biasca': 2, 'ch:biel bienne': 2, 'ch:brugg ag': 2, 'ch:brunnen': 2,
+    'ch:buchs sg': 2, 'ch:burgdorf': 2, 'ch:chiasso': 2, 'ch:chur': 2,
+    'ch:davos platz': 2, 'ch:dietikon': 2, 'ch:disentis muster': 2, 'ch:ebnat kappel': 2,
+    'ch:effretikon': 2, 'ch:fluelen': 2, 'ch:frauenfeld': 2, 'ch:fribourg': 2,
+    'ch:geneve aeroport': 2, 'ch:glarus': 2, 'ch:goeschenen': 2, 'ch:gossau sg': 2,
+    'ch:heerbrugg': 2, 'ch:herisau': 2, 'ch:hinwil': 2, 'ch:ilanz': 2,
+    'ch:klosters platz': 2, 'ch:kreuzlingen': 2, 'ch:lachen': 2, 'ch:landquart': 2,
+    'ch:langenthal': 2, 'ch:lausanne': 2, 'ch:lichtensteig': 2, 'ch:locarno': 2,
+    'ch:lugano': 2, 'ch:luzern': 2, 'ch:lyss': 2, 'ch:meilen': 2,
+    'ch:mendrisio': 2, 'ch:montreux': 2, 'ch:morges': 2, 'ch:murten': 2,
+    'ch:neuchatel': 2, 'ch:nyon': 2, 'ch:oerlikon': 2, 'ch:olten': 2,
+    'ch:payerne': 2, 'ch:pfaeffikon sz': 2, 'ch:rapperswil': 2, 'ch:romanshorn': 2,
+    'ch:rorschach': 2, 'ch:sargans': 2, 'ch:schaffhausen': 2, 'ch:schwanden': 2,
+    'ch:schwyz': 2, 'ch:sierre': 2, 'ch:sion': 2, 'ch:solothurn': 2,
+    'ch:st gallen': 2, 'ch:st moritz': 2, 'ch:thun': 2, 'ch:thusis': 2,
+    'ch:uster': 2, 'ch:uznach': 2, 'ch:uzwil': 2, 'ch:vevey': 2,
+    'ch:waedenswil': 2, 'ch:wallisellen': 2, 'ch:wattwil': 2, 'ch:weinfelden': 2,
+    'ch:wetzikon': 2, 'ch:wil': 2, 'ch:winterthur': 2, 'ch:yverdon les bains': 2,
+    'ch:ziegelbruecke': 2, 'ch:zug': 2, 'de:aachen hbf': 3, 'de:aalen hbf': 3,
+    'de:amberg': 3, 'de:ansbach': 3, 'de:aschaffenburg hbf': 2, 'de:augsburg hbf': 2,
+    'de:backnang': 3, 'de:bad kreuznach': 3, 'de:bad reichenhall': 3, 'de:baden baden': 2,
+    'de:bamberg': 3, 'de:bayreuth hbf': 3, 'de:berchtesgaden hbf': 3, 'de:berlin ostbahnhof': 2,
+    'de:berlin suedkreuz': 2, 'de:biberach riss': 3, 'de:bielefeld hbf': 2, 'de:bingen hbf': 3,
+    'de:bochum hbf': 3, 'de:braunschweig hbf': 2, 'de:bremen hbf': 2, 'de:bruchsal': 3,
+    'de:chemnitz hbf': 2, 'de:coburg': 3, 'de:cottbus hbf': 2, 'de:darmstadt hbf': 2,
+    'de:donaueschingen': 3, 'de:donauwoerth': 3, 'de:dortmund hbf': 3, 'de:duisburg hbf': 3,
+    'de:erfurt hbf': 2, 'de:erlangen': 3, 'de:essen hbf': 3, 'de:flensburg': 2,
+    'de:frankfurt flughafen fernbahnhof': 3, 'de:freiburg hbf': 2, 'de:freising': 3, 'de:fuerth hbf': 3,
+    'de:fulda': 3, 'de:garmisch partenkirchen': 3, 'de:gera hbf': 2, 'de:giessen': 3,
+    'de:goerlitz': 2, 'de:goettingen': 2, 'de:hagen hbf': 3, 'de:halle saale hbf': 2,
+    'de:hanau hbf': 3, 'de:heidelberg hbf': 2, 'de:heilbronn hbf': 3, 'de:hildesheim hbf': 2,
+    'de:hof hbf': 3, 'de:homburg saar hbf': 3, 'de:ingolstadt hbf': 2, 'de:jena paradies': 2,
+    'de:kaiserslautern hbf': 2, 'de:karlsruhe hbf': 2, 'de:kassel wilhelmshoehe': 2, 'de:kempten allgaeu hbf': 3,
+    'de:kiel hbf': 2, 'de:koblenz hbf': 2, 'de:konstanz': 2, 'de:krefeld hbf': 3,
+    'de:landau pfalz hbf': 3, 'de:landshut hbf': 3, 'de:lindau reutin': 3, 'de:loerrach hbf': 3,
+    'de:ludwigshafen hbf': 2, 'de:luebeck hbf': 2, 'de:magdeburg hbf': 2, 'de:mainz hbf': 2,
+    'de:mannheim hbf': 2, 'de:marburg': 3, 'de:memmingen': 3, 'de:moenchengladbach hbf': 3,
+    'de:muenster hbf': 2, 'de:neunkirchen saar hbf': 3, 'de:neustadt weinstrasse hbf': 3, 'de:nuernberg hbf': 2,
+    'de:offenbach ost': 3, 'de:offenburg': 2, 'de:oldenburg hbf': 2, 'de:osnabrueck hbf': 2,
+    'de:paderborn hbf': 2, 'de:passau hbf': 2, 'de:pforzheim hbf': 2, 'de:plattling': 3,
+    'de:potsdam hbf': 2, 'de:radolfzell': 3, 'de:ravensburg': 3, 'de:regensburg hbf': 2,
+    'de:reutlingen hbf': 2, 'de:rosenheim': 3, 'de:rostock hbf': 2, 'de:saarbruecken hbf': 2,
+    'de:schorndorf': 3, 'de:schwandorf': 3, 'de:schwerin hbf': 2, 'de:siegen hbf': 3,
+    'de:sigmaringen': 3, 'de:singen hohentwiel': 3, 'de:speyer hbf': 3, 'de:straubing': 3,
+    'de:titisee': 3, 'de:traunstein': 3, 'de:trier hbf': 2, 'de:tuebingen hbf': 2,
+    'de:tuttlingen': 3, 'de:ueberlingen': 3, 'de:ulm hbf': 2, 'de:villingen schwarzwald': 3,
+    'de:waldshut': 3, 'de:weiden oberpfalz': 3, 'de:weimar': 2, 'de:wiesbaden hbf': 2,
+    'de:wolfsburg hbf': 2, 'de:worms hbf': 2, 'de:wuerzburg hbf': 2, 'de:wuppertal hbf': 3,
+    'de:zwickau hbf': 2, 'es:a coruna': 2, 'es:albacete los llanos': 2, 'es:alcala de henares': 2,
+    'es:alcantarilla': 3, 'es:alcazar de san juan': 3, 'es:algeciras': 3, 'es:alicante terminal': 2,
+    'es:almansa': 3, 'es:almeria': 2, 'es:antequera santa ana': 3, 'es:aranjuez': 2,
+    'es:avila': 2, 'es:badajoz': 2, 'es:barcelona franca': 2, 'es:bilbao abando': 2,
+    'es:bobadilla': 3, 'es:burgos rosa manzano': 2, 'es:caceres': 2, 'es:cadiz': 2,
+    'es:calatayud': 2, 'es:campo de criptana': 3, 'es:cartagena': 2, 'es:ciudad real': 2,
+    'es:cordoba central': 2, 'es:cuenca fernando zobel': 2, 'es:el puerto de santa maria': 3, 'es:elche parque': 2,
+    'es:elda petrer': 3, 'es:ferrol': 2, 'es:gijon': 2, 'es:girona': 2,
+    'es:granada': 2, 'es:guadalajara': 2, 'es:guadix': 3, 'es:huelva': 2,
+    'es:huesca': 2, 'es:jerez de la frontera': 3, 'es:jodar ubeda': 3, 'es:la roda': 3,
+    'es:leon': 2, 'es:linares baeza': 3, 'es:lleida pirineus': 2, 'es:logrono': 2,
+    'es:loja': 3, 'es:lugo': 2, 'es:madrid chamartin': 2, 'es:malaga maria zambrano': 2,
+    'es:manzanares': 3, 'es:merida': 2, 'es:miranda de ebro': 2, 'es:murcia del carmen': 2,
+    'es:novelda': 3, 'es:orihuela': 3, 'es:ourense': 2, 'es:oviedo': 2,
+    'es:palencia': 2, 'es:pamplona': 2, 'es:plasencia': 2, 'es:pontevedra': 2,
+    'es:puertollano': 2, 'es:reus': 2, 'es:ronda': 3, 'es:salamanca': 2,
+    'es:san fernando bahia sur': 3, 'es:san roque la linea': 3, 'es:san sebastian': 2, 'es:santander': 2,
+    'es:santiago de compostela': 2, 'es:segovia guiomar': 2, 'es:tarragona': 2, 'es:teruel': 2,
+    'es:toledo': 2, 'es:tudela de navarra': 2, 'es:valdepenas': 3, 'es:valencia nord': 2,
+    'es:valladolid campo grande': 2, 'es:vigo urzaiz': 2, 'es:villarrobledo': 3, 'es:villena': 3,
+    'es:vitoria gasteiz': 2, 'es:zamora': 2, 'es:zaragoza delicias': 2, 'fr:abbeville': 3,
+    'fr:agen': 2, 'fr:aix les bains le revard': 3, 'fr:albertville': 3, 'fr:albi ville': 2,
+    'fr:amberieu en bugey': 3, 'fr:amiens': 2, 'fr:angers saint laud': 2, 'fr:angouleme': 2,
+    'fr:annecy': 2, 'fr:antibes': 2, 'fr:arbois': 3, 'fr:arles': 2,
+    'fr:arras': 2, 'fr:auray': 2, 'fr:auxonne': 3, 'fr:avignon centre': 2,
+    'fr:avignon tgv': 2, 'fr:bar le duc': 3, 'fr:bayonne': 2, 'fr:beaune': 3,
+    'fr:beauvais': 3, 'fr:belfort': 3, 'fr:bellegarde': 3, 'fr:bergerac': 2,
+    'fr:besancon viotte': 2, 'fr:beziers': 2, 'fr:bordeaux saint jean': 2, 'fr:boulogne ville': 3,
+    'fr:bourg en bresse': 2, 'fr:bourg saint maurice': 3, 'fr:bourgoin jallieu': 3, 'fr:brest': 2,
+    'fr:briancon': 3, 'fr:brive la gaillarde': 2, 'fr:caen': 2, 'fr:calais frethun': 3,
+    'fr:cannes': 2, 'fr:carcassonne': 2, 'fr:chalon sur saone': 3, 'fr:chalons en champagne': 3,
+    'fr:chambery challes les eaux': 2, 'fr:champagnole': 3, 'fr:chateau thierry': 3, 'fr:cherbourg': 2,
+    'fr:clermont ferrand': 2, 'fr:compiegne': 3, 'fr:dijon ville': 2, 'fr:dole ville': 3,
+    'fr:embrun': 3, 'fr:epernay': 3, 'fr:epinal': 3, 'fr:frasne': 3,
+    'fr:gap': 3, 'fr:grenoble': 2, 'fr:istres': 3, 'fr:la roche sur yon': 2,
+    'fr:la rochelle': 2, 'fr:laon': 3, 'fr:le havre': 2, 'fr:le mans': 2,
+    'fr:libourne': 2, 'fr:lille europe': 2, 'fr:lille flandres': 2, 'fr:limoges benedictins': 2,
+    'fr:lons le saunier': 3, 'fr:lorient': 2, 'fr:luneville': 3, 'fr:lyon part dieu': 2,
+    'fr:macon ville': 3, 'fr:manosque greoux les bains': 3, 'fr:marseille saint charles': 2, 'fr:martigues': 3,
+    'fr:miramas': 3, 'fr:modane': 3, 'fr:montauban ville bourbon': 2, 'fr:montbeliard': 3,
+    'fr:montelimar': 3, 'fr:montpellier saint roch': 2, 'fr:morez': 3, 'fr:morlaix': 2,
+    'fr:mouchard': 3, 'fr:moutiers salins brides les bains': 3, 'fr:mulhouse ville': 2, 'fr:nancy ville': 2,
+    'fr:nantes': 2, 'fr:narbonne': 2, 'fr:nevers': 2, 'fr:nice ville': 2,
+    'fr:nimes': 2, 'fr:niort': 2, 'fr:orange': 3, 'fr:paris austerlitz': 2,
+    'fr:paris est': 2, 'fr:paris gare du nord': 2, 'fr:paris montparnasse': 2, 'fr:paris saint lazare': 2,
+    'fr:pau': 2, 'fr:perigueux': 2, 'fr:perpignan': 2, 'fr:pertuis': 3,
+    'fr:poitiers': 2, 'fr:poligny': 3, 'fr:pontarlier': 3, 'fr:quimper': 2,
+    'fr:redon': 2, 'fr:reims': 2, 'fr:remiremont': 3, 'fr:rennes': 2,
+    'fr:rodez': 2, 'fr:romans bourg de peage': 3, 'fr:rouen rive droite': 2, 'fr:saint brieuc': 2,
+    'fr:saint etienne chateaucreux': 2, 'fr:saint nazaire': 2, 'fr:saint quentin': 3, 'fr:saintes': 2,
+    'fr:salon': 3, 'fr:soissons': 3, 'fr:strasbourg': 2, 'fr:toul': 3,
+    'fr:toulon': 2, 'fr:toulouse matabiau': 2, 'fr:tours': 2, 'fr:valence tgv': 2,
+    'fr:valence ville': 3, 'fr:vannes': 2, 'fr:verdun': 3, 'fr:vesoul': 3,
+    'fr:villefranche sur saone': 3, 'fr:voiron': 3, 'it:agrigento centrale': 3, 'it:albinia': 4,
+    'it:alessandria': 2, 'it:aosta': 3, 'it:arezzo': 2, 'it:asciano monte oliveto maggiore': 4,
+    'it:ascoli piceno': 3, 'it:assisi': 3, 'it:asti': 3, 'it:attigliano bomarzo': 4,
+    'it:avellino': 3, 'it:avezzano': 3, 'it:barletta': 3, 'it:bastia umbra': 4,
+    'it:battipaglia': 3, 'it:benevento': 2, 'it:bergamo': 2, 'it:bolzano': 2,
+    'it:brindisi': 3, 'it:buonconvento': 4, 'it:cagliari': 2, 'it:campiglia marittima': 4,
+    'it:campobasso': 3, 'it:capalbio': 4, 'it:carpi': 3, 'it:caserta': 2,
+    'it:castiglione del lago': 4, 'it:catanzaro lido': 3, 'it:cecina': 4, 'it:certaldo': 4,
+    'it:cesena': 2, 'it:chieti': 3, 'it:chiusi chianciano terme': 3, 'it:ciampino': 3,
+    'it:citta di castello': 4, 'it:civitavecchia': 3, 'it:como san giovanni': 2, 'it:cremona': 2,
+    'it:crotone': 3, 'it:cuneo': 3, 'it:deruta': 4, 'it:domodossola': 3,
+    'it:empoli': 3, 'it:fabriano': 3, 'it:faenza': 3, 'it:falconara marittima': 3,
+    'it:fano': 3, 'it:ferrara': 2, 'it:ficulle': 4, 'it:firenze campo di marte': 3,
+    'it:foligno': 3, 'it:follonica': 4, 'it:forli': 2, 'it:frosinone': 2,
+    'it:giulianova': 3, 'it:gorizia centrale': 3, 'it:grosseto': 2, 'it:grotte santo stefano': 4,
+    'it:imola': 3, 'it:imperia': 3, 'it:isernia': 3, 'it:jesi': 3,
+    'it:l aquila': 3, 'it:la spezia centrale': 2, 'it:lamezia terme centrale': 2, 'it:latina': 2,
+    'it:lecco': 3, 'it:livorno centrale': 2, 'it:lodi': 3, 'it:lucca': 2,
+    'it:macerata': 3, 'it:magione': 4, 'it:mantova': 2, 'it:marsciano': 4,
+    'it:massa centro': 3, 'it:messina centrale': 2, 'it:metaponto': 3, 'it:milano cadorna': 3,
+    'it:milano lambrate': 3, 'it:modena': 2, 'it:monopoli': 3, 'it:montalto di castro': 4,
+    'it:montecatini terme': 3, 'it:montefiascone': 4, 'it:montepulciano': 4, 'it:monza': 3,
+    'it:napoli campi flegrei': 3, 'it:narni amelia': 4, 'it:novara': 2, 'it:olbia': 2,
+    'it:orbetello monte argentario': 4, 'it:oristano': 3, 'it:orte': 3, 'it:orvieto': 3,
+    'it:ostuni': 3, 'it:paola': 3, 'it:parma': 2, 'it:passignano sul trasimeno': 4,
+    'it:pavia': 2, 'it:perugia': 2, 'it:pesaro': 2, 'it:pescara centrale': 2,
+    'it:piacenza': 2, 'it:pisa centrale': 2, 'it:pistoia': 2, 'it:poggibonsi san gimignano': 4,
+    'it:ponte san giovanni': 4, 'it:pontedera casciana terme': 4, 'it:pordenone': 3, 'it:porto san giorgio fermo': 3,
+    'it:potenza centrale': 2, 'it:prato centrale': 2, 'it:ravenna': 2, 'it:reggio calabria centrale': 2,
+    'it:reggio emilia': 2, 'it:rieti': 3, 'it:rimini': 2, 'it:roma ostiense': 3,
+    'it:roma trastevere': 3, 'it:rosignano': 4, 'it:rovereto': 3, 'it:rovigo': 3,
+    'it:san benedetto del tronto': 3, 'it:san miniato fucecchio': 4, 'it:san severo': 3, 'it:santa marinella': 4,
+    'it:sapri': 3, 'it:sassari': 2, 'it:savona': 2, 'it:senigallia': 3,
+    'it:siena': 2, 'it:sinalunga': 4, 'it:siracusa': 2, 'it:spello': 4,
+    'it:spoleto': 3, 'it:sulmona': 3, 'it:taranto': 3, 'it:tarquinia': 4,
+    'it:termoli': 3, 'it:terni': 2, 'it:terontola cortona': 3, 'it:tivoli': 3,
+    'it:todi ponte rio': 4, 'it:torino lingotto': 3, 'it:trani': 3, 'it:trapani': 3,
+    'it:trento': 2, 'it:trevi': 4, 'it:treviglio': 3, 'it:treviso centrale': 2,
+    'it:tuoro sul trasimeno': 4, 'it:udine': 2, 'it:umbertide': 4, 'it:varese': 2,
+    'it:vasto san salvo': 3, 'it:velletri': 3, 'it:ventimiglia': 3, 'it:vercelli': 3,
+    'it:viareggio': 2, 'it:vicenza': 2, 'it:viterbo': 2, 'it:viterbo porta fiorentina': 4,
+    'it:viterbo porta romana': 4, 'uk:aberdeen': 2, 'uk:aberystwyth': 3, 'uk:andover': 3,
+    'uk:ashford international': 3, 'uk:ayr': 2, 'uk:banbury': 3, 'uk:basingstoke': 2,
+    'uk:bath spa': 3, 'uk:bodmin parkway': 3, 'uk:bridgend': 3, 'uk:bristol parkway': 3,
+    'uk:bristol temple meads': 2, 'uk:canterbury west': 3, 'uk:cardiff central': 2, 'uk:carlisle': 2,
+    'uk:carmarthen': 3, 'uk:chelmsford': 2, 'uk:cheltenham spa': 2, 'uk:chester': 2,
+    'uk:chippenham': 3, 'uk:colchester': 2, 'uk:coventry': 2, 'uk:crewe': 2,
+    'uk:darlington': 2, 'uk:didcot parkway': 3, 'uk:doncaster': 2, 'uk:dover priory': 3,
+    'uk:dundee': 2, 'uk:durham': 2, 'uk:eastleigh': 3, 'uk:exeter central': 3,
+    'uk:exeter st davids': 2, 'uk:fareham': 3, 'uk:folkestone central': 3, 'uk:gloucester': 2,
+    'uk:harrogate': 2, 'uk:hastings': 3, 'uk:havant': 3, 'uk:hereford': 2,
+    'uk:huddersfield': 2, 'uk:hull': 2, 'uk:inverness': 2, 'uk:ipswich': 2,
+    'uk:kidderminster': 3, 'uk:lancaster': 2, 'uk:leamington spa': 3, 'uk:lincoln central': 2,
+    'uk:liskeard': 3, 'uk:llandudno junction': 3, 'uk:luton': 2, 'uk:middlesbrough': 2,
+    'uk:milton keynes central': 2, 'uk:motherwell': 2, 'uk:neath': 3, 'uk:newbury': 3,
+    'uk:newcastle': 2, 'uk:newport': 3, 'uk:newton abbot': 3, 'uk:nottingham': 2,
+    'uk:paisley gilmour street': 2, 'uk:penzance': 3, 'uk:perth': 2, 'uk:peterborough': 2,
+    'uk:plymouth': 2, 'uk:portsmouth and southsea': 2, 'uk:preston': 2, 'uk:redditch': 3,
+    'uk:rhyl': 3, 'uk:salisbury': 2, 'uk:sheffield': 2, 'uk:shrewsbury': 2,
+    'uk:solihull': 3, 'uk:st albans city': 2, 'uk:st austell': 3, 'uk:stafford': 2,
+    'uk:stevenage': 2, 'uk:stirling': 2, 'uk:stockport': 2, 'uk:stroud': 3,
+    'uk:sunderland': 2, 'uk:swansea': 2, 'uk:swindon': 2, 'uk:telford central': 3,
+    'uk:tiverton parkway': 3, 'uk:totnes': 3, 'uk:truro': 3, 'uk:wakefield westgate': 2,
+    'uk:watford junction': 2, 'uk:westbury': 3, 'uk:weymouth': 2, 'uk:winchester': 2,
+    'uk:wolverhampton': 2, 'uk:worcester foregate street': 2, 'uk:wrexham general': 3, 'uk:york': 2,
+}
+
+
 def _dot_tier(norm_name: str, has_code: bool) -> int:
     if norm_name in _MAJOR_STATIONS:
         return 1
@@ -394,6 +592,8 @@ def _dot_tier(norm_name: str, has_code: bool) -> int:
 
 
 def _display_name(norm_name: str) -> str:
+    if norm_name == "l aquila":
+        return "L'Aquila"
     return " ".join(w if len(w) <= 2 else w.capitalize()
                     for w in norm_name.split())
 
@@ -420,6 +620,10 @@ def station_dots() -> list[dict]:
             "lat": round(float(lat), 5), "lon": round(float(lon), 5),
             "code": code or "",
             "tier": _dot_tier(norm, bool(code)),
+            "imp": _DOT_IMPORTANCE.get(
+                f"{country}:{norm}",
+                1 if _dot_tier(norm, bool(code)) == 1
+                else 3 if _dot_tier(norm, bool(code)) == 2 else 5),
         }
 
     for country, table in _NORM_SEED.items():
@@ -432,6 +636,9 @@ def station_dots() -> list[dict]:
         if hit is not None and not hit.get("code"):
             hit["code"] = code
             hit["tier"] = _dot_tier(_norm(hit["name"]), True)
+            if f"{hit['country']}:{_norm(hit['name'])}" \
+                    not in _DOT_IMPORTANCE:
+                hit["imp"] = 1 if hit["tier"] == 1 else 3
     for cache_key, coords in _cache.items():
         if ":" not in cache_key or not coords or len(coords) != 2:
             continue
@@ -440,5 +647,14 @@ def station_dots() -> list[dict]:
             add(country, norm, float(coords[0]), float(coords[1]))
         except (TypeError, ValueError):
             continue
-    return sorted(dots.values(),
-                  key=lambda d: (d["tier"], d["country"], d["name"]))
+    # Dedupe same-place aliases (Pescara / Pescara Centrale at
+    # identical coords): keep the most important, then coded.
+    by_place: dict[tuple, dict] = {}
+    for d in dots.values():
+        place = (d["country"], round(d["lat"], 3), round(d["lon"], 3))
+        cur = by_place.get(place)
+        if cur is None or (d["imp"], not d["code"]) < \
+                (cur["imp"], not cur["code"]):
+            by_place[place] = d
+    return sorted(by_place.values(),
+                  key=lambda d: (d["imp"], d["country"], d["name"]))
