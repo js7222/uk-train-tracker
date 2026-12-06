@@ -322,9 +322,53 @@ row's own data while the route loads. The 30s refresh tick
 forces revalidation over the cached render — the server answers
 from its SWR cache instantly — so data never drifts a full TTL
 behind. What still waits: a truly cold first visit (Render free
-spin-down ~50s, see below), the first-ever station graph for a
-station (route fan-out), and the first nearby list for a train
+spin-down ~50s, see below) and the first nearby list for a train
 nobody has opened recently.
+
+**Station graph draw speed + map correctness** (6 Dec 2026,
+Venezia screenshots). The graph no longer waits for the whole
+~18–26 route union before drawing: wave 1 is only what the
+default tier draws (6 representative routes + 12 board trains),
+fetched in priority chunks of 3 via `GET /api/station-routes`
+(server fans out through the SWR route cache, upstream builds
+concurrency-capped at 6, slim station-point geometry, assembled
+chunk SWR-cached per ids+anchor), two chunks in flight, graph
+redrawing progressively as each chunk lands ("Drawing routes…
+X of Y" only after 2s); wave 2 (zoom superset) loads silently
+behind. Hover/touch on a station search result or stop row
+prefetches boards + graph, so the click lands drawn. Leaflet
+polylines use the canvas renderer where available. Station map
+fit is hub-centred and bounded (~0.45°/0.75° cap) — a far
+terminus (Roma) never dictates zoom; far legs are clipped at
+the viewport edge with a faded dashed continuation, hub labelled
+and prominent, hub-clustered trains spread by a zoom-scaled
+radius. Empty branch runs (train not on that diverging stretch)
+are hidden below tier 3. Cold station links resolve the station
+name from board origin/destination fields or graph route stops,
+never leaving the raw code ("S02712") as heading. Legend:
+white/blue dot = upcoming stop, faded = already passed, small
+grey/blue = other station; dot hover/tap says passed/upcoming
+with the time.
+
+**Route-wide nearby + other-station dots** (6 Dec 2026, 8419 /
+9420 Venezia→Reggio). Long routes (≥10 stops, ≥3h or ≥3° span)
+sample departure boards at ~1/4, 1/2 and 3/4 along the route
+at the same anchor (replay-safe, ≤7 board fetches, provider SWR
+caches), so partial corridor trains sharing ≥2 stops
+(Roma→Napoli, Firenze→Bologna) and same-route trains further
+down the route appear, spread by route quarter in selection and
+in client LOD capping; every triangle is selectable. Short
+routes keep the previous local sampling. `GET /api/station-dots`
+ships seeded/cached stations (~280, ~6KB gzipped, long HTTP
+cache) with importance tiers (1 major interchange, 2
+centrale/Hbf/airport, 3 rest); the map draws dots in the
+viewport by zoom (≤6 tier 1, ≤8 tier ≤2, else all, cap 60),
+controlled by the Other-stations toggle, clickable to that
+station even when unconnected to the route (Ancona), board code
+resolved via station search on click/hover. Long sparse
+segments (Firenze→Roma) are routed via intermediate corridor
+hubs from the dots dataset instead of a straight chord; with no
+hub on the corridor they draw faded dashed as approximate.
 
 **Zoom level-of-detail.** Zooming in shows more trains, zooming
 out fewer — always the most relevant first. Five detail tiers

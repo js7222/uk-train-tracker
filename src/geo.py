@@ -336,3 +336,109 @@ def geocode_station(name: str, country_code: str,
         _cache[cache_key] = [found[0], found[1]]
         _save_cache()
     return found
+
+
+# ------------------------------------------------------- station dots
+# "Other stations" dots on the map (James, 6 Dec 2026, 9420
+# Venezia->Reggio: "add other stations in as dots, just the
+# important ones by level of traffic; as you zoom in/out the
+# level of importance changes; Ancona may not be connected but I
+# should be allowed to press it"). Dataset = seed table + on-disk
+# geocode cache (coords never invented; every entry came from a
+# seed or a Nominatim result). Importance tier 1 = major
+# capital/terminus/interchange, 2 = centrale/Hbf/airport/code-
+# seeded, 3 = the rest. The client filters by zoom tier +
+# viewport and caps the count; clicking resolves the board code
+# via station search when the dot has no code.
+_MAJOR_STATIONS = {
+    # Italy
+    "roma termini", "milano centrale", "napoli centrale",
+    "bologna centrale", "firenze santa maria novella",
+    "firenze smn", "venezia s lucia", "venezia santa lucia",
+    "torino porta nuova", "genova piazza principe", "bari centrale",
+    "ancona", "verona porta nuova", "padova", "trieste centrale",
+    "palermo centrale", "catania centrale", "salerno", "brescia",
+    "venezia mestre", "roma tiburtina", "milano porta garibaldi",
+    "pescara centrale", "reggio calabria centrale", "lecce",
+    "taranto", "foggia", "parma", "modena", "piacenza", "udine",
+    "treviso centrale", "vicenza", "trento", "bolzano",
+    # UK
+    "london victoria", "london bridge", "london waterloo",
+    "london kings cross", "london euston", "london paddington",
+    "london liverpool street", "london st pancras international",
+    "clapham junction", "birmingham new street",
+    "manchester piccadilly", "leeds", "edinburgh waverley",
+    "glasgow central", "brighton", "gatwick airport", "reading",
+    # Belgium / Germany / Austria / Switzerland / France / Spain
+    "brussels south", "brussels central", "brussels north",
+    "antwerp central", "ghent sint pieters", "liege guillemins",
+    "berlin hbf", "munchen hbf", "hamburg hbf",
+    "frankfurt main hbf", "koln hbf", "stuttgart hbf",
+    "wien hbf", "salzburg hbf", "innsbruck hbf", "graz hbf",
+    "linz donau hbf", "zurich hb", "bern", "geneve", "basel sbb",
+    "paris gare de lyon", "paris nord", "lyon part dieu",
+    "marseille saint charles", "madrid atocha", "barcelona sants",
+    "valencia joaquin sorolla", "sevilla santa justa",
+}
+_TIER2_WORDS = ("centrale", "central", "hbf", "hauptbahnhof",
+                "termini", "airport", "aeroporto", "centraal",
+                "sint pieters", "guillemins", "porta nuova")
+
+
+def _dot_tier(norm_name: str, has_code: bool) -> int:
+    if norm_name in _MAJOR_STATIONS:
+        return 1
+    if has_code or any(w in norm_name for w in _TIER2_WORDS):
+        return 2
+    return 3
+
+
+def _display_name(norm_name: str) -> str:
+    return " ".join(w if len(w) <= 2 else w.capitalize()
+                    for w in norm_name.split())
+
+
+def station_dots() -> list[dict]:
+    """All seeded/cached stations as map dots, importance-tiered.
+
+    Deduped by (country, normalised name), preferring entries
+    with a board code. Sorted tier-then-name so the client can
+    cap by viewport without re-ranking.
+    """
+    dots: dict[tuple[str, str], dict] = {}
+
+    def add(country: str, norm: str, lat: float, lon: float,
+            code: str | None = None) -> None:
+        if not norm or lat is None or lon is None:
+            return
+        key = (country, norm)
+        existing = dots.get(key)
+        if existing and (existing.get("code") or not code):
+            return
+        dots[key] = {
+            "name": _display_name(norm), "country": country,
+            "lat": round(float(lat), 5), "lon": round(float(lon), 5),
+            "code": code or "",
+            "tier": _dot_tier(norm, bool(code)),
+        }
+
+    for country, table in _NORM_SEED.items():
+        for norm, (lat, lon) in table.items():
+            add(country, norm, lat, lon)
+    # Code seeds: attach code to a same-coords dot where possible.
+    by_coords = {(d["lat"], d["lon"]): d for d in dots.values()}
+    for code, (lat, lon) in SEED_BY_CODE.items():
+        hit = by_coords.get((round(lat, 5), round(lon, 5)))
+        if hit is not None and not hit.get("code"):
+            hit["code"] = code
+            hit["tier"] = _dot_tier(_norm(hit["name"]), True)
+    for cache_key, coords in _cache.items():
+        if ":" not in cache_key or not coords or len(coords) != 2:
+            continue
+        country, norm = cache_key.split(":", 1)
+        try:
+            add(country, norm, float(coords[0]), float(coords[1]))
+        except (TypeError, ValueError):
+            continue
+    return sorted(dots.values(),
+                  key=lambda d: (d["tier"], d["country"], d["name"]))

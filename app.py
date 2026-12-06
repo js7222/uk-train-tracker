@@ -48,7 +48,7 @@ from fastapi import FastAPI, Query, Request
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
-from src import darwin, europe, history, journey, route
+from src import darwin, europe, geo, history, journey, route
 from src import upstash_store
 
 ROOT = Path(__file__).resolve().parent
@@ -82,7 +82,8 @@ async def _api_cache_headers(request: Request, call_next):
             and (path.startswith("/api/europe/")
                  or path in ("/api/stations", "/api/departures",
                              "/api/arrivals", "/api/service",
-                             "/api/route", "/api/nearby"))):
+                             "/api/route", "/api/nearby",
+                             "/api/station-routes"))):
         response.headers["Cache-Control"] = (
             "public, max-age=10, stale-while-revalidate=120")
     return response
@@ -365,6 +366,50 @@ def route_endpoint(country: str = Query("uk"),
         return JSONResponse({"error": str(exc)}, status_code=502)
 
 
+@app.get("/api/station-routes")
+def station_routes_endpoint(country: str = Query("uk"),
+                            ids: str = Query(..., min_length=1,
+                                             max_length=2000),
+                            at: str | None = Query(None)):
+    """Slim routes for a priority-ordered chunk of station-board
+    trains (Station-view graph). One request per chunk instead of
+    one per train; server fans out through the SWR route cache
+    with capped concurrency and caches the assembled chunk, so
+    the page draws each chunk as it lands. See
+    route.cached_station_routes."""
+    country = (country or "").strip().lower()
+    if country not in ("uk", "it", "be", "de", "at", "es", "fr", "ch"):
+        return JSONResponse(
+            {"error": f"Unknown country: {country!r} (use uk, it, be, de, at, es, fr or ch)"},
+            status_code=400)
+    service_ids = [s.strip() for s in ids.split(",") if s.strip()][:24]
+    if not service_ids or any(len(s) > 80 for s in service_ids):
+        return JSONResponse({"error": "ids must be 1-24 service ids"},
+                            status_code=400)
+    try:
+        when = _parse_at(at, {"uk": "Europe/London", "it": "Europe/Rome",
+                              "be": "Europe/Brussels", "de": "Europe/Berlin",
+                              "at": "Europe/Vienna", "es": "Europe/Madrid",
+                              "fr": "Europe/Paris",
+                              "ch": "Europe/Zurich"}[country])
+        at_ts = int(when.timestamp()) if when is not None else None
+    except ValueError as exc:
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return route.cached_station_routes(country, service_ids, at=at_ts)
+
+
+@app.get("/api/station-dots")
+def station_dots_endpoint():
+    """Seeded/cached stations as importance-tiered map dots
+    (other stations, clickable even when unconnected to the
+    route — Ancona from a Venezia->Reggio train). Static-ish:
+    long HTTP cache, gzip; the page also session-caches it."""
+    return JSONResponse(
+        {"stations": geo.station_dots()},
+        headers={"Cache-Control":
+                 "public, max-age=86400, stale-while-revalidate=604800"})
+
+
 @app.get("/api/nearby")
 def nearby_endpoint(country: str = Query("uk"),
                     serviceId: str = Query(..., min_length=1),
@@ -518,7 +563,7 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .line-train-tracked{width:24px;height:24px;z-index:4}
 /* Not yet departed: shown at its origin terminus, faded so it
    reads as waiting to leave rather than running. */
-.train-not-departed{opacity:.45}
+.train-not-departed{opacity:.6}
 .nearby-train-icon{display:inline-block;width:14px;height:14px;vertical-align:-2px;margin-right:5px;line-height:0}
 .nearby-train-icon svg{display:block;width:100%;height:100%}
 /* Leaflet divIcons: strip Leaflet's default white box. */
@@ -607,6 +652,10 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .legend .legend-train-tracked{width:19px;height:19px}
 .legend .legend-train svg{display:block;width:100%;height:100%;overflow:visible}
 .legend .legend-station{box-sizing:border-box;width:12px;height:12px;border-radius:50%;background:#fff;border:2px solid #2563eb}
+.legend .legend-station-passed{background:#f8fafc;border-color:#94a3b8;opacity:.42}
+.legend .legend-station-small{width:8px;height:8px}
+.other-station-dot{display:block;border-radius:50%;background:#e2e8f0;border:2px solid #64748b;box-sizing:border-box;cursor:pointer}
+.other-station-dot-tier1{background:#fff;border-color:#334155}
 body{font-family:system-ui,sans-serif;max-width:900px;margin:2em auto;padding:0 1em}
 table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 10px;text-align:left}
 th{background:#f0f0f0}
@@ -779,7 +828,9 @@ small{color:#555}
 <span class="legend-item"><span class="sw legend-line" style="background:#60a5fa"></span><span id="legendRoute2">other route</span></span>
 <span class="legend-item" id="legendYourTrain"><span class="sw legend-train legend-train-tracked"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="4,3 21,12 4,21" fill="#f97316" stroke="#0b2a6b" stroke-width="2.5" stroke-linejoin="round"/></svg></span>your train</span>
 <span class="legend-item"><span class="sw legend-train"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="4,3 21,12 4,21" fill="#f97316" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg></span><span id="legendOtherTrain">other train</span></span>
-<span class="legend-item"><span class="sw legend-station"></span>station</span></p>
+<span class="legend-item" id="legendStopUpcoming"><span class="sw legend-station"></span><span id="legendStopUpcomingText">upcoming stop</span></span>
+<span class="legend-item" id="legendStopPassed"><span class="sw legend-station legend-station-passed"></span>already passed</span>
+<span class="legend-item"><span class="sw legend-station legend-station-small"></span>other station</span></p>
 <div id="trackFallback" class="track-fallback" style="display:none"></div>
 </div>
 <div id="trackDetails" style="display:none"></div>
@@ -1116,7 +1167,7 @@ function prefetchRoute(country, serviceId, idle) {
   const hit = cacheLookup(routeCache,
     routeCacheKey(country, serviceId, replayAtParam()),
     ROUTE_CACHE_TTL_MS);
-  if (hit && hit.fresh) return;
+  if (hit && hit.fresh && !hit.value._slim) return;
   queuePrefetch('route:' + country + ':' + serviceKey(serviceId),
     () => fetchRoute(country, serviceId, replayAtParam()), idle);
 }
@@ -1198,7 +1249,9 @@ function fetchRoute(country, serviceId, atParam) {
 function routeCachedOrFetch(country, serviceId, atParam) {
   const hit = cacheLookup(routeCache,
     routeCacheKey(country, serviceId, atParam), ROUTE_CACHE_TTL_MS);
-  if (hit && hit.fresh) return Promise.resolve(hit.value);
+  if (hit && hit.fresh && !hit.value._slim) {
+    return Promise.resolve(hit.value);
+  }
   return fetchRoute(country, serviceId, atParam);
 }
 function nearbyCacheKey(country, serviceId) {
@@ -1598,7 +1651,10 @@ function restoreStationLines(country, key) {
   if (hit && hit.bucket === stationLinesBucket()) {
     stationLines = hit.lines;
     stationLinesKey = country + ':' + key;
-    stationLinesSignature = hit.signature;
+    // A partial (still-drawing / prefetched wave-1) graph renders
+    // instantly but must not pose as complete: signature stays
+    // unset so computeStationLines resumes the missing routes.
+    stationLinesSignature = hit.complete ? hit.signature : null;
   } else {
     stationLines = null;
     stationLinesKey = null;
@@ -2053,6 +2109,37 @@ function knownStationName(country, key, fallback) {
   if (lines && lines.lines && lines.lines.hub
       && lines.lines.hub.name && lines.lines.hub.name !== key) {
     return lines.lines.hub.name;
+  }
+  // Cold deep link (no stationName, no cache): board trains'
+  // routes call at this station with its real name + code, and
+  // board services name it when they start/end here. Derive
+  // from either rather than showing the raw code for ever.
+  for (const [, entry] of boardCache) {
+    const b = entry && entry.value;
+    for (const s of (b && b.services) || []) {
+      if (s.origin_crs === key && s.origin && s.origin !== key) {
+        return s.origin;
+      }
+      if (s.destination_crs === key && s.destination
+          && s.destination !== key) {
+        return s.destination;
+      }
+    }
+  }
+  for (const [, entry] of routeCache) {
+    const r = entry && entry.value;
+    for (const s of (r && r.stations) || []) {
+      if (s.code === key && s.name && s.name !== key) return s.name;
+    }
+  }
+  if (lines && lines.lines) {
+    const routes = (lines.lines.lines || []).map(l => l.route)
+      .concat((lines.lines.trains || []).map(t => t.route));
+    for (const r of routes) {
+      for (const s of (r && r.stations) || []) {
+        if (s.code === key && s.name && s.name !== key) return s.name;
+      }
+    }
   }
   return fallback || key;
 }
@@ -2698,7 +2785,7 @@ async function trackUnifiedSearch() {
               fetchBoard(s.country, key, 'departure', 50, 30),
               fetchBoard(s.country, key, 'arrival', 50, 30)]), false);
         } else {
-          prefetchBoards(s.country, key, false);
+          prefetchStationGraph(s.country, key, s.name, false);
         }
       });
       box.appendChild(el);
@@ -2706,8 +2793,8 @@ async function trackUnifiedSearch() {
     // Idle: the first result is the most likely click.
     if (results.length && parsed.kind === 'station') {
       const first = results[0];
-      prefetchBoards(first.country, stationKeyFor(first.country, first),
-        true);
+      prefetchStationGraph(first.country,
+        stationKeyFor(first.country, first), first.name, true);
     }
     if (pending.length && Date.now() - startedAt >= SEARCH_SLOW_NOTE_MS) {
       const note = document.createElement('div');
@@ -3957,10 +4044,10 @@ function renderStopsList(r, clockMs, rebuild) {
     // Same as clicking the station's circle: Station view for
     // that station, train retained for the toggle back.
     row.addEventListener('click', () => showStationDetails(r.country, s));
-    attachPrefetch(row, () => prefetchBoards(
+    attachPrefetch(row, () => prefetchStationGraph(
       s.country && HASH_COUNTRIES.indexOf(s.country) >= 0
         ? s.country : r.country,
-      stationKeyFor(s.country || r.country, s), false));
+      stationKeyFor(s.country || r.country, s), s.name, false));
     table.appendChild(row);
   });
   list.innerHTML = '';
@@ -4079,7 +4166,7 @@ async function loadRoute(fit, force) {
     // forces one anyway: the server answers from its own
     // stale-while-revalidate cache instantly and refreshes
     // behind it, so the page never drifts a full TTL behind.
-    if (cached.fresh && !force) return;
+    if (cached.fresh && !cached.value._slim && !force) return;
   }
   // Refreshing over a train already on screen: keep it visible,
   // say "Updating…" instead of blanking.
@@ -4182,6 +4269,7 @@ function applyNearby(others, note) {
   if (note) box.innerHTML += '<p><small>' + note + '</small></p>';
   return true;
 }
+let nearbyTotalOthers = 0;
 async function loadNearby(myKey, force) {
   // Other trains load after the route is already on screen, and
   // independently of it. A slow or failing nearby call only affects
@@ -4193,6 +4281,7 @@ async function loadNearby(myKey, force) {
   if (cached && cached.fresh && !force) {
     // Switching back to a train, or a refresh within the TTL:
     // the list is already on hand — apply it, fetch nothing.
+    nearbyTotalOthers = cached.value.totalOthers || 0;
     applyNearby(cached.value.others, cached.value.note);
     return;
   }
@@ -4201,6 +4290,7 @@ async function loadNearby(myKey, force) {
   // "Updating…" instead of leaving the section on "Loading…".
   const refreshingStale = !!(cached && !cached.fresh);
   if (refreshingStale) {
+    nearbyTotalOthers = cached.value.totalOthers || 0;
     applyNearby(cached.value.others, cached.value.note);
     setUpdating(1);
   }
@@ -4218,8 +4308,10 @@ async function loadNearby(myKey, force) {
     if (!trackCurrent || trackCurrent.country + ':' + trackCurrent.serviceId !== myKey) return;
     if (seq !== nearbySeq) return;  // superseded by a newer nearby load
     const others = sanitizeOthers(data.others || [], trackCurrent.serviceId);
+    nearbyTotalOthers = data.total_others || others.length;
     cacheStore(nearbyCache, cacheKey,
-      {others: others, note: data.note || null}, 24);
+      {others: others, note: data.note || null,
+       totalOthers: nearbyTotalOthers}, 24);
     // The nearby payload also carries the tracked route and (via
     // the server cache) the others' routes were built — remember
     // the tracked route payload too, it is already paid for.
@@ -4449,6 +4541,25 @@ function buildStationGraph(hub, lines, trains) {
   }
   if (!hubNode) {
     hubNode = nodeFor({name: hub.name, code: hub.key});
+  }
+  if (hubNode.lat == null) {
+    // "Venezia S. Lucia" (search) vs "Venezia S.lucia" (route):
+    // a hub node with no coordinates silently broke the
+    // hub-centred map fit and let far termini dictate zoom.
+    const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    for (const {seq} of seqs) {
+      const hit = seq.find(x => x.station.lat != null
+        && (x.station.code === hub.key
+          || norm(x.station.name) === norm(hub.name)));
+      if (hit) {
+        hubNode.lat = hit.station.lat;
+        hubNode.lon = hit.station.lon;
+        if (!hubNode.code && hit.station.code) {
+          hubNode.code = hit.station.code;
+        }
+        break;
+      }
+    }
   }
   hubNode.isHub = true;
   hubNode.name = hub.name || hubNode.name;
@@ -4719,41 +4830,96 @@ function rankStationTrains(trains) {
 // before. Cached per tier on the retained stationLines, so
 // zooming back and forth rebuilds nothing and fetches nothing.
 function stationGraphForTier(tier) {
+  return stationGraphForTierOn(stationLines, tier);
+}
+function stationGraphForTierOn(obj, tier) {
   const cfg = lodTierConfig(tier);
-  stationLines.graphCache = stationLines.graphCache || {};
-  if (!stationLines.graphCache[tier]) {
-    const lines = (stationLines.lines || []).slice(0, cfg.repRoutes);
-    const trains = rankStationTrains(stationLines.trains)
+  obj.graphCache = obj.graphCache || {};
+  if (!obj.graphCache[tier]) {
+    const lines = (obj.lines || []).slice(0, cfg.repRoutes);
+    const trains = rankStationTrains(obj.trains)
       .slice(0, cfg.stationTrains);
-    stationLines.graphCache[tier] = {
-      graph: buildStationGraph(stationLines.hub, lines, trains),
+    obj.graphCache[tier] = {
+      graph: buildStationGraph(obj.hub, lines, trains),
       trains: trains};
   }
-  return stationLines.graphCache[tier];
+  return obj.graphCache[tier];
 }
 // Station graph data: representative routes (departures grouped
 // by destination, ranked by traffic, top 8 — arrivals grouped by
 // origin when there are no departures) merged with the routes of
 // up to 18 board trains (LOD superset; the default tier draws
-// 6 routes / 12 trains as before). Every route goes through the client
-// route cache/coalescing, and representative reps are usually
-// board trains themselves, so the union is what is fetched.
+// 6 routes / 12 trains as before).
+//
+// Drawing speed (James, 6 Dec 2026: "taking a long time to draw
+// the routes on the map"): the old code fetched the whole
+// ~18-26 route union one HTTP request each and waited for ALL
+// of them (Promise.allSettled) before drawing a single line —
+// first route and complete graph arrived together, seconds in.
+// Now: priority waves. Wave 1 is only what the default tier
+// actually draws (top 6 representative routes + 12 most relevant
+// board trains); wave 2 (the zoom-in superset) loads behind it.
+// Each wave is fetched in priority-ordered chunks of 3 ids via
+// /api/station-routes (server fans out through its SWR route
+// cache, concurrency capped, slim station-point geometry,
+// assembled chunk SWR-cached), two chunks in flight, and the
+// graph redraws progressively as each chunk lands — first
+// routes in one upstream round-trip, not eighteen. Slim routes
+// also land in the client route cache, so clicking a graph
+// train renders instantly (full route refreshes behind it; a
+// slim payload is never treated as fresh for Train view).
 // A refresh with the same board services re-renders the retained
-// graph (trains move with the clock) and fetches nothing; a
-// changed board computes in the background while the old graph
-// stays on screen — never a Loading blank.
-async function computeStationLines(country, key, name, depsBoard, arrsBoard) {
+// graph and fetches nothing; a changed board computes behind
+// the old graph — never a Loading blank. Hover/touch prefetch
+// (prefetchStationGraph) runs this in prefetch mode: retained
+// only, no render, so the click lands already drawn.
+function fetchStationRouteChunk(country, serviceIds, atParam) {
+  const bucket = routeAnchorBucket(atParam);
+  const key = 'stationroutes:' + country + ':'
+    + serviceIds.map(serviceKey).join(',') + '@' + bucket;
+  return coalescedFetch(key, async () => {
+    const r = await api('/api/station-routes?country=' + country
+      + '&ids=' + serviceIds.map(encodeURIComponent).join(',')
+      + (atParam || ''), 25000);
+    const routes = (r && r.routes) || {};
+    Object.values(routes).forEach(route => {
+      if (!route || !route.stations) return;
+      const ck = routeCacheKey(
+        route.country || countryFromServiceId(route.service_id) || country,
+        route.service_id, atParam);
+      const existing = cacheLookup(routeCache, ck, ROUTE_CACHE_TTL_MS);
+      if (existing && existing.fresh && !existing.value._slim) return;
+      route._anchorBucket = bucket;
+      cacheStore(routeCache, ck, route, 48);
+    });
+    return routes;
+  });
+}
+async function computeStationLines(country, key, name, depsBoard, arrsBoard,
+                                   opts) {
+  const prefetch = !!(opts && opts.prefetch);
   const depServices = (depsBoard && depsBoard.services) || [];
   const arrServices = (arrsBoard && arrsBoard.services) || [];
   const signature = country + ':' + key + '@'
     + (replay ? 'r' + Math.floor(replay.atMs / 60000) : 'live') + '|'
     + depServices.map(s => serviceKey(s.service_id)).join(',') + '|'
     + arrServices.map(s => serviceKey(s.service_id)).join(',');
-  if (stationLines && stationLinesSignature === signature
-      && stationLines.hub.key === key
-      && stationLines.hub.country === country) {
-    setDiagramStatus('');
-    renderTrackView(null, false, []);
+  const myKey = country + ':' + key;
+  const retained = stationLinesByStation.get(myKey);
+  const retainedCurrent = retained
+    && retained.bucket === stationLinesBucket()
+    && retained.signature === signature;
+  const selectedHere = () => trackSelected
+    && trackSelected.kind === 'station'
+    && trackSelected.key === key && trackSelected.country === country;
+  if (retainedCurrent && retained.complete) {
+    if (!prefetch && selectedHere()) {
+      stationLines = retained.lines;
+      stationLinesKey = myKey;
+      stationLinesSignature = signature;
+      setDiagramStatus('');
+      renderTrackView(null, false, []);
+    }
     return;
   }
   const groupServices = depServices.length ? depServices : arrServices;
@@ -4770,9 +4936,19 @@ async function computeStationLines(country, key, name, depsBoard, arrsBoard) {
      count: list.length, rep: list[0]}))
     .sort((a, b) => b.count - a.count).slice(0, STATION_REP_ROUTES);
   const boardTrains = selectStationBoardTrains(depsBoard, arrsBoard);
-  const myKey = country + ':' + key;
-  const seq = ++stationLinesSeq;
-  // Union of representative reps + board trains, by canonical id.
+  // Display rank of each board train (default tier draws top 12).
+  const trainRank = new Map();
+  rankByRelevance(boardTrains, t => ({
+    label: t.service.uid || t.service.service_id,
+    operator: t.service.operator, traffic: t.traffic,
+    soonMins: t.soonMins, serviceId: t.service.service_id}))
+    .forEach((t, i) => trainRank.set(
+      serviceKey(t.service.service_id), i));
+  const seq = prefetch ? stationLinesSeq : ++stationLinesSeq;
+  // Union of representative reps + board trains, by canonical id,
+  // each tagged with its wave + priority. Wave 1 = drawn at the
+  // default tier; wave 2 = zoom-in superset only.
+  const defCfg = lodTierConfig(LOD_DEFAULT_TIER);
   const wanted = new Map();
   ranked.forEach((g, i) => {
     const k = serviceKey(g.rep.service_id);
@@ -4783,53 +4959,193 @@ async function computeStationLines(country, key, name, depsBoard, arrsBoard) {
     const k = serviceKey(t.service.service_id);
     if (!wanted.has(k)) wanted.set(k, {serviceId: t.service.service_id});
     wanted.get(k).trainIndex = i;
+    wanted.get(k).trainRank = trainRank.get(k);
   });
-  const wantedList = [...wanted.values()];
-  const results = await Promise.allSettled(wantedList.map(w =>
-    routeCachedOrFetch(countryFromServiceId(w.serviceId) || country,
-      w.serviceId, replayAtParam())));
-  // The user may have picked another station, or a newer compute
-  // may have started, while these loaded. Toggling to Train does
-  // not discard the result: it is retained for Station view.
-  if (seq !== stationLinesSeq) return;
-  if (!trackSelected || trackSelected.kind !== 'station'
-      || trackSelected.key !== key || trackSelected.country !== country) return;
-  const routeByTrainIndex = {};
-  const lines = [];
-  results.forEach((res, i) => {
-    if (res.status !== 'fulfilled' || !res.value || !res.value.stations) return;
-    const w = wantedList[i];
-    if (w.repIndex != null) {
-      lines[w.repIndex] = {route: res.value,
-        count: ranked[w.repIndex].count};
-    }
-    if (w.trainIndex != null) routeByTrainIndex[w.trainIndex] = res.value;
-  });
-  const trains = boardTrains.map((t, i) => {
-    const route = routeByTrainIndex[i];
-    if (!route) return null;
-    return {route: route, kind: t.kind, service: t.service,
-      traffic: t.traffic, soonMins: t.soonMins,
-      label: t.service.uid || trackLabel(country, route.service_id)};
-  }).filter(Boolean);
-  const hub = {country: country, key: key, name: name};
-  stationLines = {hub: hub, lines: lines.filter(Boolean),
-    trains: trains, graphCache: {}};
-  // Default-tier graph up front (also the retained fallback);
-  // other tiers build lazily from the same fetched superset.
-  stationLines.graph = stationGraphForTier(LOD_DEFAULT_TIER).graph;
-  stationLinesKey = myKey;
-  stationLinesSignature = signature;
-  stationLinesByStation.delete(myKey);
-  stationLinesByStation.set(myKey,
-    {lines: stationLines, signature: signature,
-     bucket: stationLinesBucket()});
-  while (stationLinesByStation.size > 6) {
-    stationLinesByStation.delete(
-      stationLinesByStation.keys().next().value);
+  const wantedList = [...wanted.values()].map(w => {
+    const inWave1 = (w.repIndex != null && w.repIndex < defCfg.repRoutes)
+      || (w.trainRank != null && w.trainRank < defCfg.stationTrains);
+    const priority = Math.min(
+      w.repIndex != null ? w.repIndex * 2 : 999,
+      w.trainRank != null ? w.trainRank : 999);
+    return {...w, wave: inWave1 ? 1 : 2, priority: priority};
+  }).sort((a, b) => (a.wave - b.wave) || (a.priority - b.priority));
+  // Seed from routes already on hand: retained partial graph for
+  // this exact board, and fresh client route-cache entries. Those
+  // draw in the first frame; only the missing ids are fetched.
+  const routeByKey = new Map();
+  if (retainedCurrent) {
+    (retained.lines.lines || []).forEach(l =>
+      routeByKey.set(serviceKey(l.route.service_id), l.route));
+    (retained.lines.trains || []).forEach(t =>
+      routeByKey.set(serviceKey(t.route.service_id), t.route));
   }
-  setDiagramStatus('');
-  renderTrackView(null, false, []);
+  const atParam = replayAtParam();
+  wantedList.forEach(w => {
+    const k = serviceKey(w.serviceId);
+    if (routeByKey.has(k)) return;
+    const hit = cacheLookup(routeCache,
+      routeCacheKey(countryFromServiceId(w.serviceId) || country,
+        w.serviceId, atParam), ROUTE_CACHE_TTL_MS);
+    if (hit && hit.fresh && hit.value.stations) {
+      routeByKey.set(k, hit.value);
+    }
+  });
+  const hub = {country: country, key: key,
+    name: knownStationName(country, key, name)};
+  const startedAt = Date.now();
+  let wave1Done = wantedList.filter(w => w.wave === 1
+    && routeByKey.has(serviceKey(w.serviceId))).length;
+  const wave1Total = wantedList.filter(w => w.wave === 1).length;
+  let renderQueued = false;
+  const applyPartial = complete => {
+    const lines = [];
+    const routeByTrainIndex = {};
+    wantedList.forEach(w => {
+      const route = routeByKey.get(serviceKey(w.serviceId));
+      if (!route) return;
+      if (w.repIndex != null) {
+        lines[w.repIndex] = {route: route,
+          count: ranked[w.repIndex].count};
+      }
+      if (w.trainIndex != null) routeByTrainIndex[w.trainIndex] = route;
+    });
+    const trains = boardTrains.map((t, i) => {
+      const route = routeByTrainIndex[i];
+      if (!route) return null;
+      return {route: route, kind: t.kind, service: t.service,
+        traffic: t.traffic, soonMins: t.soonMins,
+        label: t.service.uid || trackLabel(country, route.service_id)};
+    }).filter(Boolean);
+    const obj = {hub: hub, lines: lines.filter(Boolean),
+      trains: trains, graphCache: {}, complete: !!complete};
+    obj.graph = stationGraphForTierOn(obj, LOD_DEFAULT_TIER).graph;
+    stationLinesByStation.delete(myKey);
+    stationLinesByStation.set(myKey,
+      {lines: obj, signature: signature,
+       bucket: stationLinesBucket(), complete: !!complete});
+    while (stationLinesByStation.size > 6) {
+      stationLinesByStation.delete(
+        stationLinesByStation.keys().next().value);
+    }
+    if (hub.name === key) {
+      for (const route of routeByKey.values()) {
+        const hit = (route.stations || []).find(s =>
+          s.code === key && s.name && s.name !== key);
+        if (hit) { hub.name = hit.name; break; }
+      }
+      if (hub.name !== key && selectedHere()) {
+        trackSelected.name = hub.name;
+        if (stationBoardState
+            && stationBoardState.key === key) {
+          stationBoardState.titleName = hub.name;
+        }
+        const searchInput = document.getElementById('trackSearchInput');
+        if (searchInput && document.activeElement !== searchInput) {
+          searchInput.value = hub.name;
+          syncTrackSearchClear();
+        }
+        renderStationHeading();
+        updateHash();
+      }
+    }
+    if (selectedHere()) {
+      stationLines = obj;
+      stationLinesKey = myKey;
+      if (complete) stationLinesSignature = signature;
+      if (!renderQueued) {
+        renderQueued = true;
+        requestAnimationFrame(() => {
+          renderQueued = false;
+          // Render the LATEST partial, not this chunk's snapshot:
+          // identity-checking dropped every progressive frame
+          // when chunks landed faster than rAF fired.
+          if (selectedHere() && stationLines
+              && stationLines.hub.key === key) {
+            renderTrackView(null, false, []);
+          }
+        });
+      }
+    }
+    return obj;
+  };
+  const updateStatus = () => {
+    if (prefetch || !selectedHere()) return;
+    if (wave1Done >= wave1Total) { setDiagramStatus(''); return; }
+    // Plain wording first; a count only once it is genuinely
+    // taking a while (>2s), so fast draws never flash numbers.
+    setDiagramStatus(Date.now() - startedAt > 2000
+      ? 'Drawing routes… ' + wave1Done + ' of ' + wave1Total
+      : 'Drawing the routes…');
+  };
+  // First frame from whatever is already on hand.
+  if (routeByKey.size) applyPartial(false);
+  updateStatus();
+  const statusTimer = setInterval(updateStatus, 500);
+  const fetchWave = async wave => {
+    const missing = wantedList.filter(w => w.wave === wave
+      && !routeByKey.has(serviceKey(w.serviceId)));
+    const chunks = [];
+    for (let i = 0; i < missing.length; i += 3) {
+      chunks.push(missing.slice(i, i + 3));
+    }
+    let next = 0;
+    const worker = async () => {
+      while (next < chunks.length) {
+        if (!prefetch && seq !== stationLinesSeq) return;
+        const chunk = chunks[next++];
+        try {
+          const routes = await fetchStationRouteChunk(
+            country, chunk.map(w => w.serviceId), atParam);
+          chunk.forEach(w => {
+            const route = routes[w.serviceId]
+              || Object.values(routes).find(r => r
+                && serviceKey(r.service_id) === serviceKey(w.serviceId));
+            if (route && route.stations) {
+              routeByKey.set(serviceKey(w.serviceId), route);
+              if (w.wave === 1) wave1Done++;
+            } else if (w.wave === 1) {
+              wave1Done++;  // failed train just doesn't draw
+            }
+          });
+        } catch (e) {
+          if (wave === 1) wave1Done += chunk.length;
+        }
+        applyPartial(false);
+        updateStatus();
+      }
+    };
+    await Promise.all([worker(), worker()]);
+  };
+  try {
+    await fetchWave(1);
+    if (!prefetch && seq !== stationLinesSeq) return;
+    updateStatus();
+    // Wave 2 behind: zoom-in superset, silent. If the user zooms
+    // in first, the tier graph simply has fewer trains until it
+    // lands and redraws.
+    await fetchWave(2);
+  } finally {
+    clearInterval(statusTimer);
+  }
+  if (!prefetch && seq !== stationLinesSeq) return;
+  applyPartial(true);
+  if (selectedHere()) setDiagramStatus('');
+}
+// Hover/touch/idle prefetch of a station's whole graph: boards
+// first (the click needs them anyway), then the wave-1 routes
+// into the retained graph, so the click lands already drawn.
+// Fails silently, never renders, never changes the selection.
+function prefetchStationGraph(country, key, name, idle) {
+  if (!country || !key || replay) return;
+  queuePrefetch('stationgraph:' + country + ':' + key, async () => {
+    const [deps, arrs] = await Promise.all([
+      fetchBoard(country, key, 'departure', 30).catch(() => null),
+      fetchBoard(country, key, 'arrival', 30).catch(() => null)]);
+    if (deps || arrs) {
+      await computeStationLines(country, key, name || key, deps, arrs,
+        {prefetch: true});
+    }
+  }, idle);
 }
 // ------------------------------------------------- other-train model
 // James's model for other trains, shared by the line view and the
@@ -4997,6 +5313,26 @@ function trainBearingDeg(route, progress) {
   if (dx === 0 && dy === 0) return 0;
   return Math.atan2(dy, dx) * 180 / Math.PI;
 }
+// Faded dot = already passed, full white/blue = upcoming:
+// say so on the dot itself (hover/tap), with the time.
+function stationDotPassed(s) {
+  const ts = s.expected_ts != null ? s.expected_ts : s.scheduled_ts;
+  if (ts != null) return ts * 1000 < replayClockMs() - 60000;
+  return !!s.passed;
+}
+function stationDotTitle(s) {
+  const when = expectedTime(s) || s.scheduled || '';
+  return s.name + ' — ' + (stationDotPassed(s)
+    ? 'already passed' : 'upcoming stop')
+    + (when ? ' · ' + when : '');
+}
+function stationDotPopup(s) {
+  return '<strong>' + s.name + '</strong><br>'
+    + (stationDotPassed(s) ? 'Already passed' : 'Upcoming stop')
+    + '<br>Scheduled ' + s.scheduled
+    + ' · Expected ' + expectedTime(s)
+    + (s.platform ? '<br>Platform ' + s.platform : '');
+}
 function mapStationIcon(station, isSel, isHub, small) {
   const cls = 'map-station-marker station-marker station-hollow'
     + (small ? ' map-station-small' : '')
@@ -5136,7 +5472,37 @@ function classifyFetched(main, tier) {
     serviceId: c.route.service_id}));
   const sameRoute = ranked.filter(c => c.cls.kind === 'same');
   const rest = ranked.filter(c => c.cls.kind !== 'same');
-  const fetched = sameRoute.concat(rest.slice(0, cfg.others));
+  // Long route: select the LOD cap spread along the route
+  // (round-robin by route quarter, relevance within quarter),
+  // not clustered around the tracked train — corridor trains
+  // further down the route stay represented at default zoom.
+  const mainN = (main.stations || []).length;
+  let restSelected;
+  if (mainN >= 10 && rest.length > cfg.others) {
+    const quarterOf = c => {
+      const shared = c.cls.shared || [];
+      const pos = shared.length
+        ? shared.reduce((s, x) => s + x.mainIdx, 0) / shared.length
+        : 0;
+      return Math.min(3, Math.floor(pos / Math.max(1, mainN - 1) * 4));
+    };
+    const buckets = [[], [], [], []];
+    rest.forEach(c => buckets[quarterOf(c)].push(c));
+    restSelected = [];
+    let added = true;
+    while (restSelected.length < cfg.others && added) {
+      added = false;
+      for (const bucket of buckets) {
+        if (bucket.length && restSelected.length < cfg.others) {
+          restSelected.push(bucket.shift());
+          added = true;
+        }
+      }
+    }
+  } else {
+    restSelected = rest.slice(0, cfg.others);
+  }
+  const fetched = sameRoute.concat(restSelected);
   // Empty branches are clutter (James, 3876 line view: branch
   // lines + station-name piles with no train on them). A branch
   // is only drawn when its train is actually ON the diverging
@@ -5152,24 +5518,37 @@ function classifyFetched(main, tier) {
   fetched.forEach(c => {
     const idx = posIndexAt(c.route, clock);
     c.trainIdx = idx;
-    c.onBranch = c.cls.kind === 'partial' && idx != null
-      && c.runs.some(run => {
-        const lo = Math.min(run.from, run.fork.otherIdx);
-        const hi = Math.max(run.to, run.fork.otherIdx);
-        return idx >= lo && idx <= hi;
-      });
-    c.drawBranch = c.cls.kind === 'partial' && c.runs.length > 0
-      && (c.onBranch || tierNum >= 3)
+    // A run is occupied only while the train is on the diverging
+    // stretch itself — between the fork and the run's far end,
+    // not merely AT the fork station, and not on the run at the
+    // other end of its route. Drawing every run of a train that
+    // happened to be on one of them left empty stubs
+    // (Buttrio-Manzano, Sagrado-Ronchi, Gorizia-NOVA Gorica on
+    // 3876's line) with no triangle on them.
+    const runOccupied = run => {
+      if (idx == null) return false;
+      return run.dir === 'after'
+        ? idx > run.fork.otherIdx && idx <= run.to
+        : idx >= run.from && idx < run.fork.otherIdx;
+    };
+    c.onBranch = c.cls.kind === 'partial' && c.runs.some(runOccupied);
+    c.drawRuns = tierNum >= 3 ? c.runs : c.runs.filter(runOccupied);
+    c.drawBranch = c.cls.kind === 'partial' && c.drawRuns.length > 0
       && branchCount < cfg.branches;
     if (c.drawBranch) {
       c.color = BRANCH_COLORS[branchCount % BRANCH_COLORS.length];
       branchCount++;
     }
+    // Every same-route AND partial corridor train gets a
+    // selectable triangle (on the main line while on the shared
+    // stretch, on its branch while diverging) — a branch-cap
+    // overflow must not make a corridor train invisible.
     c.drawDot = c.cls.kind === 'same'
       || (c.cls.kind === 'partial'
-        && (c.drawBranch || !c.runs.length || !c.onBranch));
+        && (tierNum >= LOD_DEFAULT_TIER || c.drawBranch || !c.onBranch));
   });
-  fetched.totalOthers = ranked.length;
+  fetched.totalOthers = Math.max(ranked.length,
+    (typeof nearbyTotalOthers === 'number' ? nearbyTotalOthers : 0));
   fetched.shownOthers = fetched.filter(c => c.drawDot || c.drawBranch).length;
   return fetched;
 }
@@ -5316,17 +5695,25 @@ function setDiagramLegend(stationMode) {
   const yours = document.getElementById('legendYourTrain');
   const other = document.getElementById('legendOtherTrain');
   if (!r1 || !r2 || !yours || !other) return;
+  const passed = document.getElementById('legendStopPassed');
+  const upcomingText = document.getElementById('legendStopUpcomingText');
   if (stationMode) {
     // Edge shading is traffic: darkest = busiest segment.
     r1.textContent = 'busiest route';
     r2.textContent = 'quieter route';
     yours.style.display = 'none';
     other.textContent = 'train';
+    if (passed) passed.style.display = 'none';
+    if (upcomingText) upcomingText.textContent = 'station';
   } else {
     r1.textContent = 'tracked route';
     r2.textContent = 'other route';
     yours.style.display = '';
     other.textContent = 'other train';
+    // Faded dot = the train has already passed that stop;
+    // full white/blue = still to come (James asked, 6 Dec 2026).
+    if (passed) passed.style.display = '';
+    if (upcomingText) upcomingText.textContent = 'upcoming stop';
   }
 }
 function renderTrackView(r, fit, others) {
@@ -5365,7 +5752,7 @@ function renderStationLines(fit) {
 // The tracked train stays at its true position, prominent on
 // top; the others ring around it. Returns {positions, spread}
 // where positions are the display lat/lon per train, same order.
-function spreadTrainPositions(trains) {
+function spreadTrainPositions(trains, radiusDeg) {
   const valid = trains.map(t => t.position
     && validLatLon([t.position.lat, t.position.lon]));
   const parent = trains.map((t, i) => i);
@@ -5394,9 +5781,10 @@ function spreadTrainPositions(trains) {
     ring.forEach((trainIdx, k) => {
       const angle = (2 * Math.PI * k) / ring.length
         + (centre != null ? Math.PI / 4 : 0);
+      const r = radiusDeg || 0.0022;
       positions[trainIdx] = [
-        trains[trainIdx].position.lat + 0.0022 * Math.sin(angle),
-        trains[trainIdx].position.lon + 0.0022 * Math.cos(angle)];
+        trains[trainIdx].position.lat + r * Math.sin(angle),
+        trains[trainIdx].position.lon + r * Math.cos(angle)];
     });
   });
   return {positions: positions, spread: spread};
@@ -5455,7 +5843,16 @@ function ensureTrackMap() {
   // intended bounds; buttons still step a whole level.
   trackMap = L.map('trackMap',
     {center: [48, 10], zoom: 5, scrollWheelZoom: false,
-     zoomSnap: 0.25, zoomDelta: 1});
+     zoomSnap: 0.25, zoomDelta: 1,
+     // Canvas for route polylines: dozens of SVG paths rebuilt on
+     // every progressive graph chunk / refresh tick thrash phone
+     // layout; markers are divIcons either way. Feature-detected
+     // so a canvas-less environment falls back to SVG cleanly.
+     preferCanvas: (() => {
+       try {
+         return !!document.createElement('canvas').getContext('2d');
+       } catch (e) { return false; }
+     })()});
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
     maxZoom: 18,
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
@@ -5505,8 +5902,190 @@ function ensureTrackMap() {
       suppressMarkerClickUntil = Date.now() + 400;
     }
     gestureStart = null;
+    scheduleOtherStationDots();
   });
   return trackMap;
+}
+// Other-station dots: important stations near the route, by
+// traffic tier, whether or not the route connects to them
+// (Ancona from a Venezia->Reggio train — James, 6 Dec 2026).
+// Dataset is seeded/cached coords shipped once (~6KB gzipped,
+// session-cached); filtering is client-side by viewport + zoom
+// (zoomed out: tier-1 majors only; zoom in: progressively
+// more), capped per viewport, no refetch on pan/zoom. The
+// Other-stations toggle controls them; tracked stops are
+// separate and always shown. Clicking a dot opens that
+// station (board code resolved via station search when the
+// dot only has a name).
+let stationDotsData = null;
+let stationDotsPromise = null;
+let otherStationLayer = null;
+let otherDotsTimer = null;
+function loadStationDots() {
+  if (stationDotsData) return Promise.resolve(stationDotsData);
+  if (stationDotsPromise) return stationDotsPromise;
+  try {
+    const cached = sessionStorage.getItem('stationDotsV1');
+    if (cached) {
+      stationDotsData = JSON.parse(cached);
+      return Promise.resolve(stationDotsData);
+    }
+  } catch (e) { /* ignore */ }
+  stationDotsPromise = api('/api/station-dots', 15000)
+    .then(r => {
+      stationDotsData = r.stations || [];
+      try {
+        sessionStorage.setItem('stationDotsV1',
+          JSON.stringify(stationDotsData));
+      } catch (e) { /* ignore */ }
+      return stationDotsData;
+    })
+    .catch(() => { stationDotsData = []; return stationDotsData; });
+  return stationDotsPromise;
+}
+function stationDotTierForZoom(zoom) {
+  if (zoom <= 6) return 1;
+  if (zoom <= 8) return 2;
+  return 3;
+}
+async function resolveStationDot(dot) {
+  if (dot.code || dot.country === 'be') {
+    return {name: dot.name, code: dot.code || '', country: dot.country};
+  }
+  const path = dot.country === 'uk'
+    ? '/api/stations?q=' + encodeURIComponent(dot.name)
+    : '/api/europe/stations?country=' + dot.country
+      + '&q=' + encodeURIComponent(dot.name);
+  const r = await api(path, 8000);
+  const norm = s => (s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  const list = (r.stations || []).map(s => ({
+    name: s.stationName, code: s.stationId || s.crsCode || ''}));
+  const hit = list.find(s => norm(s.name) === norm(dot.name))
+    || list[0];
+  return hit
+    ? {name: hit.name, code: hit.code, country: dot.country}
+    : {name: dot.name, code: '', country: dot.country};
+}
+function openStationDot(dot) {
+  resolveStationDot(dot).then(st => {
+    noteSuccessfulSelection();
+    showStationDetails(dot.country, st);
+  }).catch(() => showStationDetails(dot.country,
+    {name: dot.name, code: dot.code || ''}));
+}
+function renderOtherStationDots() {
+  if (!trackMap || typeof L === 'undefined') return;
+  if (!otherStationLayer) {
+    otherStationLayer = L.layerGroup().addTo(trackMap);
+  }
+  otherStationLayer.clearLayers();
+  if (!showStations || trackView !== 'map') return;
+  if (!stationDotsData) {
+    loadStationDots().then(() => renderOtherStationDots());
+    return;
+  }
+  let bounds;
+  try { bounds = trackMap.getBounds(); } catch (e) { return; }
+  const zoom = trackMap.getZoom();
+  const maxTier = stationDotTierForZoom(zoom);
+  // Exclude stations already drawn (tracked stops / graph nodes).
+  const drawn = [];
+  if (trackMode === 'station' && stationLines && stationLines.graph) {
+    stationLines.graph.nodes.forEach(n => {
+      if (n.lat != null) drawn.push([n.lat, n.lon]);
+    });
+  } else if (trackData && trackData.tracked) {
+    (trackData.tracked.stations || []).forEach(s => {
+      if (s.lat != null) drawn.push([s.lat, s.lon]);
+    });
+  }
+  const centre = bounds.getCenter();
+  const visible = stationDotsData
+    .filter(d => d.tier <= maxTier
+      && bounds.contains(L.latLng(d.lat, d.lon))
+      && !drawn.some(p => Math.abs(p[0] - d.lat) < 0.003
+        && Math.abs(p[1] - d.lon) < 0.004))
+    .sort((a, b) => (a.tier - b.tier)
+      || (Math.hypot(a.lat - centre.lat, a.lon - centre.lng)
+        - Math.hypot(b.lat - centre.lat, b.lon - centre.lng)))
+    .slice(0, 60);
+  visible.forEach(d => {
+    const size = d.tier === 1 ? 10 : 8;
+    const marker = L.marker([d.lat, d.lon], {
+      icon: L.divIcon({className: 'other-station-icon',
+        html: '<span class="other-station-dot'
+          + (d.tier === 1 ? ' other-station-dot-tier1' : '')
+          + '" data-marker="other-station" data-name="'
+          + d.name.replace(/"/g, '') + '" data-tier="' + d.tier
+          + '" style="width:' + size + 'px;height:' + size + 'px"></span>',
+        iconSize: [size, size], iconAnchor: [size / 2, size / 2]}),
+      zIndexOffset: 50})
+      .bindTooltip(d.name + (zoom >= 8 && d.tier === 1
+          ? '' : ''),
+        zoom >= 8 && d.tier === 1
+          ? {permanent: true, direction: 'top',
+             className: 'lod-label lod-station-label',
+             interactive: false}
+          : {})
+      .on('click', guardedMarkerClick(() => openStationDot(d)))
+      .addTo(otherStationLayer);
+    marker.on('mouseover', () => {
+      resolveStationDot(d).then(st => prefetchStationGraph(
+        d.country, stationKeyFor(d.country, st), st.name, false))
+        .catch(() => {});
+    });
+  });
+}
+function scheduleOtherStationDots() {
+  clearTimeout(otherDotsTimer);
+  otherDotsTimer = setTimeout(renderOtherStationDots, 120);
+}
+// A long straight segment between sparse stops (Firenze->Roma
+// on a Frecciarossa stopping pattern) reads as a chord cutting
+// across country — James: "It shouldn't be straight. It should
+// be connecting to other hubs." Route long segments via
+// intermediate hub stations from the dots dataset that lie on
+// the corridor (projection between the endpoints, close to the
+// line), so the line follows the railway through its hubs. If
+// no hub lies on the corridor, the segment is approximate:
+// callers draw it faded/dashed rather than as a confident chord.
+function corridorHubPoints(p, q) {
+  if (!stationDotsData) return [];
+  const dLat = q[0] - p[0], dLon = q[1] - p[1];
+  const len2 = dLat * dLat + dLon * dLon;
+  if (len2 < 0.64) return [];  // < ~0.8deg: short enough as-is
+  return stationDotsData
+    .filter(d => d.tier <= 2)
+    .map(d => {
+      const t = ((d.lat - p[0]) * dLat + (d.lon - p[1]) * dLon) / len2;
+      const projLat = p[0] + t * dLat, projLon = p[1] + t * dLon;
+      const dist = Math.hypot(d.lat - projLat, d.lon - projLon);
+      return {t: t, dist: dist, pt: [d.lat, d.lon]};
+    })
+    .filter(x => x.t > 0.12 && x.t < 0.88
+      && x.dist < Math.max(0.28, 0.18 * Math.sqrt(len2)))
+    .sort((a, b) => a.t - b.t)
+    .filter((x, i, arr) => !i || x.t - arr[i - 1].t > 0.08)
+    .slice(0, 5)
+    .map(x => x.pt);
+}
+function expandCorridor(pts) {
+  // Returns {pts, approximate}: pts with hub points inserted on
+  // long segments; approximate when a long segment had no hub.
+  const out = [];
+  let approximate = false;
+  (pts || []).forEach((p, i) => {
+    if (i > 0) {
+      const q = pts[i - 1];
+      const hubs = corridorHubPoints(q, p);
+      if (hubs.length) out.push(...hubs);
+      else if (Math.hypot(p[0] - q[0], p[1] - q[1]) > 1.2) {
+        approximate = true;
+      }
+    }
+    out.push(p);
+  });
+  return {pts: out, approximate: approximate};
 }
 function renderTrackMap(r, fit, others) {
   const fb = document.getElementById('trackFallback');
@@ -5527,10 +6106,13 @@ function renderTrackMap(r, fit, others) {
   const tier = currentLodTier();
   const fetched = classifyFetched(r, tier);
   const forkMainIdxs = new Set(fetched.filter(c => c.drawBranch)
-    .flatMap(c => c.runs.map(run => run.fork.mainIdx)));
+    .flatMap(c => (c.drawRuns || c.runs).map(run => run.fork.mainIdx)));
   // The tracked route: one dark blue line, start to end, slightly
   // thicker where the train has already travelled.
-  L.polyline(poly, {color: '#0b2a6b', weight: 4}).addTo(trackLayerGroup);
+  const mainLine = expandCorridor(poly);
+  L.polyline(mainLine.pts, {color: '#0b2a6b', weight: 4,
+    ...(mainLine.approximate ? {dashArray: '6 6', opacity: 0.75} : {})})
+    .addTo(trackLayerGroup);
   const prog = (displayPosition(r) || {}).progress || 0;
   const travelled = travelledPolyline(poly, prog);
   if (travelled.length > 1) L.polyline(travelled, {color: '#0b2a6b', weight: 6}).addTo(trackLayerGroup);
@@ -5540,15 +6122,25 @@ function renderTrackMap(r, fit, others) {
   // the main line); no-share trains get no line at all.
   const selStation = trackSelected && trackSelected.kind === 'station' ? trackSelected : null;
   fetched.filter(c => c.drawBranch).forEach(c => {
-    c.runs.forEach(run => {
+    (c.drawRuns || c.runs).forEach(run => {
       const forkStation = r.stations[run.fork.mainIdx];
       const runStations = c.route.stations.slice(run.from, run.to + 1);
-      const pts = (run.dir === 'after'
+      // Through the train's actual stops, then via corridor
+      // hubs on any long sparse segment — never one straight
+      // chord across country. No hub on the corridor = faded
+      // dashed approximate.
+      const rawPts = (run.dir === 'after'
         ? [[forkStation.lat, forkStation.lon]].concat(runStations.map(s => [s.lat, s.lon]))
         : runStations.map(s => [s.lat, s.lon]).concat([[forkStation.lat, forkStation.lon]]))
         .filter(validLatLon);
-      if (pts.length >= 2) {
-        L.polyline(pts, {color: c.color, weight: 3, opacity: 0.9}).addTo(trackLayerGroup);
+      const expanded = expandCorridor(rawPts);
+      if (expanded.pts.length >= 2) {
+        L.polyline(expanded.pts, {color: c.color, weight: 3,
+          opacity: expanded.approximate ? 0.55 : 0.9,
+          ...(expanded.approximate ? {dashArray: '5 6'} : {}),
+          className: 'branch-line'
+            + (expanded.approximate ? ' branch-line-approx' : '')})
+          .addTo(trackLayerGroup);
       }
       // Branch stations are detail: all at the default tier and
       // closer, run endpoints one tier out, none furthest out.
@@ -5560,7 +6152,8 @@ function renderTrackMap(r, fit, others) {
         const marker = L.marker([s.lat, s.lon],
           {icon: mapStationIcon(s, !!isSel, false, true),
            zIndexOffset: 100})
-          .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled + ' · Expected ' + expectedTime(s))
+          .bindPopup(stationDotPopup(s))
+          .bindTooltip(stationDotTitle(s))
           .on('click', guardedMarkerClick(() => showStationDetails(c.route.country, s)))
           .addTo(trackLayerGroup);
         trackMapStationMarkers.push({marker: marker,
@@ -5586,9 +6179,9 @@ function renderTrackMap(r, fit, others) {
     const marker = L.marker([s.lat, s.lon],
       {icon: mapStationIcon(s, !!isSel, false, ownStopSmall),
        zIndexOffset: 500})
-      .bindPopup('<strong>' + s.name + '</strong><br>Scheduled ' + s.scheduled
-        + ' · Expected ' + expectedTime(s) + (s.platform ? '<br>Platform ' + s.platform : '')
+      .bindPopup(stationDotPopup(s)
         + '<br>Click the station for departures &amp; arrivals')
+      .bindTooltip(stationDotTitle(s))
       .on('click', guardedMarkerClick(() => showStationDetails(r.country, s)))
       .addTo(trackLayerGroup);
     if (tier >= 4 && (i === 0 || i === r.stations.length - 1
@@ -5630,8 +6223,15 @@ function renderTrackMap(r, fit, others) {
     }
     return p;
   });
+  const mapSpanLat = (() => {
+    try {
+      const b = trackMap.getBounds();
+      return b.getNorth() - b.getSouth();
+    } catch (e) { return 0.1; }
+  })();
   const spread = spreadTrainPositions(displayPos.map((p, i) =>
-    ({position: p || {lat: 0, lon: 0}, isTracked: trains[i].isTracked})));
+    ({position: p || {lat: 0, lon: 0}, isTracked: trains[i].isTracked})),
+    Math.max(0.0022, mapSpanLat / 50));
   document.getElementById('trackSpreadNote').style.display = spread.spread ? 'block' : 'none';
   trains.forEach((t, i) => {
     const pos = displayPos[i];
@@ -5700,6 +6300,7 @@ function renderTrackMap(r, fit, others) {
   // A map created in the same tick its container became visible may
   // have measured a zero size: recalculate now so tiles load.
   if (fresh) trackMap.invalidateSize();
+  renderOtherStationDots();
 }
 // Station graph on the map: the same merged network as the line
 // view, drawn geographically — each shared segment is ONE
@@ -5724,50 +6325,120 @@ function renderStationLinesMap(fit) {
   const tier = currentLodTier();
   const tierGraph = stationGraphForTier(tier);
   const graph = tierGraph.graph;
-  const allPts = [];
+  // Fit FIRST, hub-centred and bounded, so edges can be clipped/
+  // faded at the actual viewport edge below. A far terminus
+  // (Venezia -> Roma) must never dictate zoom or squeeze the hub
+  // to the edge with half the map empty sea (James, 6 Dec 2026):
+  // bounds are symmetric around the hub, sized by stations
+  // within two hops, capped at ~0.55deg lat / 0.9deg lon. Far
+  // legs run off-map faded; zooming out reveals them.
+  const hubNode = graph.nodeById.get(graph.hubId);
+  const hubPt = hubNode && validLatLon([hubNode.lat, hubNode.lon])
+    ? [hubNode.lat, hubNode.lon] : null;
+  if (hubPt) mapZoomFocus = hubPt;
+  if (fitting && hubPt) {
+    let fitPts = graph.nodes
+      .filter(n => n.dist <= 2 && validLatLon([n.lat, n.lon]))
+      .map(n => [n.lat, n.lon]);
+    if (fitPts.length < 2) fitPts = [hubPt];
+    fitMapBounds(fitPts, hubPt, {lat: 0.45, lon: 0.75});
+    trackRouteKey = routeKey;
+    if (mapFitPendingKey === routeKey) mapFitPendingKey = null;
+  }
+  let viewBounds = null;
+  try { viewBounds = trackMap.getBounds(); } catch (e) { /* viewless */ }
+  const inView = p => !viewBounds
+    || viewBounds.pad(0.05).contains(L.latLng(p[0], p[1]));
+  // Clip a segment to the viewport (Liang-Barsky in lat/lon).
+  const clipSegment = (p, q) => {
+    if (!viewBounds) return [p, q];
+    const b = viewBounds.pad(0.05);
+    let t0 = 0, t1 = 1;
+    const dLat = q[0] - p[0], dLon = q[1] - p[1];
+    const clip = (pk, qk) => {
+      if (Math.abs(pk) < 1e-12) return qk >= 0;
+      const r = qk / pk;
+      if (pk < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+      else { if (r < t0) return false; if (r < t1) t1 = r; }
+      return true;
+    };
+    if (!clip(-dLat, p[0] - b.getSouth())
+        || !clip(dLat, b.getNorth() - p[0])
+        || !clip(-dLon, p[1] - b.getWest())
+        || !clip(dLon, b.getEast() - p[1])) return null;
+    return [[p[0] + t0 * dLat, p[1] + t0 * dLon],
+            [p[0] + t1 * dLat, p[1] + t1 * dLon]];
+  };
   graph.edges.forEach(e => {
     const a = graph.nodeById.get(e.a);
     const b = graph.nodeById.get(e.b);
-    const pts = [[a.lat, a.lon]]
+    // Through every intermediate stop of the trains using this
+    // segment (e.via), never a sparse-stop chord skipping them.
+    const pts = expandCorridor([[a.lat, a.lon]]
       .concat((e.via || []).map(s => [s.lat, s.lon]))
       .concat([[b.lat, b.lon]])
-      .filter(p => p[0] != null && p[1] != null);
+      .filter(p => p[0] != null && p[1] != null)).pts;
     if (pts.length < 2) return;
-    L.polyline(pts, {color: e.color,
-      weight: e.width * (tier < 2 && e.count <= 1 ? 0.6 : 1),
+    const far = pts.some(p => !inView(p));
+    e.far = far;
+    const weight = e.width * (tier < 2 && e.count <= 1 ? 0.6 : 1);
+    if (far) {
+      // Direction continuing off-map: faded dashed underlay.
+      L.polyline(pts, {color: e.color, weight: weight,
+        opacity: 0.3, dashArray: '4 6',
+        className: 'station-graph-edge station-graph-edge-far'})
+        .addTo(trackLayerGroup);
+    }
+    const clipped = [];
+    for (let i = 1; i < pts.length; i++) {
+      const seg = clipSegment(pts[i - 1], pts[i]);
+      if (!seg) continue;
+      if (!clipped.length
+          || Math.abs(clipped[clipped.length - 1][0] - seg[0][0]) > 1e-9
+          || Math.abs(clipped[clipped.length - 1][1] - seg[0][1]) > 1e-9) {
+        clipped.push(seg[0]);
+      }
+      clipped.push(seg[1]);
+    }
+    if (clipped.length < 2) return;
+    L.polyline(clipped, {color: e.color, weight: weight,
       opacity: tier < 2 && e.count <= 1 ? 0.55 : 0.95,
       className: 'station-graph-edge'})
       .bindTooltip(a.name + ' — ' + b.name + ' · ' + e.count
         + (e.count === 1 ? ' train' : ' trains'))
       .addTo(trackLayerGroup);
-    allPts.push(...pts);
   });
   graph.nodes.forEach(n => {
     if (n.lat == null || n.lon == null) return;
     if (!showStations && !n.isHub) return;
-    if (showStations && !graphNodeLodVisible(n, tier)) return;
+    if (showStations && !n.isHub && !graphNodeLodVisible(n, tier)) return;
     const marker = L.marker([n.lat, n.lon],
       {icon: mapStationIcon(n, false, n.isHub, !n.isHub),
-       zIndexOffset: n.isHub ? 500 : 100})
+       zIndexOffset: n.isHub ? 600 : 100})
       .bindPopup('<strong>' + n.name + '</strong>'
         + (n.isHub ? '<br>Routes in and out' : ''))
       .on('click', guardedMarkerClick(() => showStationDetails(hub.country, n)))
       .addTo(trackLayerGroup);
-    if (tier >= 4 || (tier >= 3 && (n.isHub || n.endpoint
+    if (n.isHub || tier >= 4 || (tier >= 3 && (n.endpoint
         || n.degree !== 2))) {
       marker.bindTooltip(n.name, {permanent: true, direction: 'top',
-        className: 'lod-label lod-station-label', interactive: false});
+        className: 'lod-label lod-station-label'
+          + (n.isHub ? ' lod-hub-label' : ''), interactive: false});
     }
     trackMapStationMarkers.push({marker: marker, expectedTs: null,
       isSel: false, isHub: n.isHub, small: !n.isHub,
       passedShown: false});
-    allPts.push([n.lat, n.lon]);
   });
   if (showOthers) {
     const trains = tierGraph.trains;
     const displayPos = trains.map(t => displayPosition(t.route));
+    // Spread hub-clustered trains by a radius visible at this
+    // zoom (~1/50 of the viewport height), not a fixed 200m.
+    const spanLat = viewBounds
+      ? viewBounds.getNorth() - viewBounds.getSouth() : 0.1;
     const spread = spreadTrainPositions(displayPos.map(
-      p => ({position: p || {lat: 0, lon: 0}})));
+      p => ({position: p || {lat: 0, lon: 0}})),
+      Math.max(0.0022, spanLat / 50));
     document.getElementById('trackSpreadNote').style.display =
       spread.spread ? 'block' : 'none';
     trains.forEach((t, i) => {
@@ -5797,35 +6468,8 @@ function renderStationLinesMap(fit) {
   } else {
     clearLodHint();
   }
-  // Zoom subject: the hub.
-  const hubNode = graph.nodeById.get(graph.hubId);
-  const hubPt = hubNode && validLatLon([hubNode.lat, hubNode.lon])
-    ? [hubNode.lat, hubNode.lon] : null;
-  if (hubPt) mapZoomFocus = hubPt;
-  if (fitting) {
-    // Centre on the HUB, not the whole network: fitting every
-    // representative route (Venezia -> Paris/München/Roma) left
-    // the map over northern France with Venezia at the edge,
-    // and one bad coordinate zoomed Zürich out to the world.
-    // Fit hub + stations within two graph hops, span capped
-    // around the hub (pruning compresses Milano->Paris to two
-    // hops, which fitted Barcelona->southern Italy); fall back
-    // to all valid points, still capped. Invalid/(0,0) points
-    // never reach bounds.
-    let fitPts = graph.nodes
-      .filter(n => n.dist <= 2 && validLatLon([n.lat, n.lon]))
-      .map(n => [n.lat, n.lon]);
-    if (fitPts.length < 2) fitPts = allPts.filter(validLatLon);
-    if (fitPts.length) {
-      // Cap ~100km around the hub: Milano keeps Torino/Lugano,
-      // Paris keeps Rouen/Chartres; Venezia/Reims/Lyon run
-      // off-screen until zoom out.
-      fitMapBounds(fitPts, hubPt, {lat: 0.9, lon: 1.6});
-      trackRouteKey = routeKey;
-      if (mapFitPendingKey === routeKey) mapFitPendingKey = null;
-    }
-  }
   if (fresh) trackMap.invalidateSize();
+  renderOtherStationDots();
 }
 // ------------------------------------------------------------- line view
 // One straight main line with branches forking where other
@@ -5890,7 +6534,7 @@ function renderLineView(r, others) {
   const fetched = classifyFetched(r, tier);
   const branches = fetched.filter(c => c.drawBranch);
   const forkMainIdxs = new Set(branches.flatMap(c =>
-    c.runs.map(run => run.fork.mainIdx)));
+    (c.drawRuns || c.runs).map(run => run.fork.mainIdx)));
   const selStationEarly = trackSelected && trackSelected.kind === 'station'
     ? trackSelected : null;
   const mainStationVisible = (s, i) => stationLodVisible(i, n, tier,
@@ -5912,7 +6556,7 @@ function renderLineView(r, others) {
   // does the diagram widen and scroll, still unclipped.
   const segmentSide = (c, run) =>
     ((run.dir === 'after') === (c.dirSign > 0)) ? 'right' : 'left';
-  const branchNeeds = bs => branches.flatMap(c => c.runs.map(run => ({
+  const branchNeeds = bs => branches.flatMap(c => (c.drawRuns || c.runs).map(run => ({
     forkIdx: run.fork.mainIdx, side: segmentSide(c, run),
     need: DX + Math.max(0, run.to - run.from) * bs})));
   const spacing0 = n > 1
@@ -6000,7 +6644,7 @@ function renderLineView(r, others) {
   // the fork from the approach side. The layout search above
   // has already made room, so nothing is shifted back.
   branches.forEach(c => {
-    c.segments = c.runs.map(run => {
+    c.segments = (c.drawRuns || c.runs).map(run => {
       const forkX = mainX(run.fork.mainIdx);
       const k = run.to - run.from + 1;
       const xs = [];
@@ -6418,7 +7062,7 @@ function renderLineView(r, others) {
     const centroid = idx.reduce((sum, i) => sum + trains[i].initial.x, 0)
       / idx.length;
     let targets = idx.map((trainIdx, k) =>
-      centroid + (k - (idx.length - 1) / 2) * 22);
+      centroid + (k - (idx.length - 1) / 2) * 26);
     let shift = 0;
     if (Math.min(...targets) < 13) shift = 13 - Math.min(...targets);
     if (Math.max(...targets) + shift > width - 13) {
@@ -6446,8 +7090,11 @@ function renderLineView(r, others) {
         : [p.labelDy, p.labelDy < 0 ? 6 : -18];
       // Sideways search wide enough for long labels (demo ids):
       // step outward until a clear slot is found.
+      // Labels stay near their triangle: a wide sideways search
+      // left "3886" floating at Trieste with its (spread,
+      // faded) triangle slots away and effectively invisible.
       const dxOptions = [0];
-      for (let d = 14; d <= 224; d += 14) dxOptions.push(-d, d);
+      for (let d = 14; d <= 56; d += 14) dxOptions.push(-d, d);
       let chosen = null;
       for (const dy of dyOptions) {
         for (const dx of dxOptions) {
@@ -7074,7 +7721,25 @@ function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
         ? 'Found departures — still drawing routes…'
         : 'Drawing the routes…');
     }
-    computeStationLines(country, key, titleName, deps, arrs);
+    if (deps && !arrs && stationBoardState.loadingArrs) {
+      // Arrivals still loading: computing now and again when they
+      // land doubles the route fan-out (different chunk sets
+      // queue behind each other upstream) and delays first draw.
+      // Boards are already on screen; give arrivals a beat, then
+      // compute once with both. A later render supersedes this.
+      clearTimeout(window._graphComputeTimer);
+      window._graphComputeTimer = setTimeout(() => {
+        if (stationBoardState && stationBoardState.key === key
+            && stationBoardState.country === country) {
+          computeStationLines(country, key,
+            stationBoardState.titleName || titleName,
+            stationBoardState.deps, stationBoardState.arrs);
+        }
+      }, 600);
+    } else {
+      clearTimeout(window._graphComputeTimer);
+      computeStationLines(country, key, titleName, deps, arrs);
+    }
   } else if (stillLoading) {
     setDiagramStatus('Looking for trains at ' + titleName + '…');
   }

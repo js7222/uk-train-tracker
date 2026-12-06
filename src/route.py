@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import math
 import re
+import threading
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, wait
@@ -126,6 +127,20 @@ NEARBY_ROUTE_MIN_REMAINING = 5.0
 ROUTE_CACHE_TTL_SECONDS = 60.0
 NEARBY_CACHE_TTL_SECONDS = 90.0
 _response_cache = TTLCache(max_entries=300)
+# Global cap on concurrent upstream route builds. The station
+# graph wants ~18 routes at once and nearby up to 10; firing all
+# of them at ViaggiaTreno from Render's single IP is what made
+# each build slow (and risks the rate limit). Six at a time,
+# coalesced by the cache above, is the measured sweet spot;
+# queued builds still land in priority order because callers
+# submit their most-wanted routes first.
+_ROUTE_BUILD_SEMAPHORE = threading.BoundedSemaphore(6)
+
+
+def _build_route_capped(country: str, service_id: str,
+                        at: int | None = None) -> dict:
+    with _ROUTE_BUILD_SEMAPHORE:
+        return build_route(country, service_id, at=at)
 
 
 def cached_route(country: str, service_id: str, at: int | None = None) -> dict:
@@ -136,7 +151,7 @@ def cached_route(country: str, service_id: str, at: int | None = None) -> dict:
            europe.canonical_service_key(country, service_id), at)
     return _response_cache.get_or_fetch(
         key, ROUTE_CACHE_TTL_SECONDS,
-        lambda: build_route(country, service_id, at=at))
+        lambda: _build_route_capped(country, service_id, at=at))
 
 
 def cached_nearby(country: str, service_id: str, at: int | None = None) -> dict:
@@ -149,6 +164,90 @@ def cached_nearby(country: str, service_id: str, at: int | None = None) -> dict:
     return _response_cache.get_or_fetch(
         key, NEARBY_CACHE_TTL_SECONDS,
         lambda: build_nearby(country, service_id, at=at))
+
+
+# ------------------------------------------------- station graph batch
+# Station view needs the routes of up to 18 board trains + 8
+# representative routes. Fetching them one HTTP request each and
+# waiting for ALL of them before drawing anything is why
+# "Drawing the routes…" sat there (James, 6 Dec 2026). The page
+# now asks for priority-ordered chunks of a few ids at a time
+# (default-tier trains first, zoom superset behind), draws each
+# chunk as it lands, and this endpoint fans the chunk out
+# server-side through the same SWR route cache (concurrency
+# capped above), returning SLIM routes: station points only, no
+# dense polyline, only the fields the graph + click hint read.
+# The assembled chunk payload is itself SWR-cached per
+# ids+anchor, so a revisit/refresh/hover-prefetch is instant and
+# refreshes behind the scenes. Replay anchors are part of the
+# key — a live graph can never be served for a replay moment.
+_SLIM_ROUTE_KEYS = (
+    "country", "service_id", "uid", "operator", "origin",
+    "destination", "scheduled", "expected", "delay_minutes",
+    "cancelled", "status", "generated_at", "as_of_ts",
+    "unmapped_stops", "position", "next_stop")
+_SLIM_STATION_KEYS = (
+    "name", "code", "country", "lat", "lon", "mapped",
+    "scheduled", "expected", "scheduled_ts", "expected_ts",
+    "platform", "cancelled", "passed", "is_next")
+
+
+def slim_route(route: dict) -> dict:
+    """Graph-sized route: calling points + position, geometry
+    simplified to the mapped station points themselves."""
+    out = {k: route.get(k) for k in _SLIM_ROUTE_KEYS}
+    stations = [{k: s.get(k) for k in _SLIM_STATION_KEYS}
+                for s in route.get("stations") or []]
+    out["stations"] = stations
+    out["polyline"] = [[s["lat"], s["lon"]] for s in stations
+                       if s.get("mapped") and s.get("lat") is not None
+                       and s.get("lon") is not None]
+    out["_slim"] = True
+    return out
+
+
+def _country_from_service_id(service_id: str, fallback: str) -> str:
+    for prefix, country in (("IT:", "it"), ("BE:", "be"),
+                            ("BE.", "be"), ("DE:", "de"),
+                            ("AT:", "at"), ("ES:", "es"),
+                            ("FR:", "fr"), ("CH:", "ch")):
+        if service_id.startswith(prefix):
+            return country
+    return fallback
+
+
+def cached_station_routes(country: str, service_ids: list[str],
+                          at: int | None = None) -> dict:
+    """Slim routes for a chunk of board trains, by requested id.
+
+    Individual failures are None (that train just doesn't draw);
+    the chunk as a whole only fails on bad input, handled by the
+    endpoint. Order of ``service_ids`` is priority order and part
+    of the cache key, matching how the page chunks its waves.
+    """
+    ids = list(dict.fromkeys(service_ids))[:24]
+    key = ("station-routes", country,
+           tuple(europe.canonical_service_key(
+               _country_from_service_id(sid, country), sid)
+               for sid in ids),
+           at)
+
+    def build() -> dict:
+        def one(sid: str):
+            try:
+                return slim_route(cached_route(
+                    _country_from_service_id(sid, country), sid, at=at))
+            except Exception:  # noqa: BLE001 — train just doesn't draw
+                return None
+
+        with ThreadPoolExecutor(max_workers=min(6, len(ids) or 1)) as pool:
+            routes = list(pool.map(one, ids))
+        return {"routes": dict(zip(ids, routes)),
+                "generated_at": datetime.now(
+                    TZ.get(country, ZoneInfo("UTC"))).isoformat()}
+
+    return _response_cache.get_or_fetch(
+        key, ROUTE_CACHE_TTL_SECONDS, build)
 
 
 def _norm_name(name: str) -> str:
@@ -1103,7 +1202,8 @@ def _endpoint_index(by_code: dict, by_name: dict, code, name) -> int | None:
 
 def _classify_other(tracked: dict, other: dict, hint_direction: str,
                     hint_score: float, anchor_ts: int,
-                    tracked_idx: float) -> dict:
+                    tracked_idx: float,
+                    route_wide: bool = False) -> dict:
     """Classify a routed candidate against the tracked route by
     SHARED STATIONS — not by its destination name. The old
     destination-name gate excluded exactly the trains James
@@ -1163,10 +1263,17 @@ def _classify_other(tracked: dict, other: dict, hint_direction: str,
                     main_pos = m0 + (m1 - m0) * frac
                     break
 
+    # Route-wide sampling (long routes): a Roma->Napoli corridor
+    # train is exactly what James wants further down the route,
+    # so distance from the tracked train barely penalises it;
+    # shared stops / same-route / active-now decide.
+    proximity_penalty = (min(12.0, abs(main_pos - tracked_idx) * 1.2)
+                         if route_wide else
+                         min(30.0, abs(main_pos - tracked_idx) * 6))
     score = (len(shared) * 24 + span * 8
              + (36 if same_route else 0)
              + (34 if active else -min(36.0, outside_minutes * 0.45))
-             - min(30.0, abs(main_pos - tracked_idx) * 6)
+             - proximity_penalty
              + hint_score * 0.2)
     if len(shared) == 1:
         score -= 20  # a local touching one station, or a branch join
@@ -1178,6 +1285,7 @@ def _classify_other(tracked: dict, other: dict, hint_direction: str,
         "shared_stations": len(shared),
         "active": active,
         "score": score,
+        "main_pos": main_pos,
     }
 
 
@@ -1276,6 +1384,45 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
             segment_idx = dep_indices[0]
         board_specs = [(idx, "departure") for idx in dep_indices]
         board_specs.append((segment_idx, "arrival"))
+        # Route-wide sampling for long routes (8419 Venezia ->
+        # Reggio Calabria: every other train was clustered at
+        # Venezia because boards were only sampled at the tracked
+        # train's current segment). Sample departure boards at
+        # ~1/4, 1/2, 3/4 along the route (major stops there),
+        # anchored at the same time (replay-safe), boards through
+        # the providers' SWR caches, total board fetches capped
+        # at 7. Partial corridor trains (Roma->Napoli,
+        # Firenze->Bologna) sharing >=2 stops are wanted, not
+        # only exact same-route trains. Short routes unchanged.
+        times = [t for t in (_ts(s.get("scheduled_ts"))
+                             for s in stations) if t is not None]
+        duration_h = ((max(times) - min(times)) / 3600.0
+                      if len(times) >= 2 else 0)
+        lats = [s["lat"] for s in stations if s.get("lat") is not None]
+        lons = [s["lon"] for s in stations if s.get("lon") is not None]
+        span_deg = max((max(lats) - min(lats)) if lats else 0,
+                       (max(lons) - min(lons)) if lons else 0)
+        route_wide = n >= 10 or duration_h >= 3 or span_deg >= 3
+        sample_indices: list[int] = []
+        if route_wide:
+            for frac in (0.25, 0.5, 0.75):
+                target = round(frac * (n - 1))
+                # Nearest boardable stop to the fraction point.
+                for cand_idx in sorted(
+                        range(n), key=lambda i: abs(i - target)):
+                    if cand_idx in dep_indices or cand_idx in sample_indices:
+                        continue
+                    if abs(cand_idx - segment_idx) <= 2:
+                        continue
+                    if stations[cand_idx].get("code") or (
+                            stations[cand_idx].get("country")
+                            or country) == "be":
+                        sample_indices.append(cand_idx)
+                        break
+            board_specs.extend((idx, "departure")
+                               for idx in sample_indices)
+        candidates_cap = (NEARBY_CANDIDATES_TO_ROUTE + 6 if route_wide
+                          else NEARBY_CANDIDATES_TO_ROUTE)
 
         # Boards in parallel, inside the budget: serial board +
         # serial route builds are what made a corridor take 24s.
@@ -1341,7 +1488,8 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                     delta = None if endpoint_idx is None \
                         else board_idx - endpoint_idx
                 board_ts = _hhmm_to_ts(svc.get("scheduled") or "", tz, anchor_dt)
-                hint = 10.0 - min(12.0, abs(board_idx - tracked_idx) * 3)
+                hint = 10.0 - (0 if board_idx in sample_indices else
+                               min(12.0, abs(board_idx - tracked_idx) * 3))
                 if board_ts is not None:
                     hint -= min(30.0, abs(board_ts - anchor_ts) / 360.0)
                 if delta is None:
@@ -1381,7 +1529,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
         def _take(direction: str, cap: int) -> None:
             taken = 0
             for cand in ranked:
-                if taken >= cap or len(pool) >= NEARBY_CANDIDATES_TO_ROUTE:
+                if taken >= cap or len(pool) >= candidates_cap:
                     return
                 if cand["hint_direction"] != direction \
                         or cand["key"] in pool_keys:
@@ -1390,6 +1538,21 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                 pool_keys.add(cand["key"])
                 taken += 1
 
+        # Route-wide: reserve routing slots for the best
+        # candidates from each sampled board first, so corridor
+        # trains along the whole route are represented instead of
+        # the pool filling with origin-cluster trains.
+        for sample_idx in sample_indices:
+            taken_here = 0
+            for cand in ranked:
+                if taken_here >= 3 or len(pool) >= candidates_cap:
+                    break
+                if cand["board_idx"] != sample_idx \
+                        or cand["key"] in pool_keys:
+                    continue
+                pool.append(cand)
+                pool_keys.add(cand["key"])
+                taken_here += 1
         _take("reverse", MAX_REVERSE_OTHERS)
         _take("same", 6)
         _take("other", 4)
@@ -1400,7 +1563,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
         # second wave's job).
         for skip_reverse in (True, False):
             for cand in ranked:
-                if len(pool) >= NEARBY_CANDIDATES_TO_ROUTE:
+                if len(pool) >= candidates_cap:
                     break
                 if cand["key"] in pool_keys:
                     continue
@@ -1453,6 +1616,15 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                 min(caps[d], sum(1 for r in eligible
                                  if r["direction"] == d))
                 for d in caps)
+            if route_wide:
+                far = [r for r in eligible
+                       if abs(r.get("main_pos", tracked_idx)
+                              - tracked_idx) > max(2.0, (n - 1) / 4)
+                       and r["shared_stations"] >= 2]
+                if len(far) < 2:
+                    return (time.monotonic() - started
+                            >= NEARBY_SOFT_DEADLINE_SECONDS
+                            and selectable >= 8)
             if selectable >= 10:
                 return True
             return (selectable >= 8
@@ -1492,7 +1664,8 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
                         routed_keys.add(routed_key)
                         cls = _classify_other(
                             tracked, other_route, cand["hint_direction"],
-                            cand["hint"], anchor_ts, tracked_idx)
+                            cand["hint"], anchor_ts, tracked_idx,
+                            route_wide=route_wide)
                         routed.append({"cand": cand, "route": other_route, **cls})
                     if _enough() or _budget_left() <= 0.75:
                         break
@@ -1541,6 +1714,25 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
         for item in reverse_eligible[:2]:
             if len(selected) < MAX_OTHERS:
                 _accept(item)
+        if route_wide:
+            # Spread along the route: reserve slots for the best
+            # shared>=2 corridor/same-route trains far from the
+            # tracked position, one per route quarter where
+            # available, before score fill clusters at the origin.
+            far_by_quarter: dict[int, list] = {}
+            for item in by_score:
+                if id(item) in selected_ids \
+                        or item["shared_stations"] < 2:
+                    continue
+                quarter = min(3, int(item.get("main_pos", 0)
+                                     / max(1, n - 1) * 4))
+                far_by_quarter.setdefault(quarter, []).append(item)
+            for quarter in sorted(far_by_quarter):
+                if len(selected) >= MAX_OTHERS:
+                    break
+                item = far_by_quarter[quarter][0]
+                if id(item) not in selected_ids:
+                    _accept(item)
         caps = {"reverse": MAX_REVERSE_OTHERS, "same": 8, "other": 4}
         counts = {d: sum(1 for r in selected if r["direction"] == d)
                   for d in caps}
@@ -1572,6 +1764,12 @@ def build_nearby(country: str, service_id: str, at: int | None = None) -> dict:
         "others": others,
         "generated_at": tracked["generated_at"],
     }
+    if boards_ok and n:
+        result["total_others"] = len(
+            [r for r in routed if r["shared_stations"] >= 1]) \
+            if 'routed' in locals() else len(others)
+        result["route_wide"] = bool(route_wide) \
+            if 'route_wide' in locals() else False
     if board_note:
         result["note"] = board_note
     return result

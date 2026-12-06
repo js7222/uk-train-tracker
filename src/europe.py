@@ -549,7 +549,7 @@ class ItalyProvider:
             cancelled = item.get("provvedimento") == 1
             origin = item.get("codOrigine") or station
             ts = item.get("dataPartenzaTreno")
-            out.append((scheduled, _service(
+            svc = _service(
                 service_id=f"IT:{origin}:{item.get('numeroTreno')}:{ts}",
                 uid=str(item.get("numeroTreno") or ""),
                 operator="Trenitalia",
@@ -557,7 +557,16 @@ class ItalyProvider:
                 cancelled=cancelled, platform=str(platform or ""),
                 other_name=_title(other), other_crs=other_crs, kind=kind,
                 cancel_reason="Cancelled by operator" if cancelled else "",
-            )))
+            )
+            # Both ends named, whichever board this is: the board
+            # station's own name is derivable from trains that
+            # start/end there (cold deep link showed "S02712"
+            # because station_name only knew a 10-station list).
+            svc["origin"] = _title(item.get("origine") or "")
+            svc["origin_crs"] = item.get("codOrigine") or ""
+            svc["destination"] = _title(item.get("destinazione") or "")
+            svc["destination_crs"] = item.get("codDestinazione") or ""
+            out.append((scheduled, svc))
             if len(out) >= 300:
                 break
         return out
@@ -665,7 +674,17 @@ class ItalyProvider:
         # The recent tail is in time order and all before the
         # anchor, upcoming after it: the merge is already sorted.
         station_name = next((s["stationName"] for s in IT_FALLBACK
-                             if s["stationId"] == station), station)
+                             if s["stationId"] == station), None)
+        if not station_name:
+            for svc in services:
+                if svc.get("origin_crs") == station and svc.get("origin"):
+                    station_name = svc["origin"]
+                    break
+                if (svc.get("destination_crs") == station
+                        and svc.get("destination")):
+                    station_name = svc["destination"]
+                    break
+        station_name = station_name or station
         return _board(source=self.source, country=self.country,
                       station_id=station, station_name=station_name,
                       kind=kind, services=services, filter_to=to, note=self.note)
