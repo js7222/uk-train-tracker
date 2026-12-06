@@ -520,23 +520,52 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .track-mode-toggle button:first-child{border-radius:6px 0 0 6px}
 .track-mode-toggle button:last-child{border-radius:0 6px 6px 0}
 .track-mode-toggle button + button{border-left:none}
-/* Journey planner: From / To, swap, depart-after, results with
-   the platform impossible to miss (end user in Venice could not
-   find which platform his train went from). */
-.journey-form{display:flex;flex-direction:column;gap:6px;margin:8px 0}
-.journey-field{display:flex;gap:6px;align-items:center}
-.journey-field label{font-weight:bold;min-width:44px}
-.journey-field input{flex:1;min-width:0;font-size:16px}
-.journey-swap{align-self:flex-end}
+/* Journey planner: joined Departing from / Going to field with a
+   swap circle on the join (layout inspiration: National Rail
+   "Plan a Journey", our own palette), date + departing-after +
+   time row, one big action button, results with the platform
+   impossible to miss (end user in Venice could not find which
+   platform his train went from). */
+.journey-form{display:flex;flex-direction:column;gap:8px;margin:8px 0}
+.journey-joined{position:relative;display:flex;border:1px solid #888;border-radius:8px;background:#fff}
+.journey-half{flex:1;min-width:0;position:relative;padding:6px 36px 7px 10px}
+.journey-half-from{border-right:1px solid #cbd5e1}
+.journey-half label{display:block;font-size:12px;color:#475569}
+.journey-half input{width:100%;box-sizing:border-box;border:none;padding:1px 0;font-size:16px;background:transparent;color:inherit}
+.journey-half input:focus{outline:none}
+.journey-half:focus-within{box-shadow:inset 0 0 0 2px #2563eb}
+.journey-half-from:focus-within{border-radius:8px 0 0 8px}
+.journey-half-to:focus-within{border-radius:0 8px 8px 0}
+.journey-clear{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:28px;height:28px;padding:0;border:none;border-radius:50%;background:transparent;color:#475569;font-size:18px;line-height:1;cursor:pointer}
+.journey-clear:hover{background:#eef}
+.journey-swap{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);z-index:2;width:38px;height:38px;padding:0;border:1px solid #888;border-radius:50%;background:#fff;color:#2563eb;font-size:18px;line-height:1;cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,.2)}
+.journey-swap:hover{background:#eef}
+.journey-when{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.journey-when input{font-size:16px;min-width:0}
+.journey-when-label{color:#334155}
+.journey-action{padding:12px 18px;border:1px solid #2563eb;border-radius:8px;background:#2563eb;color:#fff;font-size:17px;font-weight:bold;cursor:pointer}
+.journey-action:hover{background:#1d4ed8}
+/* Phone: halves stack, swap circle sits on the horizontal join
+   (arrows rotate to point up/down), clear of the text. */
+@media (max-width:600px){
+.journey-joined{flex-direction:column}
+.journey-half-from{border-right:none;border-bottom:1px solid #cbd5e1;padding-right:88px}
+.journey-half-to{padding-right:88px}
+.journey-clear{right:52px}
+.journey-half-from:focus-within{border-radius:8px 8px 0 0}
+.journey-half-to:focus-within{border-radius:0 0 8px 8px}
+.journey-swap{left:auto;right:10px;transform:translateY(-50%) rotate(90deg)}
+.journey-when input[type="date"]{flex:1}
+}
 .journey-results-box div{padding:6px 4px;cursor:pointer}
 .journey-results-box div:hover{background:#eef}
 .journey-results-box div.search-status{cursor:default;color:#555;font-size:14px}
-.journey-card{border:1px solid #cbd5e1;border-radius:8px;padding:10px;margin:8px 0;background:#fff}
-.journey-head{font-size:17px;font-weight:bold}
-.journey-sub{color:#475569;font-size:14px;margin:2px 0 6px}
+.journey-card{border:1px solid #cbd5e1;border-radius:8px;padding:10px 12px;margin:8px 0;background:#fff}
+.journey-head{font-size:18px;font-weight:bold}
+.journey-sub{color:#475569;font-size:14px;margin:2px 0 8px}
 .journey-direct{color:#15803d}
 .journey-change{color:#b45309}
-.journey-leg{padding:6px 8px;margin:4px 0;border-left:3px solid #2563eb;background:#f8fafc;cursor:pointer}
+.journey-leg{padding:7px 10px;margin:5px 0;border-left:3px solid #2563eb;border-radius:0 6px 6px 0;background:#f8fafc;cursor:pointer;line-height:1.45}
 .journey-leg:hover{background:#eef}
 .journey-platform{font-weight:bold;background:#dbeafe;border-radius:4px;padding:1px 6px;white-space:nowrap}
 .journey-platform-missing{color:#64748b;font-style:italic}
@@ -711,16 +740,23 @@ small{color:#555}
 </div>
 <div id="journeyPanel" style="display:none">
 <form class="journey-form" onsubmit="submitJourneySearch(event)">
-<div class="journey-field"><label for="journeyFromInput">From</label>
-<input id="journeyFromInput" placeholder="Departure station — e.g. Venezia" autocomplete="off" oninput="journeyInputChanged('from')"></div>
+<div class="journey-joined">
+<div class="journey-half journey-half-from"><label for="journeyFromInput">Departing from</label>
+<input id="journeyFromInput" placeholder="e.g. Venezia" autocomplete="off" oninput="journeyInputChanged('from')">
+<button type="button" id="journeyFromClear" class="journey-clear" style="display:none" onclick="clearJourneyStation('from')" aria-label="Clear departure station">×</button></div>
+<div class="journey-half journey-half-to"><label for="journeyToInput">Going to</label>
+<input id="journeyToInput" placeholder="e.g. Treviso" autocomplete="off" oninput="journeyInputChanged('to')">
+<button type="button" id="journeyToClear" class="journey-clear" style="display:none" onclick="clearJourneyStation('to')" aria-label="Clear destination station">×</button></div>
+<button type="button" class="journey-swap" onclick="swapJourneyStations()" aria-label="Swap departure and destination" title="Swap departure and destination">⇄</button>
+</div>
 <div id="journeyFromResults" class="journey-results-box" aria-live="polite"></div>
-<button type="button" class="journey-swap" onclick="swapJourneyStations()" aria-label="Swap departure and destination">⇅ Swap</button>
-<div class="journey-field"><label for="journeyToInput">To</label>
-<input id="journeyToInput" placeholder="Destination station — e.g. Treviso" autocomplete="off" oninput="journeyInputChanged('to')"></div>
 <div id="journeyToResults" class="journey-results-box" aria-live="polite"></div>
-<div class="journey-field"><label for="journeyWhen">Depart after</label>
-<input type="datetime-local" id="journeyWhen">
-<button type="submit">Find trains</button></div>
+<div class="journey-when">
+<input type="date" id="journeyDate" aria-label="Departure date" onchange="journeyWhenChanged()">
+<span class="journey-when-label">Departing after</span>
+<input type="time" id="journeyTime" aria-label="Departing after time" onchange="journeyWhenChanged()">
+</div>
+<button type="submit" class="journey-action">Get train times →</button>
 </form>
 <div id="journeyResults" aria-live="polite"><p>Choose departure and destination stations — e.g. Venezia to Treviso, or London Bridge to Three Bridges.</p></div>
 </div>
@@ -1968,6 +2004,8 @@ function setTrackMode(mode) {
       setJourneyStation('from', {country: trackSelected.country,
         key: trackSelected.key, name: trackSelected.name});
     }
+    ensureJourneyWhenDefault();
+    syncJourneyClearButtons();
     updateBanner();
     updateReplayControls();
     updateHash();
@@ -2652,11 +2690,21 @@ let journeySeq = 0;
 let journeySearchSeq = {from: 0, to: 0};
 let journeyDebounce = {from: null, to: null};
 let journeyDemoOnScreen = false;
+// True once the user (or a shared link) sets date/time explicitly;
+// until then the fields track today/now (replay clock if active)
+// and no `when` is written to the hash, as before.
+let journeyWhenEdited = false;
 function journeyInputId(which) {
   return which === 'from' ? 'journeyFromInput' : 'journeyToInput';
 }
 function journeyResultsId(which) {
   return which === 'from' ? 'journeyFromResults' : 'journeyToResults';
+}
+function syncJourneyClearButtons() {
+  const fromBtn = document.getElementById('journeyFromClear');
+  const toBtn = document.getElementById('journeyToClear');
+  if (fromBtn) fromBtn.style.display = journeyFrom ? '' : 'none';
+  if (toBtn) toBtn.style.display = journeyTo ? '' : 'none';
 }
 function setJourneyStation(which, station) {
   if (which === 'from') journeyFrom = station;
@@ -2664,12 +2712,31 @@ function setJourneyStation(which, station) {
   const input = document.getElementById(journeyInputId(which));
   if (input && station) input.value = station.name;
   document.getElementById(journeyResultsId(which)).innerHTML = '';
+  syncJourneyClearButtons();
+}
+function clearJourneyStation(which) {
+  if (which === 'from') journeyFrom = null;
+  else journeyTo = null;
+  const input = document.getElementById(journeyInputId(which));
+  input.value = '';
+  document.getElementById(journeyResultsId(which)).innerHTML = '';
+  // Results belonged to the cleared pair — back to the prompt.
+  journeySeq++;
+  journeyDemoOnScreen = false;
+  updateBanner();
+  document.getElementById('journeyResults').innerHTML =
+    '<p>Choose departure and destination stations — e.g. Venezia '
+    + 'to Treviso, or London Bridge to Three Bridges.</p>';
+  syncJourneyClearButtons();
+  updateHash();
+  input.focus();
 }
 function swapJourneyStations() {
   const a = journeyFrom, b = journeyTo;
   journeyFrom = b; journeyTo = a;
   document.getElementById('journeyFromInput').value = b ? b.name : '';
   document.getElementById('journeyToInput').value = a ? a.name : '';
+  syncJourneyClearButtons();
   if (journeyFrom && journeyTo) runJourneySearch();
   else updateHash();
 }
@@ -2681,6 +2748,7 @@ function journeyInputChanged(which) {
   if (picked && picked.name !== value) {
     if (which === 'from') journeyFrom = null;
     else journeyTo = null;
+    syncJourneyClearButtons();
   }
   const box = document.getElementById(journeyResultsId(which));
   if (value.length >= 2) {
@@ -2748,10 +2816,46 @@ async function journeyStationSearch(which) {
   }
   render(results, []);
 }
+function journeyWhenValue() {
+  // Hash `when` stays the old datetime-local shape, composed
+  // from the separate date and time fields; only written when
+  // the user/link set it explicitly.
+  if (!journeyWhenEdited) return '';
+  const date = document.getElementById('journeyDate');
+  const time = document.getElementById('journeyTime');
+  if (date && date.value && time && time.value) {
+    return date.value + 'T' + time.value;
+  }
+  return '';
+}
+function setJourneyWhenInputs(ms) {
+  const d = new Date(ms);
+  const pad = n => String(n).padStart(2, '0');
+  const date = document.getElementById('journeyDate');
+  const time = document.getElementById('journeyTime');
+  if (date) {
+    date.value = d.getFullYear() + '-' + pad(d.getMonth() + 1)
+      + '-' + pad(d.getDate());
+  }
+  if (time) time.value = pad(d.getHours()) + ':' + pad(d.getMinutes());
+}
+function ensureJourneyWhenDefault() {
+  // Fields show today/now (replay clock if active) until the
+  // user changes them; refreshed on entering Journey so the
+  // shown time is the one the search will use.
+  if (!journeyWhenEdited) {
+    setJourneyWhenInputs(replay ? replay.atMs : Date.now());
+  }
+}
+function journeyWhenChanged() {
+  journeyWhenEdited = true;
+  if (journeyFrom && journeyTo) runJourneySearch();
+  else updateHash();
+}
 function journeyDepartAfterMs() {
-  const input = document.getElementById('journeyWhen');
-  if (input && input.value) {
-    const ms = Date.parse(input.value);
+  const value = journeyWhenValue();
+  if (value) {
+    const ms = Date.parse(value);
     if (!isNaN(ms)) return ms;
   }
   // Default: now, or the replay clock when replay is active.
@@ -2768,6 +2872,7 @@ async function runJourneySearch() {
       + 'and tap the matching station.</p>';
     return;
   }
+  ensureJourneyWhenDefault();
   const seq = ++journeySeq;
   const from = journeyFrom, to = journeyTo;
   box.innerHTML = '';
@@ -6853,8 +6958,8 @@ function updateHash() {
         p.set('to', journeyTo.key);
         p.set('to_name', journeyTo.name);
       }
-      const whenInput = document.getElementById('journeyWhen');
-      if (whenInput && whenInput.value) p.set('when', whenInput.value);
+      const whenValue = journeyWhenValue();
+      if (whenValue) p.set('when', whenValue);
       if (replay) {
         p.set('replay', new Date(replay.atMs).toISOString());
         p.set('speed', String(replay.speed));
@@ -7052,9 +7157,19 @@ function applyHashState(hashString, initial) {
       document.getElementById('journeyToInput').value =
         journeyTo ? journeyTo.name : '';
       const whenParam = params.get('when');
-      if (whenParam) {
-        document.getElementById('journeyWhen').value = whenParam;
+      if (whenParam && whenParam.includes('T')) {
+        // Shared links carry the old datetime-local shape; split
+        // it across the date and time fields.
+        const [whenDate, whenTime] = whenParam.split('T');
+        document.getElementById('journeyDate').value = whenDate;
+        document.getElementById('journeyTime').value =
+          (whenTime || '').slice(0, 5);
+        journeyWhenEdited = true;
+      } else {
+        journeyWhenEdited = false;
+        ensureJourneyWhenDefault();
       }
+      syncJourneyClearButtons();
       trackMode = 'journey';
       hashReady = true;
       applyTrackModeVisibility();

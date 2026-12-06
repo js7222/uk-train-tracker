@@ -115,8 +115,11 @@ DARWIN_API_KEY=<your key> .venv/bin/uvicorn app:app --host 0.0.0.0 --port 8000
 
 The Track tab's third mode, **Journey**, answers "departure station
 to destination station — which trains, when, and what platform".
-From/To boxes reuse the unified station search (all countries,
-country-tagged, progressive results); results are direct trains
+The joined "Departing from / Going to" field (swap circle on the
+join, clear × per side; halves stack on phones) reuses the
+unified station search (all countries, country-tagged,
+progressive results), with a date + "Departing after" + time row
+and a "Get train times" button; results are direct trains
 first, then by arrival, each leg showing its departure platform
 prominently, delay/cancellation, and "Direct" or "1 change at X ·
 wait N min". Tapping a leg tracks that train. Depart-after
