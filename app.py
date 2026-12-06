@@ -462,6 +462,15 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .track-search input{flex:1;min-width:210px;font-size:16px}
 .track-controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:8px 0}
 .track-controls .spacer{flex:1}
+.replay-panel{margin:8px 0 10px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc}
+.replay-meta{display:flex;justify-content:space-between;gap:10px;align-items:baseline;flex-wrap:wrap}
+#replayClock{font-weight:bold;font-size:15px}
+#replayDayLabel{color:#555;font-size:12px}
+#replaySlider{display:block;width:100%;margin:8px 0 2px;accent-color:#2563eb}
+.replay-scale{display:flex;justify-content:space-between;color:#555;font-size:12px}
+.replay-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px}
+.replay-actions .replay-hint{color:#555;font-size:12px}
+#replayLiveBtn.active{background:#15803d;border-color:#15803d;color:#fff;font-weight:bold}
 .board-filters{display:flex;gap:12px;flex-wrap:wrap;margin:8px 0}
 .board-filters input{max-width:190px}
 #trackDetails{border:1px solid #888;border-radius:6px;padding:10px;margin:10px 0;background:#fff}
@@ -613,12 +622,19 @@ small{color:#555}
 <label><input type="checkbox" id="showOthersToggle" checked onchange="setTrackToggles()"> Other trains</label>
 <label><input type="checkbox" id="showStationsToggle" checked onchange="setTrackToggles()"> Stations</label>
 <span class="spacer"></span>
-<label><input type="date" id="replayDate" onchange="replaySeek()" aria-label="Replay date"></label>
+<label>Jump to <input type="date" id="replayDate" onchange="replaySeek()" aria-label="Replay date"></label>
 <label><input type="time" id="replayTime" onchange="replaySeek()" aria-label="Replay time"></label>
-<button id="replayPlayBtn" onclick="toggleReplayPlay()">Play</button>
+</div>
+<div class="replay-panel" aria-label="Replay controls">
+<div class="replay-meta"><span id="replayClock" aria-live="polite">Live</span><span id="replayDayLabel"></span></div>
+<input id="replaySlider" type="range" min="0" max="0" step="1" value="0" aria-label="Replay time slider" oninput="replaySliderInput()" onchange="replaySliderChange()" onkeydown="replaySliderKeydown(event)" onpointercancel="replaySliderChange()">
+<div class="replay-scale"><span id="replayStartLabel">00:00</span><span>Now</span></div>
+<div class="replay-actions">
+<button id="replayPlayBtn" onclick="toggleReplayPlay()">Pause</button>
 <label><select id="replaySpeed" onchange="setReplaySpeed()" aria-label="Replay speed"><option value="1">1×</option><option value="5">5×</option><option value="15">15×</option><option value="60">60×</option></select></label>
-<button onclick="goLive()">Live</button>
-<span id="replayClock"></span>
+<button id="replayLiveBtn" class="active" onclick="goLive()">Live</button>
+<span class="replay-hint">Drag left to rewind, right to fast-forward. Release at Now for realtime.</span>
+</div>
 </div>
 <div id="beDisturbances" style="display:none"><h3>Disruptions in Belgium</h3><div id="beDisturbancesList"></div></div>
 <div id="trackInfo"><p>Search for a station or train number.</p></div>
@@ -1137,6 +1153,14 @@ let stationLinesSeq = 0;
 // client-side from the route's station timestamps + this clock,
 // so playing moves the train with no refetch.
 let replay = null;
+// Slider scrub state: while dragging, playback is temporarily
+// paused and positions update locally from data already on hand.
+// wasPlaying is restored on release; atEnd records that the thumb
+// reached the live edge during the drag, even if "now" has since
+// advanced a second or two.
+let replayScrub = null;
+let replayCommitTimer = null;
+let replayClockTimer = null;
 // Element/marker refs for the replay tick: moving a train marker is a
 // style/latLng patch, never a full re-render.
 let trackMapTrainMarkers = [];   // [{marker, route, spread:[dlat, dlon]}]
@@ -1292,6 +1316,7 @@ function setTrackMode(mode) {
   applyTrackModeVisibility();
   updateBanner();
   maybeLoadBeDisturbances();
+  updateReplayControls();
   updateHash();
   if (trackView === 'map' && trackMap) {
     setTimeout(() => trackMap.invalidateSize(), 50);
@@ -1375,6 +1400,7 @@ function startTracking(countryArg, serviceIdArg) {
       '<p>Loading other trains…</p>';
     document.getElementById('trackInfo').innerHTML = '<p>Loading train…</p>';
   }
+  updateReplayControls();
   updateHash();
   updateBanner();
   maybeLoadBeDisturbances(country);
@@ -1852,15 +1878,99 @@ function othersClockMs() {
   const anchor = nearbyAnchorMs();
   return anchor != null ? anchor : Date.now();
 }
+// The slider/readout use the displayed train or station's timezone
+// where known (an Italian train viewed from London reads in Rome
+// time, matching its station times), otherwise the user's own.
+const REPLAY_TIMEZONES = {uk: 'Europe/London', it: 'Europe/Rome',
+  be: 'Europe/Brussels', de: 'Europe/Berlin'};
+function replayTimeZone() {
+  const country = trackMode === 'station'
+    ? (trackSelected && trackSelected.country)
+    : (trackCurrent && trackCurrent.country)
+      || (trackSelected && trackSelected.country);
+  if (country && REPLAY_TIMEZONES[country]) {
+    return REPLAY_TIMEZONES[country];
+  }
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch (e) { return 'UTC'; }
+}
+function zonedParts(ms, timeZone) {
+  const parts = {};
+  new Intl.DateTimeFormat('en-GB', {timeZone: timeZone,
+    year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+    hourCycle: 'h23'}).formatToParts(new Date(ms)).forEach(p => {
+    if (p.type !== 'literal') parts[p.type] = parseInt(p.value, 10);
+  });
+  parts.hour = parts.hour % 24;
+  return parts;
+}
+function timeZoneOffsetMs(ms, timeZone) {
+  const p = zonedParts(ms, timeZone);
+  const asUtc = Date.UTC(p.year, p.month - 1, p.day,
+    p.hour, p.minute, p.second);
+  return asUtc - Math.floor(ms / 1000) * 1000;
+}
+function zonedDateTimeToMs(year, month, day, hour, minute, second,
+                           timeZone) {
+  const guess = Date.UTC(year, month - 1, day,
+    hour || 0, minute || 0, second || 0);
+  let ms = guess - timeZoneOffsetMs(guess, timeZone);
+  // Re-check at the candidate instant for DST transition days.
+  ms = guess - timeZoneOffsetMs(ms, timeZone);
+  return ms;
+}
+function startOfZonedDayMs(ms, timeZone) {
+  const p = zonedParts(ms, timeZone);
+  return zonedDateTimeToMs(p.year, p.month, p.day, 0, 0, 0, timeZone);
+}
+function sameZonedDay(aMs, bMs, timeZone) {
+  const a = zonedParts(aMs, timeZone);
+  const b = zonedParts(bMs, timeZone);
+  return a.year === b.year && a.month === b.month && a.day === b.day;
+}
+function formatZonedTime(ms, timeZone, withSeconds) {
+  const p = zonedParts(ms, timeZone);
+  const pad = n => String(n).padStart(2, '0');
+  return pad(p.hour) + ':' + pad(p.minute)
+    + (withSeconds ? ':' + pad(p.second) : '');
+}
+function formatZonedDate(ms, timeZone) {
+  return new Intl.DateTimeFormat('en-GB', {timeZone: timeZone,
+    day: 'numeric', month: 'short', year: 'numeric'})
+    .format(new Date(ms));
+}
+function selectedReplaySpeed() {
+  const el = document.getElementById('replaySpeed');
+  const speed = el ? parseInt(el.value, 10) : 1;
+  return [1, 5, 15, 60].indexOf(speed) >= 0 ? speed : 1;
+}
 // What the date/time fields hold, as a timestamp (null when no date
 // is set). The fields are the user's statement of intent: a past
-// time there means replay, whether they press Play or Track.
+// time there means replay, whether they press Play or Track. They
+// are read in the same timezone as the slider/readout.
 function replayInputsMs() {
   const date = document.getElementById('replayDate').value;
   const time = document.getElementById('replayTime').value || '00:00';
   if (!date) return null;
-  const ms = new Date(date + 'T' + time).getTime();
-  return isNaN(ms) ? null : ms;
+  const d = date.split('-').map(Number);
+  const t = time.split(':').map(Number);
+  if (d.length !== 3 || d.some(isNaN) || t.some(isNaN)) return null;
+  return zonedDateTimeToMs(d[0], d[1], d[2], t[0] || 0, t[1] || 0,
+    t[2] || 0, replayTimeZone());
+}
+function syncReplayInputs(ms) {
+  const dateEl = document.getElementById('replayDate');
+  const timeEl = document.getElementById('replayTime');
+  if (!dateEl || !timeEl) return;
+  // Never overwrite a precise jump the user is typing.
+  if (document.activeElement === dateEl
+      || document.activeElement === timeEl) return;
+  const p = zonedParts(ms, replayTimeZone());
+  const pad = n => String(n).padStart(2, '0');
+  dateEl.value = p.year + '-' + pad(p.month) + '-' + pad(p.day);
+  timeEl.value = pad(p.hour) + ':' + pad(p.minute);
 }
 // Position of a train at a clock time, mirroring the server's
 // interpolation (route.py): at a station within 2 minutes of its
@@ -1912,49 +2022,112 @@ function displayPosition(route) {
   }
   return route.position;
 }
-function fmtClock(ms) {
-  const d = new Date(ms);
-  const p = n => String(n).padStart(2, '0');
-  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+function replayReadoutText(nowMs, timeZone) {
+  if (!replay) {
+    return 'Live · ' + formatZonedTime(nowMs, timeZone, true);
+  }
+  const datePart = sameZonedDay(replay.atMs, nowMs, timeZone)
+    ? '' : formatZonedDate(replay.atMs, timeZone) + ' ';
+  const state = replayScrub ? 'scrubbing'
+    : replay.playing ? 'playing' : 'paused';
+  return 'Replay · ' + datePart
+    + formatZonedTime(replay.atMs, timeZone, true)
+    + ' · ' + replay.speed + '× · ' + state;
 }
 function updateReplayControls() {
   const btn = document.getElementById('replayPlayBtn');
   const clockEl = document.getElementById('replayClock');
-  if (!replay) {
-    btn.textContent = 'Play';
-    clockEl.textContent = '';
-    return;
+  const slider = document.getElementById('replaySlider');
+  if (!btn || !clockEl || !slider) return;
+  const nowMs = Date.now();
+  const timeZone = replayTimeZone();
+  const startMs = startOfZonedDayMs(nowMs, timeZone);
+  const min = Math.floor(startMs / 1000);
+  let max = Math.floor(nowMs / 1000);
+  if (max <= min) max = min + 60;
+  slider.min = String(min);
+  slider.max = String(max);
+  // One-second resolution keeps the right-hand end exactly at
+  // now; keyboard steps are customised to 1/10 minutes below.
+  slider.step = '1';
+  if (!replayScrub) {
+    const value = replay
+      ? Math.max(min, Math.min(Math.floor(replay.atMs / 1000), max))
+      : max;
+    slider.value = String(value);
   }
-  btn.textContent = replay.playing ? 'Pause' : 'Play';
-  clockEl.textContent = 'Replay: ' + fmtClock(replay.atMs) + ' · ' + replay.speed + '×'
-    + (replay.playing ? '' : ' · paused');
+  const readout = replayReadoutText(nowMs, timeZone);
+  clockEl.textContent = readout;
+  slider.setAttribute('aria-valuetext', readout);
+  slider.dataset.mode = replayScrub ? 'scrubbing'
+    : replay ? 'replay' : 'live';
+  const dayEl = document.getElementById('replayDayLabel');
+  if (dayEl) {
+    dayEl.textContent = replay
+        && !sameZonedDay(replay.atMs, nowMs, timeZone)
+      ? formatZonedDate(replay.atMs, timeZone) + ' · ' + timeZone
+        + ' · slider: today'
+      : 'Today · ' + timeZone;
+  }
+  const startEl = document.getElementById('replayStartLabel');
+  if (startEl) startEl.textContent = formatZonedTime(startMs, timeZone, false);
+  btn.textContent = !replay || replay.playing ? 'Pause' : 'Play';
+  btn.setAttribute('aria-label', !replay
+    ? 'Pause live time' : replay.playing ? 'Pause replay' : 'Play replay');
+  const liveBtn = document.getElementById('replayLiveBtn');
+  if (liveBtn) {
+    liveBtn.classList.toggle('active', !replay);
+    liveBtn.setAttribute('aria-pressed', !replay ? 'true' : 'false');
+  }
+  if (replay) {
+    document.getElementById('replaySpeed').value = String(replay.speed);
+    syncReplayInputs(replay.atMs);
+  }
 }
 function stopReplayTimer() {
   if (replay && replay.timer) { clearInterval(replay.timer); replay.timer = null; }
 }
-function replayTick() {
-  if (!replay || !replay.playing) return;
-  replay.atMs += 1000 * replay.speed;
-  updateReplayControls();
-  refreshPositions();
-  // Auto-pause at the end of the tracked train's journey.
-  if (trackData) {
-    const p = positionAt(trackData.tracked, replay.atMs);
-    if (p && p.status === 'arrived') {
-      const last = trackData.tracked.stations[trackData.tracked.stations.length - 1];
-      const end = last && (last.expected_ts != null ? last.expected_ts : last.scheduled_ts);
-      if (end != null && replay.atMs / 1000 > end + 300) {
-        replay.playing = false;
-        stopReplayTimer();
-        updateReplayControls();
-      }
-    }
+function clearReplayCommit() {
+  if (replayCommitTimer) {
+    clearTimeout(replayCommitTimer);
+    replayCommitTimer = null;
   }
 }
-// One tick's work: move every train marker to where the replay
-// clock puts it and refresh the info line — no refetch, no full
-// re-render. Map triangles re-rotate to the segment they are now
-// on; station markers only fade once passed (no shade coding).
+function reanchorActiveView() {
+  // Cache-aware in both views: fresh data renders with no fetch,
+  // stale data stays on screen while it refreshes behind it.
+  if (trackMode === 'station' && trackSelected) {
+    showStationDetails(trackSelected.country, trackSelected.key,
+      trackSelected.name);
+  } else if (trackCurrent) {
+    loadRoute(true);
+  }
+}
+function refreshLivePositionsFromData() {
+  // On catching up to now, move markers to live positions from
+  // payloads already on hand before any background re-anchor.
+  if (trackMode === 'station') {
+    if (stationLines) renderTrackView(null, false, []);
+  } else if (trackData && trackData.tracked) {
+    updateTrackInfo(trackData.tracked, Date.now());
+    renderStopsList(trackData.tracked, Date.now(), false);
+    renderTrackView(trackData.tracked, false, trackData.others || []);
+  }
+}
+function replayTick() {
+  if (!replay || !replay.playing || replayScrub) return;
+  replay.atMs += 1000 * replay.speed;
+  if (replay.atMs >= Date.now()) {
+    goLive();
+    return;
+  }
+  updateReplayControls();
+  refreshPositions();
+  // Keep shared links reasonably current while playing without
+  // rewriting the hash every second.
+  replay.hashTicks = (replay.hashTicks || 0) + 1;
+  if (replay.hashTicks % 5 === 0) updateHash();
+}
 function refreshPositions() {
   if (!replay) return;
   const clock = replay.atMs;
@@ -2005,32 +2178,50 @@ function refreshPositions() {
   }
 }
 function setReplaySpeed() {
-  if (!replay) return;
-  replay.speed = parseInt(document.getElementById('replaySpeed').value, 10) || 1;
-  updateReplayControls();
-  updateHash();
-}
-function applyReplay(atMs, speed, playing) {
-  stopReplayTimer();
-  replay = {atMs: atMs, speed: speed || 1, playing: !!playing};
-  document.getElementById('replaySpeed').value = String(replay.speed);
-  const d = new Date(atMs);
-  const p = n => String(n).padStart(2, '0');
-  document.getElementById('replayDate').value = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
-  document.getElementById('replayTime').value = p(d.getHours()) + ':' + p(d.getMinutes());
-  if (playing) replay.timer = setInterval(replayTick, 1000);
-  updateReplayControls();
-  updateHash();
-  // Refetch the ACTIVE view at the new clock. The retained train
-  // or station selection is refreshed when toggled back to.
-  if (trackMode === 'station' && trackSelected) {
-    showStationDetails(trackSelected.country, trackSelected.key,
-      trackSelected.name);
-  } else if (trackCurrent) {
-    loadRoute(true);
+  if (replay) {
+    replay.speed = selectedReplaySpeed();
+    updateReplayControls();
+    // Mid-scrub, the hash waits for the scrub commit on release.
+    if (!replayScrub) updateHash();
   }
 }
+function applyReplay(atMs, speed, playing, opts) {
+  opts = opts || {};
+  clearReplayCommit();
+  replayScrub = null;
+  stopReplayTimer();
+  if (!opts.forceReplay && atMs <= Date.now()
+      && atMs >= Date.now() - 1500) {
+    goLive();
+    return;
+  }
+  replay = {atMs: atMs, speed: speed || selectedReplaySpeed(),
+    playing: !!playing, timer: null, hashTicks: 0};
+  document.getElementById('replaySpeed').value = String(replay.speed);
+  syncReplayInputs(atMs);
+  if (playing) replay.timer = setInterval(replayTick, 1000);
+  updateReplayControls();
+  refreshPositions();
+  updateHash();
+  reanchorActiveView();
+}
 function toggleReplayPlay() {
+  if (replayScrub) {
+    // Play/Pause pressed mid-scrub commits the scrub first.
+    const scrub = replayScrub;
+    clearReplayCommit();
+    replayScrub = null;
+    if (!replay || scrub.atEnd || replay.atMs >= Date.now() - 1500) {
+      goLive();
+      return;
+    }
+    replay.playing = !scrub.wasPlaying;
+    if (replay.playing) replay.timer = setInterval(replayTick, 1000);
+    updateReplayControls();
+    updateHash();
+    reanchorActiveView();
+    return;
+  }
   if (replay && replay.playing) {
     replay.playing = false;
     stopReplayTimer();
@@ -2045,38 +2236,111 @@ function toggleReplayPlay() {
     updateHash();
     return;
   }
-  const date = document.getElementById('replayDate').value;
-  const time = document.getElementById('replayTime').value || '00:00';
-  if (!date) {
-    document.getElementById('replayClock').textContent = 'Pick a date first.';
+  const inputMs = replayInputsMs();
+  if (inputMs != null && Math.abs(inputMs - Date.now()) > 1500) {
+    applyReplay(inputMs, selectedReplaySpeed(), true);
     return;
   }
-  applyReplay(new Date(date + 'T' + time).getTime(),
-    parseInt(document.getElementById('replaySpeed').value, 10) || 1, true);
+  // Pause in live mode freezes the displayed moment; Play then
+  // resumes from there and catches up at the selected speed.
+  applyReplay(Date.now(), selectedReplaySpeed(), false,
+    {forceReplay: true});
 }
 function goLive() {
+  clearReplayCommit();
+  replayScrub = null;
   stopReplayTimer();
   replay = null;
   document.getElementById('replayDate').value = '';
   document.getElementById('replayTime').value = '';
   updateReplayControls();
+  refreshLivePositionsFromData();
   updateHash();
-  if (trackMode === 'station' && trackSelected) {
-    showStationDetails(trackSelected.country, trackSelected.key,
-      trackSelected.name);
-  } else if (trackCurrent) {
-    loadRoute(true);
-  }
+  reanchorActiveView();
 }
-// Changing the date/time fields while a replay is active re-seeks
-// the replay clock to the new value (positions re-render there, and
-// the train/boards are re-fetched at the new time). With no replay
-// active the fields just sit there — Track picks a past time up.
+// Changing the date/time fields is a precise jump: it re-seeks an
+// active replay (preserving play state) or enters replay paused
+// at that moment. Positions move immediately; nearby/boards then
+// re-anchor cache-aware in the background.
 function replaySeek() {
-  if (!replay) return;
   const atMs = replayInputsMs();
   if (atMs == null) return;
-  applyReplay(atMs, replay.speed, replay.playing);
+  applyReplay(atMs, replay ? replay.speed : selectedReplaySpeed(),
+    replay ? replay.playing : false);
+}
+// Slider scrubbing: input events are local-only. The replay clock
+// and every marker/stop state follow the thumb from payloads on
+// hand, with no fetch and no hash write while dragging. Release
+// (change, debounced for keyboard repeats) commits once: hash +
+// cache-aware re-anchor, restoring the prior play state. Scrubbing
+// from live therefore stays paused on release; scrubbing while
+// playing resumes playing.
+function replaySliderInput() {
+  const slider = document.getElementById('replaySlider');
+  if (!slider) return;
+  if (!replayScrub) {
+    replayScrub = {wasPlaying: !!(replay && replay.playing),
+      atEnd: false};
+  }
+  clearReplayCommit();
+  stopReplayTimer();
+  const nowMs = Date.now();
+  const valueMs = Number(slider.value) * 1000;
+  replayScrub.atEnd = Number(slider.value) >= Number(slider.max) - 1;
+  replay = {atMs: Math.min(valueMs, nowMs),
+    speed: replay ? replay.speed : selectedReplaySpeed(),
+    playing: false, timer: null, hashTicks: 0};
+  syncReplayInputs(replay.atMs);
+  updateReplayControls();
+  refreshPositions();
+}
+function commitReplayScrub() {
+  clearReplayCommit();
+  if (!replayScrub) return;
+  const scrub = replayScrub;
+  replayScrub = null;
+  if (!replay || scrub.atEnd || replay.atMs >= Date.now() - 1500) {
+    goLive();
+    return;
+  }
+  replay.playing = scrub.wasPlaying;
+  if (replay.playing) replay.timer = setInterval(replayTick, 1000);
+  updateReplayControls();
+  updateHash();
+  reanchorActiveView();
+}
+function scheduleReplayCommit() {
+  clearReplayCommit();
+  replayCommitTimer = setTimeout(commitReplayScrub, 350);
+}
+function replaySliderChange() {
+  if (!replayScrub) replaySliderInput();
+  scheduleReplayCommit();
+}
+function replaySliderKeydown(event) {
+  const slider = event.currentTarget;
+  let value = Number(slider.value);
+  const min = Number(slider.min);
+  const max = Number(slider.max);
+  if (event.key === 'ArrowLeft' || event.key === 'ArrowDown') {
+    value -= event.shiftKey ? 600 : 60;
+  } else if (event.key === 'ArrowRight' || event.key === 'ArrowUp') {
+    value += event.shiftKey ? 600 : 60;
+  } else if (event.key === 'PageDown') {
+    value -= event.shiftKey ? 3600 : 600;
+  } else if (event.key === 'PageUp') {
+    value += event.shiftKey ? 3600 : 600;
+  } else if (event.key === 'Home') {
+    value = min;
+  } else if (event.key === 'End') {
+    value = max;
+  } else {
+    return;
+  }
+  event.preventDefault();
+  slider.value = String(Math.max(min, Math.min(value, max)));
+  replaySliderInput();
+  scheduleReplayCommit();
 }
 function nearbyRow(o) {
   const status = o.cancelled ? 'Cancelled' : delayLabel(o.delay_minutes);
@@ -2146,7 +2410,7 @@ function updateTrackInfo(r, clockMs) {
   // replay clock (which advances every tick), not the moment the
   // route was fetched — otherwise it freezes at the replay start.
   const updated = replay
-    ? new Date(clockMs).toTimeString().slice(0, 8)
+    ? formatZonedTime(clockMs, replayTimeZone(), true)
     : (r.generated_at || '').slice(11, 19) || '';
   const delayPart = r.delay_minutes == null ? ''
     : ' · ' + delayLabel(r.delay_minutes);
@@ -4704,6 +4968,7 @@ async function showStationDetails(country, station, nameArg, force) {
   document.getElementById('trackSearchResults').innerHTML = '';
   applyTrackModeVisibility();
   renderStationHeading();
+  updateReplayControls();
   updateHash();
   updateBanner();
   maybeLoadBeDisturbances();
@@ -4866,21 +5131,20 @@ function setRetainedStation(country, key) {
 function setReplayFromHash(params) {
   const replayParam = params.get('replay');
   const atMs = replayParam ? Date.parse(replayParam) : NaN;
+  clearReplayCommit();
+  replayScrub = null;
   if (!isNaN(atMs)) {
     let speed = parseInt(params.get('speed') || '1', 10) || 1;
     if ([1, 5, 15, 60].indexOf(speed) < 0) speed = 1;
     const changed = !replay || replay.atMs !== atMs
       || replay.speed !== speed || replay.playing;
     stopReplayTimer();
-    replay = {atMs: atMs, speed: speed, playing: false, timer: null};
-    const d = new Date(atMs);
-    const pad = n => String(n).padStart(2, '0');
-    document.getElementById('replayDate').value =
-      d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate());
-    document.getElementById('replayTime').value =
-      pad(d.getHours()) + ':' + pad(d.getMinutes());
+    replay = {atMs: atMs, speed: speed, playing: false,
+      timer: null, hashTicks: 0};
     document.getElementById('replaySpeed').value = String(speed);
+    syncReplayInputs(atMs);
     updateReplayControls();
+    refreshPositions();
     return changed;
   }
   const changed = !!replay;
@@ -4990,6 +5254,8 @@ function applyHashState(hashString, initial) {
     applyTrackModeVisibility();
     updateBanner();
     maybeLoadBeDisturbances();
+    updateReplayControls();
+    if (replay) refreshPositions();
     updateHash();
   } finally {
     applyingHash = false;
@@ -5004,6 +5270,11 @@ window.addEventListener('hashchange', () => {
 });
 document.getElementById('histDate').value = new Date().toISOString().slice(0, 10);
 restoreFromHash();
+updateReplayControls();
+// One-second clock for the live thumb/readout and the advancing
+// slider maximum. It never fetches; replay playback has its own
+// timer and also updates these controls on each tick.
+replayClockTimer = setInterval(updateReplayControls, 1000);
 maybeLoadBeDisturbances();
 loadStatus(); loadBoard('departure'); loadWatchlist();
 refreshTimer = setInterval(() => {
