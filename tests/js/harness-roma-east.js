@@ -2,8 +2,10 @@
 // 6 Dec 2026): no stations east of Roma, lines too straight
 // and doubled up (parallel Roma-Ladispoli, Roma-Latina
 // chord), Ancona/Pescara dots disconnected with no east
-// line although 4196 Roma-Ancona via Tivoli/Avezzano/
-// Sulmona/Pescara exists. East dots must be in the dataset,
+// line. Geography, corrected 22:02 UK: Ancona trains run
+// NORTH via Orte/Terni/Foligno (4160's routed stops) —
+// the east line is a separate Roma->Pescara service via
+// Tivoli/Avezzano/Sulmona. East dots must be in the dataset,
 // station-map edges corridor-expand through intermediate
 // stops, and shared segments draw ONCE (traffic width),
 // never as parallel doubles (spine + routed).
@@ -13,8 +15,26 @@ const HUB = {name: 'Roma Termini', code: 'S08409',
 const S = (name, lat, lon) => ({name: name, code: '',
   country: 'it', lat: lat, lon: lon, mapped: lat != null});
 const ROUTES = {
-  // 4196 Roma -> Ancona east corridor, sparse mapped stops.
+  // 4196 Roma -> Ancona NORTH via Orte/Terni/Foligno
+  // (real 4160 routed stops, 6 Dec 2026) — NOT east.
   'ANCONA': [HUB, S('Roma Tiburtina', 41.91119, 12.53156),
+    S('Orte', 42.43758, 12.40891),
+    S('Nera Montoro', 42.49793, 12.47656),
+    S('Narni Amelia', 42.53139, 12.51975),
+    S('Terni', 42.57059, 12.65125),
+    S('Spoleto', 42.74809, 12.73641),
+    S('Foligno', 42.95430, 12.71114),
+    S('Gualdo Tadino', 43.23350, 12.76720),
+    S('Fossato di Vico Gubbio', 43.28388, 12.75725),
+    S('Fabriano', 43.34549, 12.90535),
+    S('Castelplanio Cupramontana', 43.48143, 13.08476),
+    S('Jesi', 43.52040, 13.25185),
+    S('Falconara Marittima', 43.63041, 13.39753),
+    S('Ancona', 43.606, 13.497)],
+  // Separate Roma -> Pescara service, EAST via Tivoli/
+  // Avezzano/Sulmona — this is what draws the east line.
+  'PESCARA CENTRALE': [HUB,
+    S('Roma Tiburtina', 41.91119, 12.53156),
     S('Tor Sapienza', null, null), S('Lunghezza', null, null),
     S('Bagni di Tivoli', null, null), S('Tivoli', 41.96188, 12.80507),
     S('Carsoli', 42.09563, 13.08025),
@@ -29,13 +49,7 @@ const ROUTES = {
     S('Scafa San Valentino', 42.26733, 13.99846),
     S('Manoppello', 42.30587, 14.06112),
     S('Chieti', 42.35688, 14.13812),
-    S('Pescara Centrale', 42.46862, 14.20396),
-    S('Giulianova', 42.75169, 13.96567),
-    S('San Benedetto del Tronto', 42.95438, 13.88222),
-    S('Porto San Giorgio Fermo', 43.17959, 13.79740),
-    S('Civitanova Marche', 43.30912, 13.72557),
-    S('Falconara Marittima', 43.63041, 13.39753),
-    S('Ancona', 43.606, 13.497)],
+    S('Pescara Centrale', 42.46862, 14.20396)],
   'LATINA': [HUB, S('Roma Ostiense', 41.87199, 12.48625),
     S('Torricola', 41.80927, 12.55783),
     S('Pomezia Santa Palomba', 41.70628, 12.57347),
@@ -58,8 +72,9 @@ const ROUTES = {
     S('Bologna Centrale', 44.506, 11.342),
     S('Milano Centrale', 45.486, 9.205)],
 };
-const COUNTS = {'ANCONA': 2, 'LATINA': 3,
-  'LADISPOLI-CERVETERI': 3, 'TIVOLI': 2, 'MILANO CENTRALE': 3};
+const COUNTS = {'ANCONA': 2, 'PESCARA CENTRALE': 2,
+  'LATINA': 3, 'LADISPOLI-CERVETERI': 3, 'TIVOLI': 2,
+  'MILANO CENTRALE': 3};
 let uid = 4196;
 const services = [];
 const routeById = {};
@@ -115,6 +130,11 @@ const DOTS = [
   dot('Roma San Pietro', 41.89605, 12.45445, 3),
   dot('Roma Tiburtina', 41.91119, 12.53156, 2),
   dot('Orte', 42.43758, 12.40891, 3),
+  dot('Terni', 42.57059, 12.65125, 3),
+  dot('Spoleto', 42.74809, 12.73641, 3),
+  dot('Foligno', 42.95430, 12.71114, 3),
+  dot('Fabriano', 43.34549, 12.90535, 3),
+  dot('Jesi', 43.52040, 13.25185, 3),
 ];
 function fetchStub(url) {
   const u = String(url);
@@ -170,8 +190,9 @@ function fetchStub(url) {
     info.dots.join(','));
   // Drawn east line reaches Tivoli and heads east past
   // Carsoli to the viewport clip; the graph edge itself
-  // threads Avezzano/Sulmona/Pescara (via stops), so
-  // zooming out reveals the whole east corridor to Ancona.
+  // threads Avezzano/Sulmona/Pescara (via stops of the
+  // Pescara service), so zooming out reveals the whole
+  // east corridor to Pescara — NOT to Ancona.
   const eastNames = info.viaNames.concat(info.nodeNames);
   check('east line via Tivoli/Avezzano/Sulmona/Pescara',
     near(41.96188, 12.80507)
@@ -180,6 +201,14 @@ function fetchStub(url) {
         .every(n => eastNames.includes(n)),
     'pts=' + allPts.length + ' zoom=' + info.zoom
       + ' via=' + eastNames.join(','));
+  // Drawn line passes Orte and Terni; Foligno is carried
+  // as a graph via (node pruning at this tier can drop it
+  // from the drawn polyline, so assert it in via/nodes).
+  check('Ancona line north via Orte/Terni/Foligno, not east',
+    near(42.43758, 12.40891) && near(42.57059, 12.65125)
+      && ['Orte', 'Terni', 'Foligno']
+        .every(n => eastNames.includes(n)),
+    'via=' + eastNames.join(','));
   check('Latina line via Torricola/Pomezia/Aprilia',
     near(41.80927, 12.55783) && near(41.70628, 12.57347)
       && near(41.59231, 12.63919),
@@ -210,8 +239,9 @@ function fetchStub(url) {
   check('max drawn segment bounded (<70km)', maxSeg < 70,
     'maxSeg=' + maxSeg.toFixed(1) + 'km');
   // Traffic-ranked corridors with sector reserves: busy
-  // locals west/south must not crowd out the east Ancona
-  // corridor (4196), even at a 6-line cap.
+  // locals west/south must not crowd out the Ancona
+  // corridor (north, via Orte/Terni/Foligno), even at a
+  // 6-line cap.
   const corridorCheck = w.eval(`(() => {
     const hubPt = [41.901, 12.501];
     const groups = [
@@ -229,7 +259,7 @@ function fetchStub(url) {
     return selectCorridorGroups(groups, hubPt, 8)
       .map(g => g.dest);
   })()`);
-  check('east Ancona corridor kept at 8-line cap',
+  check('Ancona corridor kept at 8-line cap',
     corridorCheck.includes('Ancona'),
     corridorCheck.join(','));
   // Distributed sampling: trains spread along corridors,
@@ -249,8 +279,9 @@ function fetchStub(url) {
     for (let i = 0; i < 10; i++) {
       trains.push(mk('L' + i, 'Ladispoli', 41.90, 12.49));
     }
-    trains.push(mk('4196', 'Ancona', 42.04, 13.43));
-    trains.push(mk('A2', 'Ancona', 41.96, 12.81));
+    trains.push(mk('4196', 'Ancona', 42.95, 12.71));
+    trains.push(mk('P1', 'Pescara Centrale', 42.04, 13.43));
+    trains.push(mk('A2', 'Ancona', 42.57, 12.65));
     trains.push(mk('N1', 'Napoli', 41.20, 13.60));
     trains.push(mk('M1', 'Milano', 42.44, 12.41));
     trains.push(mk('S1', 'Latina', 41.59, 12.64));

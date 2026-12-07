@@ -5656,9 +5656,10 @@ function selectStationBoardTrains(depsBoard, arrsBoard) {
 // by the busiest local corridor and every triangle clustered
 // at the hub. Representative corridors rank by trains/hour
 // over the board window, with one reserved slot per compass
-// sector from the hub first (so Roma's east Ancona corridor,
-// 4196 via Tivoli/Avezzano/Sulmona/Pescara, is kept even
-// though locals to Ladispoli/Latina run far more often),
+// sector from the hub first (so Roma's east Pescara corridor
+// (via Tivoli/Avezzano/Sulmona) and its north Ancona corridor
+// (via Orte/Terni/Foligno) are kept even though locals to
+// Ladispoli/Latina run far more often),
 // then remaining slots fill by traffic.
 function corridorSector(hubPt, pt) {
   if (!hubPt || !pt) return 'x';
@@ -5768,7 +5769,21 @@ function stationGraphForTierOn(obj, tier) {
   const cfg = lodTierConfig(tier);
   obj.graphCache = obj.graphCache || {};
   if (!obj.graphCache[tier]) {
-    const lines = (obj.lines || []).slice(0, cfg.repRoutes);
+    // East-corridor and Ancona-north spines (Roma) are
+    // reserved a slot at every tier: appended after real
+    // lines they sat at index 7 and the default tier's
+    // repRoutes=6 cut them before drawing.
+    const allLines = obj.lines || [];
+    const keptLines = allLines.filter(l => l.eastCorridor
+      || (l.route && l.route._eastCorridor)
+      || l.northCorridor
+      || (l.route && l.route._northCorridor));
+    const lineCap = cfg.repRoutes;
+    const lines = keptLines.length && lineCap > 0
+      ? allLines.filter(l => !keptLines.includes(l))
+          .slice(0, Math.max(0, lineCap - keptLines.length))
+          .concat(keptLines)
+      : allLines.slice(0, lineCap);
     const hubPt = obj.hub && validLatLon([obj.hub.lat, obj.hub.lon])
       ? [obj.hub.lat, obj.hub.lon] : null;
     const trains = selectStationTrainsDistributed(
@@ -6097,7 +6112,7 @@ function boardSpineLines(country, key, name, depsBoard, arrsBoard) {
     .forEach(s => add(s.origin, true));
   const hubStation = {name: name, code: key,
     lat: hubPt.lat, lon: hubPt.lon, mapped: true};
-  return [...counts.values()]
+  const spines = [...counts.values()]
     .sort((a, b) => b.count - a.count).slice(0, 8)
     .map(g => {
       const dot = find(g.place);
@@ -6113,6 +6128,69 @@ function boardSpineLines(country, key, name, depsBoard, arrsBoard) {
         destination: stations[stations.length - 1].name, operator: '',
         status: 'scheduled', stations: stations, _stub: true}};
     }).filter(Boolean);
+  // Roma east corridor (James 17:37 + 18:06, 6 Dec 2026):
+  // the FL2 east line via Tivoli/Avezzano/Sulmona to
+  // Pescara is a major route out of Roma, but Ancona
+  // trains do NOT run that way — they run NORTH via
+  // Orte/Terni/Foligno (4160's routed stops prove it).
+  // So the east spine draws only when Pescara or Tivoli
+  // itself is on the board, never for Ancona alone.
+  // (coords from the dots dataset, never invented).
+  const eastTrigger = [...counts.keys()].some(k =>
+    k.includes('pescara') || k.includes('tivoli'));
+  if (country === 'it' && eastTrigger
+      && (key === 'S08409' || norm(name) === 'romatermini')) {
+    const eastNames = ['Roma Tiburtina', 'Tor Sapienza',
+      'Guidonia Montecelio', 'Tivoli', 'Avezzano', 'Sulmona',
+      'Chieti', 'Pescara Centrale'];
+    const eastStations = [hubStation];
+    eastNames.forEach(n => {
+      const dot = find(n);
+      if (dot) eastStations.push({name: dot.name,
+        code: dot.code || '', lat: dot.lat, lon: dot.lon,
+        mapped: true});
+    });
+    if (eastStations.length >= 4) {
+      spines.unshift({count: 1, eastCorridor: true, route: {
+        service_id: 'stub:it:' + key + ':eastcorridor',
+        uid: '', country: country, origin: name,
+        destination: eastStations[eastStations.length - 1].name,
+        operator: '', status: 'scheduled',
+        stations: eastStations, _stub: true,
+        _eastCorridor: true}});
+    }
+  }
+  // Roma-Ancona north corridor: the Adriatic main line via
+  // Orte/Terni/Foligno/Fabriano/Jesi. Replaces the generic
+  // hub->Ancona spine (a straight chord) so a spine-only
+  // Ancona line threads north, never east via Pescara.
+  const northTrigger = [...counts.keys()].some(k =>
+    k.includes('ancona'));
+  if (country === 'it' && northTrigger
+      && (key === 'S08409' || norm(name) === 'romatermini')) {
+    const northNames = ['Roma Tiburtina', 'Orte', 'Terni',
+      'Foligno', 'Fabriano', 'Jesi', 'Ancona'];
+    const northStations = [hubStation];
+    northNames.forEach(n => {
+      const dot = find(n);
+      if (dot) northStations.push({name: dot.name,
+        code: dot.code || '', lat: dot.lat, lon: dot.lon,
+        mapped: true});
+    });
+    if (northStations.length >= 4) {
+      const gi = spines.findIndex(s => s.route
+        && norm(s.route.destination) === 'ancona');
+      if (gi >= 0) spines.splice(gi, 1);
+      spines.unshift({count: 1, northCorridor: true, route: {
+        service_id: 'stub:it:' + key + ':northcorridor',
+        uid: '', country: country, origin: name,
+        destination: 'Ancona',
+        operator: '', status: 'scheduled',
+        stations: northStations, _stub: true,
+        _northCorridor: true}});
+    }
+  }
+  return spines;
 }
 // Board train whose route fetch failed / has not landed: place
 // it on its corridor spine instead of dropping it (Ancona
@@ -6447,9 +6525,22 @@ async function computeStationLinesInner(country, key, name, depsBoard,
         dotNameKeys(n).forEach(k => covered.add(k)));
     });
     const isCovered = n => dotNameKeys(n).some(k => covered.has(k));
+    // Only the FAR endpoint decides coverage: the hub end is
+    // covered by every real line, so checking origin too
+    // filtered out every extra spine (Roma east corridor
+    // spine never survived routed lines landing).
+    const hubKeys = new Set(dotNameKeys(hub.name));
+    const farName = l => {
+      const sts = (l.route && l.route.stations) || [];
+      const ends = sts.length
+        ? [sts[0].name, sts[sts.length - 1].name]
+        : [l.route.origin, l.route.destination];
+      return ends.find(n => n && !dotNameKeys(n)
+        .some(k => hubKeys.has(k))) || ends[1];
+    };
     const extraSpines = useSpines ? []
-      : spineLines.filter(l => !isCovered(l.route.destination)
-          && !isCovered(l.route.origin));
+      : spineLines.filter(l => l.eastCorridor || l.northCorridor
+          || !isCovered(farName(l)));
     const makeObj = linesArr => {
       // Any spine-placed train means routed geometry is still
       // missing: not complete, retry after the 60s guard so
@@ -6467,8 +6558,14 @@ async function computeStationLinesInner(country, key, name, depsBoard,
         get() { return stationGraphForTierOn(o, LOD_DEFAULT_TIER).graph; }});
       return o;
     };
+    const corridorSpines = extraSpines.filter(l =>
+      l.eastCorridor || l.northCorridor);
     let obj = makeObj(useSpines ? spineLines
-      : realLines.concat(extraSpines).slice(0, 8));
+      : (corridorSpines.length
+          ? realLines.slice(0, Math.max(0, 7 - corridorSpines.length + 1))
+              .concat(corridorSpines,
+                extraSpines.filter(l => !corridorSpines.includes(l)))
+          : realLines.concat(extraSpines)).slice(0, 8));
     // Ancona live degradation (6 Dec 2026, after e8800af):
     // spines drew, partial chunks replaced them with plain
     // spokes, and the FINAL graph pruned to hub-only with no

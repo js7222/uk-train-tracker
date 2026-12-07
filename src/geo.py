@@ -149,8 +149,9 @@ SEED_BY_NAME: dict[str, dict[str, tuple[float, float]]] = {
         "malpensa aeroporto terminal 2": (45.6506, 8.7219),
         "malpensa aeroporto t2": (45.6506, 8.7219),
         "nettuno": (41.459, 12.660),
-        # Roma east/south corridors + Roma-Ancona via
-        # Tivoli/Avezzano/Sulmona/Pescara (James screenshots
+        # Roma east corridor (Roma->Pescara via
+        # Tivoli/Avezzano/Sulmona) + Roma-Ancona NORTH via
+        # Orte/Terni/Foligno (James screenshots
         # 17:37 6 Dec 2026: no stations east of Roma, Ancona/
         # Pescara dots disconnected, Roma-Latina chord).
         # Coords: Nominatim railway results 6 Dec 2026, as

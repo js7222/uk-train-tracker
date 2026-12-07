@@ -134,9 +134,11 @@ class TestStationDots(unittest.TestCase):
 
     def test_roma_east_and_ancona_corridor_dots(self):
         # James 17:37 6 Dec 2026: no stations east of Roma,
-        # Ancona/Pescara disconnected. East corridor dots
-        # must exist at usable importance, and Brenner/
-        # Latina corridor stops resolve locally.
+        # Ancona/Pescara disconnected. East dots (Roma->Pescara
+        # via Tivoli/Avezzano/Sulmona) must exist at usable
+        # importance; Ancona itself runs NORTH via Orte/Terni/
+        # Foligno, never east — the dots below are the east
+        # Pescara line, not an Ancona route.
         by_name = {d["name"].lower(): d for d in self.dots
                    if d["country"] == "it"}
         for name in ["tivoli", "guidonia montecelio",
