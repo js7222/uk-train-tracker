@@ -121,7 +121,7 @@ async function waitFor(fn, t) {
   // different (earlier) state than the live browser, which
   // waited 30s after load.
   await waitFor(() => (d.getElementById('lodHint') || {textContent: ''})
-    .textContent.includes('Showing')
+    .textContent.includes('trains drawn')
     || d.querySelectorAll('[data-marker="train"]').length > 0, 15000);
   await sleep(500);
   const fitZoom = map.getZoom();
@@ -133,7 +133,7 @@ async function waitFor(fn, t) {
   const landZoom = map.getZoom();
   const hintOk = await waitFor(() => {
     const h = (d.getElementById('lodHint') || {textContent: ''}).textContent;
-    return /Showing \d+ of (2[0-9]|3[0-9])/.test(h);
+    return /\d+ of (2[0-9]|3[0-9]) trains drawn/.test(h);
   }, 20000);
   const hint = (d.getElementById('lodHint') || {textContent: ''}).textContent;
   const netLabels = (w._networkTrains || []).map(t => t.label);

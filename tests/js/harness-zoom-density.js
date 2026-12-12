@@ -179,7 +179,7 @@ async function waitFor(fn, t) {
     !(w._networkTrains || []).some(t => t.origin === 'Roma Termini'));
   const hint6 = (d.getElementById('lodHint') || {textContent: ''})
     .textContent;
-  const shown6 = parseInt((hint6.match(/Showing (\d+) of/) || [])[1] || '0', 10);
+  const shown6 = parseInt((hint6.match(/(\d+) of \d+ trains drawn/) || [])[1] || '0', 10);
   check('zoom 6 hint counts markers drawn',
     shown6 === z6Count && / of 21/.test(hint6),
     'hint=' + hint6 + ' markers=' + z6Count);
@@ -194,7 +194,7 @@ async function waitFor(fn, t) {
   await sleep(1200);
   const hint5 = (d.getElementById('lodHint') || {textContent: ''})
     .textContent;
-  const shown5 = parseInt((hint5.match(/Showing (\d+) of/) || [])[1] || '0', 10);
+  const shown5 = parseInt((hint5.match(/(\d+) of \d+ trains drawn/) || [])[1] || '0', 10);
   const markers5 = trainMarkers(d).length;
   const z5Net = (w._networkTrains || []).length;
   const z5Clustered = clusterCount();

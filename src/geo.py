@@ -92,6 +92,25 @@ SEED_BY_NAME: dict[str, dict[str, tuple[float, float]]] = {
         # north via St Pancras): Nominatim railway-station
         # results, 12 Dec 2026 — previously unmapped, so the
         # tracked train showed "N stops not shown on the map".
+        # Marston Vale line (Bedford -> Bletchley), 12 Dec 2026:
+        # NOTHING on this line was seeded, so a Bedford->
+        # Bletchley train's route had only Bedford mapped and
+        # its triangle floated with no line at all (James's
+        # Bedford screenshot, 18:43). Nominatim railway
+        # results; Bletchley/Bow Brickhill/Woburn Sands/
+        # Ridgmont top hits are the station-forecourt bus
+        # stops, Bletchley refined to the station building.
+        "aspley guise": (52.0212048, -0.6326933),
+        "bedford st johns": (52.1293672, -0.4676347),
+        "bletchley": (51.9951878, -0.7366431),
+        "bow brickhill": (52.0047427, -0.6960452),
+        "fenny stratford": (51.9999805, -0.7179834),
+        "kempston hardwick": (52.0919553, -0.5039944),
+        "lidlington": (52.0415839, -0.5589965),
+        "millbrook": (52.0542365, -0.5323576),
+        "ridgmont": (52.0264944, -0.5941575),
+        "stewartby": (52.0690354, -0.5207575),
+        "woburn sands": (52.0178529, -0.6529498),
         "amberley": (50.8964162, -0.5420304),
         "arundel": (50.8480121, -0.5462656),
         "ashwell & morden": (52.0306258, -0.1099212),
@@ -103,6 +122,8 @@ SEED_BY_NAME: dict[str, dict[str, tuple[float, float]]] = {
         "cambridge south": (52.1740325, 0.1312738),
         "christs hospital": (51.0508094, -0.3638616),
         "city thameslink": (51.515126, -0.103564),
+        "cricklewood": (51.5586206, -0.2123304),
+        "elstree & borehamwood": (51.6531, -0.2802),
         "emsworth": (50.8516544, -0.9385075),
         "farringdon": (51.519964, -0.104555),
         "finsbury park": (51.5648345, -0.1064144),
@@ -112,6 +133,7 @@ SEED_BY_NAME: dict[str, dict[str, tuple[float, float]]] = {
         "harpenden": (51.8150249, -0.3533894),
         "hassocks": (50.9244227, -0.1453054),
         "hatfield": (51.7634718, -0.2154014),
+        "hendon": (51.5802174, -0.2388805),
         "hilsea": (50.8283898, -1.058643),
         "hitchin": (51.9529764, -0.2654764),
         "knebworth": (51.8668996, -0.1880670),
@@ -438,6 +460,18 @@ SEED_BY_CODE: dict[str, tuple[float, float]] = {
     "DRK": (51.231, -0.329), "SEV": (51.272, 0.189),
     "BDM": (52.135, -0.468), "WOK": (51.318, -0.558),
     "SSD": (51.885, 0.259), "LTN": (51.873, -0.396),
+    # Marston Vale line (Bedford -> Bletchley), 12 Dec 2026.
+    "APG": (52.0212048, -0.6326933),
+    "BLY": (51.9951878, -0.7366431),
+    "BSJ": (52.1293672, -0.4676347),
+    "BWB": (52.0047427, -0.6960452),
+    "FEN": (51.9999805, -0.7179834),
+    "KMH": (52.0919553, -0.5039944),
+    "LID": (52.0415839, -0.5589965),
+    "MBK": (52.0542365, -0.5323576),
+    "RID": (52.0264944, -0.5941575),
+    "SWB": (52.0690354, -0.5207575),
+    "WBS": (52.0178529, -0.6529498),
     # Southern / Thameslink locals, 12 Dec 2026 (see above).
     "AMY": (50.8964162, -0.5420304),
     "ARU": (50.8480121, -0.5462656),
@@ -449,12 +483,15 @@ SEED_BY_CODE: dict[str, tuple[float, float]] = {
     "BUG": (50.9536081, -0.1274304),
     "CHH": (51.0508094, -0.3638616),
     "CMS": (52.1740325, 0.1312738),
+    "CRI": (51.5586206, -0.2123304),
     "CTK": (51.515126, -0.103564),
+    "ELS": (51.6531, -0.2802),
     "EMS": (50.8516544, -0.9385075),
     "FLT": (52.0037912, -0.4949825),
     "FPK": (51.5648345, -0.1064144),
     "FSB": (50.8391034, -0.8155144),
     "HAT": (51.7634718, -0.2154014),
+    "HEN": (51.5802174, -0.2388805),
     "HIT": (51.9529764, -0.2654764),
     "HLN": (51.9614072, -0.4953396),
     "HLS": (50.8283898, -1.058643),

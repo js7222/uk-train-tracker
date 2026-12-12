@@ -579,13 +579,26 @@ def nearby_endpoint(country: str = Query("uk"),
 
 @app.get("/api/train-search")
 def train_search_endpoint(q: str = Query(..., min_length=1, max_length=24),
-                          country: str = Query(...)):
+                          country: str = Query(...),
+                          station: str | None = Query(None, min_length=3,
+                                                      max_length=3)):
     """Direct train-number lookup for ONE country — no station
     board, no station search. The page fires these in parallel
     per country and renders matches as they land, so "RJ 84"
     with no station selected never checks a station (James,
-    6 Dec 2026). Providers without a direct lookup return []."""
+    6 Dec 2026). Providers without a direct lookup return [].
+    UK takes an 8-digit Darwin RID ("11587640", James 12 Dec
+    2026); ``station`` is only a lookup hint — the board the
+    user is looking at, fetched when the RID is not already in
+    memory — never a filter on the result."""
     country = (country or "").strip().lower()
+    if country == "uk":
+        try:
+            trains = darwin.search_train(
+                q, station=(station or "").strip().upper() or None)
+        except Exception:  # noqa: BLE001 — one country failing is fine
+            trains = []
+        return {"country": country, "trains": trains[:10]}
     if country not in ("it", "at", "be", "fr", "es"):
         return {"country": country, "trains": []}
     try:

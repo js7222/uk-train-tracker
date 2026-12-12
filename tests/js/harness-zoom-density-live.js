@@ -205,14 +205,14 @@ async function waitFor(fn, t) {
   const hintOk = await waitFor(() => {
     const h = (d.getElementById('lodHint') || {textContent: ''})
       .textContent;
-    return /Showing \d+ of 21/.test(h);
+    return /\d+ of 21 trains drawn/.test(h);
   }, 10000);
   const hint = (d.getElementById('lodHint') || {textContent: ''})
     .textContent;
-  const shown = parseInt((hint.match(/Showing (\d+) of/) || [])[1] || '0', 10);
+  const shown = parseInt((hint.match(/(\d+) of \d+ trains drawn/) || [])[1] || '0', 10);
   // The counter counts triangles drawn (a collapsed "+n" cluster
   // badge counts as one marker), not trains represented — so
-  // "Showing 3 of 21" with 1 hub cluster + 2 network markers
+  // "3 of 21 trains drawn" with 1 hub cluster + 2 network markers
   // is correct here (James, 12 Dec 2026).
   const markersDrawn = d.querySelectorAll('[data-marker="train"]').length;
   check('zoom 6 hint counts markers drawn (hub + network)',
@@ -226,7 +226,7 @@ async function waitFor(fn, t) {
     const hint2 = (d.getElementById('lodHint') || {textContent: ''})
       .textContent;
     const shown2 = parseInt(
-      (hint2.match(/Showing (\d+) of/) || [])[1] || '0', 10);
+      (hint2.match(/(\d+) of \d+ trains drawn/) || [])[1] || '0', 10);
     const markers2 = d.querySelectorAll('[data-marker="train"]').length;
     // Exact hub count may shift a tier between renders; what
     // must survive is the network total and the counter

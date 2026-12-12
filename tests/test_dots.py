@@ -102,6 +102,61 @@ class TestStationDots(unittest.TestCase):
                      "Potters Bar", "Knebworth"):
             self.assertIn(name, names)
 
+    def test_mml_stations_seeded(self):
+        # 12 Dec 2026: the Corby -> St Pancras line bent through
+        # Watford Junction because the dots had NO Midland Main
+        # Line station between St Albans City and St Pancras, so
+        # no on-line candidate could win the corridor. Elstree &
+        # Borehamwood (Wikipedia 51.6531, -0.2802), Hendon and
+        # Cricklewood (Nominatim railway results, 12 Dec 2026)
+        # now resolve locally by CRS and by name, with sane
+        # coords on the MML. West Hampstead Thameslink was
+        # already seeded.
+        cases = {
+            "ELS": (51.65, -0.28), "HEN": (51.58, -0.24),
+            "CRI": (51.56, -0.21),
+        }
+        for code, (lat, lon) in cases.items():
+            hit = geo.geocode_station("", "uk", code=code,
+                                      network=False)
+            self.assertIsNotNone(hit, code)
+            self.assertAlmostEqual(hit[0], lat, places=1)
+            self.assertAlmostEqual(hit[1], lon, places=1)
+        names = {d["name"] for d in geo.station_dots()}
+        # Display names drop "&" (Elstree Borehamwood).
+        for name in ("Elstree Borehamwood", "Hendon",
+                     "Cricklewood"):
+            self.assertIn(name, names)
+
+    def test_marston_vale_stations_seeded(self):
+        # 12 Dec 2026: NOTHING on the Marston Vale line was
+        # seeded, so a Bedford -> Bletchley train's route had
+        # only Bedford mapped — routeDrawnPoints returned null,
+        # no line was drawn, and its triangle floated off-line
+        # south-west of Bedford (James's screenshot, 18:43).
+        # Nominatim railway results, 12 Dec 2026.
+        cases = {
+            "BLY": (52.00, -0.74), "FEN": (52.00, -0.72),
+            "BWB": (52.00, -0.70), "WBS": (52.02, -0.65),
+            "APG": (52.02, -0.63), "RID": (52.03, -0.59),
+            "LID": (52.04, -0.56), "MBK": (52.05, -0.53),
+            "SWB": (52.07, -0.52), "KMH": (52.09, -0.50),
+            "BSJ": (52.13, -0.47),
+        }
+        for code, (lat, lon) in cases.items():
+            hit = geo.geocode_station("", "uk", code=code,
+                                      network=False)
+            self.assertIsNotNone(hit, code)
+            self.assertAlmostEqual(hit[0], lat, places=1)
+            self.assertAlmostEqual(hit[1], lon, places=1)
+        names = {d["name"] for d in geo.station_dots()}
+        for name in ("Bletchley", "Fenny Stratford",
+                     "Bow Brickhill", "Woburn Sands",
+                     "Aspley Guise", "Ridgmont", "Lidlington",
+                     "Millbrook", "Stewartby", "Kempston Hardwick",
+                     "Bedford St Johns"):
+            self.assertIn(name, names)
+
     def test_gallipoli_and_ferry_ports_seeded(self):
         # Gallipoli was unmapped (Lecce stub floated
         # disconnected); Villa San Giovanni / Messina Marittima

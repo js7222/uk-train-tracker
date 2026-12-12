@@ -7,7 +7,7 @@
 // to ~100px along the line). A collapsed "+n" cluster at the
 // hub itself is slid along its first member's line the same
 // way — it may end up above the hub dot, not below it, as
-// long as it is clear of the label and on its line. (b) The "Showing X of Y" hint must not say
+// long as it is clear of the label and on its line. (b) The "N of M trains drawn" hint must not say
 // "zoom in for more" when zoomed out — zooming in switches
 // the network overlay off, so it shows FEWER trains, not
 // more. Zoomed out it says "zoom in for more detail", zoomed
@@ -223,19 +223,19 @@ async function scenarioA() {
     baseZoom >= 9.75 && baseZoom <= 10.5, 'baseZoom=' + baseZoom);
   // Fit zoom: 8 of 10 drawn, hint promises zooming in.
   await waitFor(
-    () => /Showing 8 of 10 trains — zoom in for more\./.test(hintText(d)),
+    () => /8 of 10 trains drawn — zoom in for more\./.test(hintText(d)),
     15000);
   check('A fit hint says zoom in for more',
-    /Showing 8 of 10 trains — zoom in for more\./.test(hintText(d)),
+    /8 of 10 trains drawn — zoom in for more\./.test(hintText(d)),
     'hint=' + hintText(d));
   check('A fit zoom is not zoomed-out', w.mapIsZoomedOut() === false,
     'zoom=' + baseZoom);
   // Zoom out to 6: 8 hub + 2 network of 10 + 3.
   map.setZoom(6);
   await waitFor(
-    () => /Showing 10 of 13 trains/.test(hintText(d)), 15000);
+    () => /10 of 13 trains drawn/.test(hintText(d)), 15000);
   check('A zoom 6 hint counts hub + network trains',
-    /Showing 10 of 13 trains/.test(hintText(d)), 'hint=' + hintText(d));
+    /10 of 13 trains drawn/.test(hintText(d)), 'hint=' + hintText(d));
   check('A zoom 6 hint never says zoom in for more',
     !/zoom in for more\./.test(hintText(d)), 'hint=' + hintText(d));
   check('A zoom 6 hint says zoom in for more detail',
@@ -282,10 +282,10 @@ async function scenarioA() {
   // Zoom back in: counts refresh to hub-only, wording flips back.
   map.setZoom(baseZoom);
   await waitFor(
-    () => /Showing 8 of 10 trains — zoom in for more\./.test(hintText(d)),
+    () => /8 of 10 trains drawn — zoom in for more\./.test(hintText(d)),
     15000);
   check('A zooming back in refreshes hint to hub-only counts',
-    /Showing 8 of 10 trains — zoom in for more\./.test(hintText(d)),
+    /8 of 10 trains drawn — zoom in for more\./.test(hintText(d)),
     'hint=' + hintText(d));
   dom.window.close();
 }
@@ -319,13 +319,13 @@ async function scenarioB() {
   const map = w.ensureTrackMap();
   map.setZoom(6);
   await waitFor(
-    () => /Showing 7 of 9 trains/.test(hintText(d)), 15000);
+    () => /7 of 9 trains drawn/.test(hintText(d)), 15000);
   // The "+2" cluster badge counts as ONE marker (James,
   // 12 Dec 2026: the counter equals the triangles drawn):
   // 5 hub markers (4 singles + 1 cluster) + 2 network = 7
   // of 9, not 8 of 9.
   check('B zoom 6 hint counts cluster as one marker',
-    /Showing 7 of 9 trains/.test(hintText(d)), 'hint=' + hintText(d));
+    /7 of 9 trains drawn/.test(hintText(d)), 'hint=' + hintText(d));
   check('B zoom 6 hint says more detail, not more',
     /zoom in for more detail\./.test(hintText(d))
       && !/zoom in for more\./.test(hintText(d)),

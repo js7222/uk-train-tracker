@@ -664,6 +664,87 @@ def _details_from_raw(raw: dict, board_crs: str, board_name: str) -> dict:
     }
 
 
+def _rid_of(service_id: str) -> str:
+    """Darwin RID (first 8 digits) of a full serviceID, or "" —
+    the RID is the stable identity users see (James, 12 Dec 2026:
+    searching "11587640" must find the Bedford -> Brighton train,
+    even though its serviceID is "11587640THBDGS__")."""
+    m = re.match(r"^(\d{8})[A-Z]", str(service_id or ""))
+    return m.group(1) if m else ""
+
+
+def _find_service_by_rid(rid: str, board_crs: str | None = None):
+    """Find a full serviceID for a bare Darwin RID, from services
+    seen on a board recently (120s cache, then the 4h last-known
+    stash). With ``board_crs`` the hinted board is fetched first,
+    so a train on the board the user is looking at resolves even
+    on a cold server. Returns (full_service_id, raw, board_crs,
+    board_name) or None — Darwin has no service-by-RID endpoint,
+    so a RID never seen on any board cannot be resolved."""
+    rid = str(rid or "").strip()
+    if not re.fullmatch(r"\d{8}", rid):
+        return None
+    for store, ttl in ((_ARRDEP_SERVICES, _ARRDEP_SERVICE_TTL),
+                       (_LAST_KNOWN_DETAILS, _LAST_KNOWN_DETAILS_TTL)):
+        for full_id, entry in list(store.items()):
+            if time.monotonic() - entry["at"] > ttl:
+                continue
+            if str(full_id).startswith(rid):
+                return (full_id, entry["raw"], entry["board_crs"],
+                        entry["board_name"])
+    if board_crs:
+        try:
+            _darwin_cache.get_or_fetch(
+                ("arrdep-board", board_crs.upper(), 20, "", ""),
+                DARWIN_CACHE_TTL_SECONDS,
+                lambda: _fetch_arrdep_board(
+                    board_crs.upper(), {"numRows": 20}))
+        except Exception:  # noqa: BLE001 — board fetch failing
+            return None       # must not break the search
+        entry = None
+        for full_id, entry in list(_ARRDEP_SERVICES.items()):
+            if str(full_id).startswith(rid):
+                return (full_id, entry["raw"], entry["board_crs"],
+                        entry["board_name"])
+    return None
+
+
+def search_train(number: str, station: str | None = None) -> list[dict]:
+    """Direct UK train lookup by Darwin RID: "11587640" resolves
+    to the train on a board seen recently (or on the hinted
+    station board) — no station search, no filtering on the
+    station. Non-RID input (headcodes, short numbers) returns
+    []: Darwin has no train-number endpoint to resolve them
+    with. Demo mode has no RIDs, so it also returns []."""
+    bare = str(number or "").strip().split()[-1] if number else ""
+    if not re.fullmatch(r"\d{8}", bare or ""):
+        return []
+    if not darwin_configured():
+        return []
+    found = _find_service_by_rid(bare, board_crs=station)
+    if found is None:
+        return []
+    full_id, raw, _board_crs, _board_name = found
+    row = _service_from_darwin(raw, "departure")
+    # Board rows carry no origin: enrich from the details (same
+    # cached row, no extra fetch) so the result reads
+    # "Bedford -> Brighton", not just "-> Brighton".
+    origin = ""
+    try:
+        origin = live_service_details(full_id).get("origin") or ""
+    except Exception:  # noqa: BLE001 — keep the bare row
+        pass
+    return [{
+        "service_id": full_id, "uid": bare, "country": "uk",
+        "operator": row.get("operator") or "",
+        "origin": origin,
+        "destination": row.get("destination") or "",
+        "scheduled": row.get("scheduled") or "",
+        "delay_minutes": row.get("delay_minutes"),
+        "cancelled": bool(row.get("cancelled")),
+    }]
+
+
 def live_service_details(service_id: str) -> dict:
     """Live Darwin service details, derived from the ArrDep board
     — this product has NO GetServiceDetails endpoint (HTTP 500).
@@ -677,7 +758,21 @@ def live_service_details(service_id: str) -> dict:
     _LAST_KNOWN_DETAILS): a running train drops off its origin
     board minutes after departure, and its calling points do
     not change, so the last board row is reused, flagged
-    details_stale, instead of failing the route rebuild."""
+    details_stale, instead of failing the route rebuild. A bare
+    RID ("11587640") is resolved to its full serviceID first,
+    from services seen on a board recently; an RID never seen
+    raises a plain message instead of the old "cannot tell
+    which station board" error."""
+    if re.fullmatch(r"\d{8}", str(service_id or "").strip()):
+        found = _find_service_by_rid(service_id.strip())
+        if found is not None:
+            service_id = found[0]
+        else:
+            raise RuntimeError(
+                "Darwin details unavailable: train "
+                f"{service_id!r} has not been seen on a station "
+                "board recently — open it from a station board "
+                "first")
     entry = _arrdep_cached_service(service_id)
     if entry is None:
         station_crs = _station_crs_from_service_id(service_id)

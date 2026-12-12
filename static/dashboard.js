@@ -1206,7 +1206,7 @@ function rankByRelevance(items, describe) {
            String(describe(b.item).serviceId || '')))
     .map(x => x.item);
 }
-// "Showing 5 of 12 trains — zoom in for more" when LOD hides
+// "5 of 12 trains drawn — zoom in for more" when LOD hides
 // things; hidden entirely when everything fetched is shown or
 // the Other-trains toggle is off (the toggle wins over zoom).
 // Station map zoomed out far enough that the wide-area network
@@ -1214,7 +1214,7 @@ function rankByRelevance(items, describe) {
 // zooming in switches the overlay off, so it cannot reveal
 // MORE trains overall — the network trains vanish while only
 // hub detail grows. "Zoom in for more" is false there (Roma
-// zoom 6, 12 Dec 2026: "Showing 18 of 26 — zoom in for
+// zoom 6, 12 Dec 2026: "18 of 26 trains drawn — zoom in for
 // more", while zooming in would have shown fewer trains).
 function mapIsZoomedOut() {
   try {
@@ -1234,20 +1234,27 @@ function setLodHint(shown, total, noun, suffix) {
   // detail — never promise it reveals more trains.
   const text = suffix || (mapIsZoomedOut()
     ? 'zoom in for more detail' : 'zoom in for more');
-  el.firstChild.textContent = 'Showing ' + shown + ' of ' + total + ' '
-    + noun + ' — ' + text + '.';
+  // "drawn", not "showing": the count is triangles drawn on the
+  // map layer, including ones off-screen after a pan (Bedford,
+  // 12 Dec 2026: "Showing 10 of 17" with ~6 triangles visible
+  // in the viewport). Saying "drawn" states the scope honestly
+  // instead of implying all counted trains are visible.
+  el.firstChild.textContent = shown + ' of ' + total + ' '
+    + noun + ' drawn — ' + text + '.';
   el.style.display = 'block';
 }
 function clearLodHint() { setLodHint(0, 0, 'trains'); }
-// Triangles actually drawn on the map, in the current
-// viewport: the "Showing X of Y" hint must equal this, not the
+// Triangles actually drawn on the map, in the current render:
+// the "X of Y trains drawn" hint must equal this, not the
 // number of trains the code intended to draw (James, 12 Dec
 // 2026: "Showing 10 of 16" with one triangle drawn; replay
 // showed 8 claimed, 4 drawn). A collapsed "+n" cluster badge
 // counts as ONE marker — it shows its train count itself, and
 // zooming in splits it. Trains with no marker (invalid
-// position) or off-screen do not count; the tracked train does
-// (it is a triangle on the map). Callers record each marker's
+// position) do not count; the tracked train does (it is a
+// triangle on the map). Markers off-screen after a pan DO count
+// — the fit is route-wide by design — which is why the hint
+// says "drawn", not "showing". Callers record each marker's
 // latLng in trackMapTrainMarkers.
 function countDrawnTrainMarkers() {
   // The counter counts triangles actually drawn on the map
@@ -2106,7 +2113,8 @@ function parseTrackSearch(raw) {
   if (!q) return {kind: 'empty', query: q};
   const tokens = q.split(' ');
   const isTrainToken = t => /^(?:[A-Za-z]{1,4})?\d{1,6}[A-Za-z]?$/.test(t)
-    || /^\d[A-Za-z]\d{2}$/.test(t);  // UK headcode shape, e.g. 1A23
+    || /^\d[A-Za-z]\d{2}$/.test(t)  // UK headcode shape, e.g. 1A23
+    || /^\d{8}$/.test(t);  // Darwin RID, e.g. 11587640 (12 Dec 2026)
   // Category prefix as its own word: "RJ 84", "EC 36 Venezia",
   // "AVE 03303", "IC 3120", "TGV 6609 Paris". Without this the
   // category word was treated as a station query and "RJ 84"
@@ -2483,7 +2491,16 @@ async function searchTrainDirect(number, seq) {
   const stale = () => seq != null && seq !== trackSearchSeq;
   renderSearchMessage('Looking for train ' + number + '…');
   const cat = number.split(' ').length > 1 ? number.split(' ')[0] : '';
-  const order = ['RJ', 'RJX', 'NJ', 'EN', 'EC'].includes(cat)
+  // An 8-digit Darwin RID is UK-only: ask the UK first, and pass
+  // the board the user is looking at as a lookup hint (the server
+  // fetches it only when the RID is not already in memory — the
+  // result is never filtered on the station, James 6 Dec 2026).
+  const isRid = /^\d{8}$/.test(number);
+  const hintStation = isRid ? currentSearchStation() : null;
+  const hint = hintStation && hintStation.country === 'uk'
+    ? '&station=' + encodeURIComponent(hintStation.key) : '';
+  const order = isRid ? ['uk', 'it', 'at', 'be', 'fr', 'es']
+    : ['RJ', 'RJX', 'NJ', 'EN', 'EC'].includes(cat)
     ? ['at', 'it', 'be', 'fr', 'es']
     : cat === 'TGV' ? ['fr', 'at', 'it', 'be', 'es']
     : ['AVE', 'AVLO', 'AVANT'].includes(cat)
@@ -2685,7 +2702,8 @@ async function searchTrainDirect(number, seq) {
   };
   await Promise.all(order.map(country =>
     api('/api/train-search?country=' + country
-        + '&q=' + encodeURIComponent(number), 7000)
+        + '&q=' + encodeURIComponent(number)
+        + (country === 'uk' ? hint : ''), 7000)
       .then(r => {
         (r.trains || []).forEach(s => {
           if (!s.service_id || seen.has(s.service_id)) return;
@@ -7299,18 +7317,20 @@ function placedTrainMarkerPointsPx() {
 // same nearest-outside sample (Crawley, 12 Dec 2026, 0.0px
 // apart). Slide along the train's own line to the nearest point
 // at least 18px clear of every already-placed train marker;
-// the marker stays on its line. The search is bounded to 60px
-// from the snapped position: a marker must not wander far from
-// its true spot to escape a crowd (Roma, 12 Dec 2026: an
-// unbounded slide moved a train 163px). If no point on the
-// line within 60px qualifies, keep the snapped position.
+// the marker stays on its line. A train with no drawable route
+// (fewer than two mapped stops) has no line: sample a ring
+// around its spot instead, so it still separates. The search is
+// bounded to 60px from the snapped position: a marker must not
+// wander far from its true spot to escape a crowd (Roma, 12 Dec
+// 2026: an unbounded slide moved a train 163px). If no point on
+// the line within 60px qualifies, keep the snapped position.
 // Only runs when the marker actually collides, so the sampling
 // costs nothing for separated trains. Not applied to collapsed
 // "+n" clusters: a cluster IS a deliberate coincidence, and
 // its position fidelity (near the hub) matters more than
 // separation from a nearby single marker.
 function separateFromPlacedMarkers(display, routePts) {
-  if (!display || !trackMap || !routePts || routePts.length < 2) {
+  if (!display || !trackMap) {
     return display;
   }
   const avoid = placedTrainMarkerPointsPx();
@@ -7334,24 +7354,42 @@ function separateFromPlacedMarkers(display, routePts) {
     || x + r < box.left || x - r > box.right
     || y + r < box.top || y - r > box.bottom;
   let best = null, bestD2 = Infinity;
-  for (let i = 1; i < routePts.length; i++) {
-    let a, b;
-    try {
-      a = trackMap.latLngToContainerPoint(routePts[i - 1]);
-      b = trackMap.latLngToContainerPoint(routePts[i]);
-    } catch (e) { continue; }
-    const segLen = Math.hypot(b.x - a.x, b.y - a.y);
-    const steps = Math.max(1, Math.ceil(segLen / 4));
-    for (let k = 0; k <= steps; k++) {
-      const x = a.x + (b.x - a.x) * k / steps;
-      const y = a.y + (b.y - a.y) * k / steps;
-      if (!clearOfBox(x, y)) continue;
-      if (!avoid.every(q => Math.hypot(x - q.x, y - q.y) >= 18)) {
-        continue;
+  const consider = (x, y) => {
+    if (!clearOfBox(x, y)) return;
+    if (!avoid.every(q => Math.hypot(x - q.x, y - q.y) >= 18)) return;
+    const d2 = (x - pt.x) * (x - pt.x) + (y - pt.y) * (y - pt.y);
+    if (d2 > 60 * 60) return;
+    if (d2 < bestD2) { bestD2 = d2; best = [x, y]; }
+  };
+  if (routePts && routePts.length >= 2) {
+    for (let i = 1; i < routePts.length; i++) {
+      let a, b;
+      try {
+        a = trackMap.latLngToContainerPoint(routePts[i - 1]);
+        b = trackMap.latLngToContainerPoint(routePts[i]);
+      } catch (e) { continue; }
+      const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+      const steps = Math.max(1, Math.ceil(segLen / 4));
+      for (let k = 0; k <= steps; k++) {
+        consider(a.x + (b.x - a.x) * k / steps,
+          a.y + (b.y - a.y) * k / steps);
       }
-      const d2 = (x - pt.x) * (x - pt.x) + (y - pt.y) * (y - pt.y);
-      if (d2 > 60 * 60) continue;
-      if (d2 < bestD2) { bestD2 = d2; best = [x, y]; }
+    }
+  } else {
+    // No drawable route (fewer than two mapped stops): there
+    // is no line to slide along, so sample a ring around the
+    // spot instead. The position is already an estimate; a
+    // <=60px nudge keeps triangles clickable and distinct
+    // rather than stacked 0.0px apart (Luton pair, 12 Dec
+    // 2026: one of the pair had no drawn route, so the slide
+    // was skipped entirely).
+    for (const radius of [22, 34, 48, 60]) {
+      for (let k = 0; k < 12; k++) {
+        const a = (2 * Math.PI * k) / 12;
+        consider(pt.x + radius * Math.cos(a),
+          pt.y + radius * Math.sin(a));
+      }
+      if (best) break;
     }
   }
   if (!best) return display;
@@ -7375,20 +7413,27 @@ function stationLabelBoxesPx() {
   const boxes = [];
   const hub = hubLabelBoxPx();
   if (hub) boxes.push(hub);
-  const add = (lat, lon, name) => {
+  // A station label flipped below its marker (Crawley, 12 Dec
+  // 2026) keeps trains clear below it too, not just above: use
+  // the tooltip's real direction when one is bound.
+  const add = (lat, lon, name, direction) => {
     if (!validLatLon([lat, lon]) || !name) return;
     let p;
     try { p = trackMap.latLngToContainerPoint([lat, lon]); }
     catch (e) { return; }
-    const halfW = Math.min(110, Math.max(34,
-      (String(name).length * 6.5 + 12) / 2));
-    boxes.push({left: p.x - halfW, right: p.x + halfW,
-      top: p.y - 34, bottom: p.y - 4});
+    boxes.push(stationLabelBoxFor(p, name, direction));
   };
   (trackMapStationMarkers || []).forEach(m => {
     const ll = m.marker && m.marker.getLatLng
       && m.marker.getLatLng();
-    if (ll) add(ll.lat, ll.lng, m.name);
+    if (!ll) return;
+    let dir = 'top';
+    try {
+      const tip = m.marker.getTooltip && m.marker.getTooltip();
+      if (tip && tip.options && tip.options.permanent
+          && tip.options.direction) dir = tip.options.direction;
+    } catch (e) { /* top estimate stands */ }
+    add(ll.lat, ll.lng, m.name, dir);
   });
   // Other-station dots carry their name in the marker title.
   try {
@@ -7423,6 +7468,103 @@ function boxesOverlapPx(a, b, margin) {
   return a.left - m < b.right && a.right + m > b.left
     && a.top - m < b.bottom && a.bottom + m > b.top;
 }
+// Pixel box of a station label at a screen point, honouring
+// its real direction ('bottom' labels sit below their marker).
+function stationLabelBoxFor(pt, text, direction) {
+  const halfW = Math.min(110, Math.max(34,
+    (String(text).length * 6.5 + 12) / 2));
+  return direction === 'bottom'
+    ? {left: pt.x - halfW, right: pt.x + halfW,
+       top: pt.y + 12, bottom: pt.y + 31}
+    : {left: pt.x - halfW, right: pt.x + halfW,
+       top: pt.y - 34, bottom: pt.y - 4};
+}
+// Pixel boxes of the permanent labels actually on the map RIGHT
+// NOW, computed live from marker positions — never a stale list
+// from an earlier viewport. Dot labels used to be checked
+// against placedStationLabelBoxes, which is only rebuilt when
+// the graph renders; after a pan (moveend re-renders dots but
+// not the graph) those boxes were from the pre-pan viewport, so
+// a dot label landed on top of the graph label it was meant to
+// clear — Gatwick Airport doubled at Three Bridges, 12 Dec
+// 2026 — and a station pill landed on a train destination
+// pill. Live positions are always current, so both orders
+// (graph first, dots first) are covered.
+function permanentLabelBoxesPx() {
+  const boxes = [];
+  if (!trackMap) return boxes;
+  const addMarker = m => {
+    if (!m || !m.getTooltip) return;
+    const tip = m.getTooltip();
+    if (!tip || !tip.options || !tip.options.permanent) return;
+    const text = String(tip.getContent ? tip.getContent() : '');
+    if (!text) return;
+    const ll = m.getLatLng && m.getLatLng();
+    if (!ll) return;
+    let pt;
+    try { pt = trackMap.latLngToContainerPoint([ll.lat, ll.lng]); }
+    catch (e) { return; }
+    if (!pt || !isFinite(pt.x) || !isFinite(pt.y)) return;
+    const isStation = String(tip.options.className || '')
+      .includes('lod-station-label');
+    boxes.push(isStation
+      ? stationLabelBoxFor(pt, text, tip.options.direction)
+      : trainLabelBoxPx(pt, text, tip.options.direction || 'top'));
+  };
+  (trackMapStationMarkers || []).forEach(m => addMarker(m.marker));
+  (trackMapTrainMarkers || []).forEach(m => addMarker(m.marker));
+  try {
+    if (otherStationLayer && otherStationLayer.eachLayer) {
+      otherStationLayer.eachLayer(layer => addMarker(layer));
+    }
+  } catch (e) { /* dots layer not up yet */ }
+  return boxes;
+}
+// Name comparison for labels: lowercase, alphanumerics only,
+// so "Elstree & Borehamwood" matches the dot's "Elstree
+// Borehamwood" and "London St Pancras (Intl)" matches "St
+// Pancras". Shared by trainLabelDirection and the graph loop.
+function normLabelText(s) {
+  return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+}
+// Is there already a permanent label for this station name
+// near this point (within 60px)? A graph label for a station
+// whose dot label is already on the map must be skipped
+// outright — flipping it below would leave TWO labels for the
+// same station (Gatwick Airport doubled, 12 Dec 2026: the dot
+// label sits above, the graph label would sit below).
+function hasPermanentLabelNamed(name, lat, lon) {
+  if (!trackMap || !name) return false;
+  const want = normLabelText(name);
+  if (!want) return false;
+  let pt;
+  try { pt = trackMap.latLngToContainerPoint([lat, lon]); }
+  catch (e) { return false; }
+  if (!pt || !isFinite(pt.x) || !isFinite(pt.y)) return false;
+  let found = false;
+  const check = m => {
+    if (found || !m || !m.getTooltip) return;
+    const tip = m.getTooltip();
+    if (!tip || !tip.options || !tip.options.permanent) return;
+    const text = String(tip.getContent ? tip.getContent() : '');
+    if (normLabelText(text) !== want) return;
+    const ll = m.getLatLng && m.getLatLng();
+    if (!ll) return;
+    let q;
+    try { q = trackMap.latLngToContainerPoint([ll.lat, ll.lng]); }
+    catch (e) { return; }
+    if (q && isFinite(q.x) && isFinite(q.y)
+        && Math.hypot(q.x - pt.x, q.y - pt.y) <= 60) found = true;
+  };
+  (trackMapStationMarkers || []).forEach(m => check(m.marker));
+  (trackMapTrainMarkers || []).forEach(m => check(m.marker));
+  try {
+    if (otherStationLayer && otherStationLayer.eachLayer) {
+      otherStationLayer.eachLayer(layer => check(layer));
+    }
+  } catch (e) { /* dots layer not up yet */ }
+  return found;
+}
 // Permanent train labels placed so far in the current render:
 // a train label must clear not only station names but also
 // other train labels (Three Bridges, 12 Dec 2026: "Cambridge"
@@ -7446,6 +7588,45 @@ function trainLabelDirection(display, text) {
   try { pt = trackMap.latLngToContainerPoint(display); }
   catch (e) { return 'top'; }
   if (!pt || !isFinite(pt.x) || !isFinite(pt.y)) return 'top';
+  // A train label that just repeats a station name right next
+  // to that station's own label adds nothing — the station
+  // already says it (Gatwick Airport, 12 Dec 2026: a train to
+  // Gatwick sat just north of the station, its destination
+  // pill stacked on the station pill). Hover-only instead.
+  // "&" and punctuation are ignored, so "Elstree &
+  // Borehamwood" matches the dot's "Elstree Borehamwood".
+  const normName = normLabelText;
+  const want = normName(String(text || '')
+    .replace(/ \(not yet departed\)$/, ''));
+  if (want) {
+    let dup = false;
+    const near = (lat, lon, name) => {
+      if (dup || !validLatLon([lat, lon]) || !name) return;
+      if (normName(name) !== want) return;
+      let q;
+      try { q = trackMap.latLngToContainerPoint([lat, lon]); }
+      catch (e) { return; }
+      if (q && isFinite(q.x) && isFinite(q.y)
+          && Math.hypot(q.x - pt.x, q.y - pt.y) <= 60) dup = true;
+    };
+    (trackMapStationMarkers || []).forEach(m => {
+      const ll = m.marker && m.marker.getLatLng
+        && m.marker.getLatLng();
+      if (ll) near(ll.lat, ll.lng, m.name);
+    });
+    try {
+      if (otherStationLayer && otherStationLayer.eachLayer) {
+        otherStationLayer.eachLayer(layer => {
+          if (layer && layer.getLatLng && layer.options
+              && layer.options.title) {
+            const ll = layer.getLatLng();
+            near(ll.lat, ll.lng, layer.options.title);
+          }
+        });
+      }
+    } catch (e) { /* dots layer not up yet */ }
+    if (dup) return null;
+  }
   const stationBoxes = stationLabelBoxesPx();
   // A placed train box identical to the candidate is this same
   // label re-derived (e.g. a direct call after the render) —
@@ -7934,7 +8115,13 @@ function renderOtherStationDots() {
     // In station view a dot label must also clear the labels
     // the graph and the trains already placed (a dot at the
     // same place as a graph node would otherwise draw its name
-    // on top of the node's label).
+    // on top of the node's label). The boxes are computed live
+    // from the markers on the map NOW — the old check read
+    // placedStationLabelBoxes, rebuilt only when the graph
+    // renders, so after a pan the boxes were from the pre-pan
+    // viewport and a dot label landed on a graph/train label
+    // (Gatwick Airport doubled; Brighton pill over a Horsham
+    // destination pill, 12 Dec 2026).
     let dotBoxClear = true;
     if (wantLabel && trackMode === 'station' && trackMap) {
       try {
@@ -7944,8 +8131,7 @@ function renderOtherStationDots() {
             (String(d.name).length * 6.5 + 12) / 2));
           const box = {left: dp.x - halfW, right: dp.x + halfW,
             top: dp.y - 34, bottom: dp.y - 4};
-          dotBoxClear = !placedStationLabelBoxes
-            .concat(placedTrainLabelBoxes)
+          dotBoxClear = !permanentLabelBoxesPx()
             .some(b => boxesOverlapPx(box, b, 2));
         }
       } catch (e) { /* keep the label; spacing still applies */ }
@@ -8349,12 +8535,15 @@ function corridorChain(p, q, cands) {
 function corridorDeviationCap(len) {
   // Genuine bends top out at a 0.23 deviation/length ratio
   // (Taormina off the Reggio->Siracusa chord, 12 Dec 2026);
-  // wrong-railway hubs sit at 0.47+ (St Albans 0.50, Watford
-  // 0.71 off Finsbury Park->Stevenage). 0.30 splits them.
+  // wrong-railway hubs sit at 0.29+ (St Albans 0.50, Watford
+  // 0.71 off Finsbury Park->Stevenage; Watford 0.299 off
+  // Luton Airport Parkway->St Pancras, 12 Dec 2026 — the old
+  // 0.30 cap admitted it onto the Midland Main Line leg).
+  // 0.25 splits them with margin either way.
   // Near-endpoint hubs are excluded separately by the t-floor
   // below (West Hampstead Thameslink is only 0.25 off the
   // chord but sits at t=0.02, essentially on the origin).
-  return Math.min(1.6, 0.30 * len);
+  return Math.min(1.6, 0.25 * len);
 }
 // A corridor detour must stay within 30% of the direct leg
 // (+5km slack): Finsbury Park -> Stevenage via Watford/St
@@ -9075,6 +9264,11 @@ function renderStationLinesMap(fit) {
       passedShown: false});
   });
   placedStationLabelBoxes = [];
+  // Labels the dots already placed (dots render on moveend
+  // without a graph re-render, so a dot label can already sit
+  // where a graph label wants to go — the graph must clear it,
+  // not just other graph labels).
+  const dotLabelBoxes = permanentLabelBoxesPx();
   labelCandidates
     .sort((a, b) => (b.node.isHub ? 1 : 0) - (a.node.isHub ? 1 : 0))
     .forEach(({marker, node}) => {
@@ -9082,17 +9276,37 @@ function renderStationLinesMap(fit) {
       try { p = trackMap.latLngToContainerPoint([node.lat, node.lon]); }
       catch (e) { return; }
       if (!p || !isFinite(p.x) || !isFinite(p.y)) return;
-      const halfW = Math.min(110, Math.max(34,
-        (String(node.name).length * 6.5 + 12) / 2));
-      const box = {left: p.x - halfW, right: p.x + halfW,
-        top: p.y - 34, bottom: p.y - 4};
-      if (placedStationLabelBoxes.some(b => boxesOverlapPx(box, b, 2))) {
+      const clear = box => !placedStationLabelBoxes
+        .concat(dotLabelBoxes)
+        .some(b => boxesOverlapPx(box, b, 2));
+      const topBox = stationLabelBoxFor(p, node.name, 'top');
+      const bottomBox = stationLabelBoxFor(p, node.name, 'bottom');
+      // A station whose label is already on the map (a dot
+      // label drawn before the graph landed) needs no second
+      // one — skip it outright rather than flipping below and
+      // doubling it (Gatwick Airport, 12 Dec 2026).
+      if (hasPermanentLabelNamed(node.name, node.lat, node.lon)) {
+        marker.bindTooltip(node.name,
+          {direction: 'top', interactive: false});
         return;
       }
-      placedStationLabelBoxes.push(box);
-      marker.bindTooltip(node.name, {permanent: true, direction: 'top',
-        className: 'lod-label lod-station-label'
-          + (node.isHub ? ' lod-hub-label' : ''), interactive: false});
+      // A label that would sit on the hub label (Crawley, 12 Dec
+      // 2026: half-hidden under Three Bridges) flips below its
+      // marker first; only when both sides collide does it drop
+      // to hover-only, so the name is never painted half-hidden
+      // and never lost entirely.
+      let dir = null;
+      if (clear(topBox)) dir = 'top';
+      else if (clear(bottomBox)) dir = 'bottom';
+      if (dir) {
+        placedStationLabelBoxes.push(dir === 'top' ? topBox : bottomBox);
+        marker.bindTooltip(node.name, {permanent: true, direction: dir,
+          className: 'lod-label lod-station-label'
+            + (node.isHub ? ' lod-hub-label' : ''), interactive: false});
+      } else {
+        marker.bindTooltip(node.name,
+          {direction: 'top', interactive: false});
+      }
     });
   if (showOthers) {
     const trains = tierGraph.trains;

@@ -143,8 +143,11 @@ function trainMarkers(w) {
 }
 function labelBoxes(w) {
   // Every visible permanent label, with the app's own box
-  // estimates: station/dot labels use the station estimate,
-  // train labels use trainLabelBoxPx.
+  // estimates: station/dot labels use the station estimate
+  // with the label's REAL direction (a label flipped below
+  // its marker uses the bottom box — measuring it as top
+  // invents an overlap with the hub, e.g. Crawley at Three
+  // Bridges, 12 Dec 2026), train labels use trainLabelBoxPx.
   const map = w.ensureTrackMap();
   const out = [];
   const seen = new Set();
@@ -165,8 +168,11 @@ function labelBoxes(w) {
       if (isStation) {
         const halfW = Math.min(110, Math.max(34,
           (text.length * 6.5 + 12) / 2));
-        box = {left: pt.x - halfW, right: pt.x + halfW,
-          top: pt.y - 34, bottom: pt.y - 4};
+        box = (tip.options.direction || 'top') === 'bottom'
+          ? {left: pt.x - halfW, right: pt.x + halfW,
+             top: pt.y + 12, bottom: pt.y + 31}
+          : {left: pt.x - halfW, right: pt.x + halfW,
+             top: pt.y - 34, bottom: pt.y - 4};
       } else {
         box = w.trainLabelBoxPx(pt, text,
           tip.options.direction || 'top');

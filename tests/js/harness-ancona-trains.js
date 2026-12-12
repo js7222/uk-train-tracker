@@ -27,8 +27,8 @@ function service(uid, origin, destination, offsetMins) {
     platform:'1', operator:'Trenitalia', country:'it',
     cancelled:false, status:'On time'};
 }
-// 10 board trains: default tier draws 8, so Showing must read
-// 8 of 10 (truthful count of triangles actually drawn).
+// 10 board trains: default tier draws 8, so the counter must read
+// 8 of 10 trains drawn (truthful count of triangles actually drawn).
 const DEPS = [
   service('8820', 'Ancona', 'Milano Centrale', -30),
   service('4219', 'Ancona', 'Pescara', 10),
@@ -130,8 +130,8 @@ const HASH = view => '#pane=track&mode=station&country=it'
   check('fallback line: departed/approaching trains off hub on spines',
     offHub.length >= 2, 'offHub=' + offHub.length);
   const hint = d.getElementById('lodHint');
-  check('Showing X of Y truthful (8 of 10)',
-    /Showing 8 of 10 trains/.test(hint ? hint.textContent : ''),
+  check('counter truthful (8 of 10)',
+    /8 of 10 trains drawn/.test(hint ? hint.textContent : ''),
     hint && hint.textContent);
   // Toggle off hides triangles, on restores them.
   const toggle = d.getElementById('showOthersToggle');
@@ -172,8 +172,8 @@ const HASH = view => '#pane=track&mode=station&country=it'
   check('fallback map: board train markers drawn',
     mapMarkers.length === 8, 'markers=' + mapMarkers.length);
   const mapHint = d.getElementById('lodHint');
-  check('map Showing X of Y truthful (8 of 10)',
-    /Showing 8 of 10 trains/.test(mapHint ? mapHint.textContent : ''),
+  check('map counter truthful (8 of 10)',
+    /8 of 10 trains drawn/.test(mapHint ? mapHint.textContent : ''),
     mapHint && mapHint.textContent);
   w.close();
 

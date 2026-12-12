@@ -130,7 +130,7 @@ function drawnPolyline(w, route) {
   check('station: train triangles appear', markers.length >= 2,
     'only ' + markers.length + ' markers in 20s');
   const hintText = (d.getElementById('lodHint').textContent || '').trim();
-  const hm = /Showing (\d+) of (\d+)/.exec(hintText);
+  const hm = /(\d+) of (\d+) trains drawn/.exec(hintText);
   const bounds = w.ensureTrackMap().getBounds().pad(0.05);
   const inView = markers.filter(m =>
     bounds.contains(w.L.latLng(m.latLng.lat, m.latLng.lng)));

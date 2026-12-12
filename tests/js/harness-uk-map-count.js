@@ -106,7 +106,7 @@ function trainMarkers(w) {
 }
 function hintClaimed(d) {
   const text = (d.getElementById('lodHint').textContent || '').trim();
-  const m = /Showing (\d+) of (\d+)/.exec(text);
+  const m = /(\d+) of (\d+) trains drawn/.exec(text);
   return m ? {shown: Number(m[1]), total: Number(m[2]), text}
     : {shown: null, total: null, text};
 }
