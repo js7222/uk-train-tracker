@@ -281,6 +281,7 @@ def _viewport_network(south: float, west: float, north: float,
         by_name.setdefault((d["country"], _norm_name(d["name"])), d)
         by_name.setdefault(("", _norm_name(d["name"])), d)
     routes: list[dict] = []
+    network_trains: list[dict] = []
     partial = False
     # Board fan-out only zoomed out and live (an anchored/replay
     # moment has no live boards to draw from); UK hubs have no
@@ -319,6 +320,49 @@ def _viewport_network(south: float, west: float, north: float,
                 if not (south - 1 <= dest["lat"] <= north + 1
                         and west - 1 <= dest["lon"] <= east + 1):
                     continue
+                # Network train (James, 12 Dec 2026): zoomed-out
+                # trains on IMPORTANT routes elsewhere in the
+                # viewport, not only through the hub — long-distance
+                # services (IC+ category) from other hubs. Position
+                # is estimated along the hub->destination edge at a
+                # nominal 100km/h from the scheduled departure
+                # (same honest estimate as board-spine trains),
+                # flagged estimated:true; the routed line replaces
+                # it on selection.
+                bonus = _category_bonus(svc.get("uid"))
+                if bonus >= 10.0:
+                    tz = TZ.get(hub["country"], ZoneInfo("UTC"))
+                    now_dt = datetime.now(tz)
+                    dep_ts = _hhmm_to_ts(
+                        svc.get("expected") or svc.get("scheduled") or "",
+                        tz, now_dt)
+                    dist_km = math.hypot(
+                        (dest["lat"] - hub["lat"]) * 110.57,
+                        (dest["lon"] - hub["lon"]) * 111.32
+                        * math.cos(hub["lat"] * math.pi / 180))
+                    dur_s = max(600.0, dist_km / 100.0 * 3600.0)
+                    prog = 0.0
+                    if dep_ts is not None:
+                        prog = min(0.95, max(0.0, (int(now_dt.timestamp())
+                                                    - dep_ts) / dur_s))
+                    network_trains.append({
+                        "label": svc.get("uid") or "",
+                        "service_id": svc.get("service_id") or "",
+                        "operator": svc.get("operator") or "",
+                        "origin": hub["name"], "country": hub["country"],
+                        "destination": dest["name"],
+                        "from_lat": hub["lat"], "from_lon": hub["lon"],
+                        "to_lat": dest["lat"], "to_lon": dest["lon"],
+                        "scheduled": svc.get("scheduled") or "",
+                        "delay_minutes": svc.get("delay_minutes") or 0,
+                        "lat": round(hub["lat"] + (dest["lat"] - hub["lat"])
+                                     * prog, 5),
+                        "lon": round(hub["lon"] + (dest["lon"] - hub["lon"])
+                                     * prog, 5),
+                        "progress": round(prog, 3),
+                        "estimated": True,
+                        "category_bonus": bonus,
+                    })
                 key = (hub["name"], dest["name"])
                 entry = counts.get(key)
                 if entry is None:
@@ -332,11 +376,25 @@ def _viewport_network(south: float, west: float, north: float,
                 entry["trains"] += 1
         pool.shutdown(wait=False)
         routes = sorted(counts.values(), key=lambda r: -r["trains"])[:60]
+        # Relevance-ranked, deduped network trains: long-distance
+        # first, then earliest departure.
+        seen_ids: set[str] = set()
+        ranked_trains = []
+        for t in sorted(network_trains,
+                        key=lambda t: (-t["category_bonus"], t["label"])):
+            key_id = t["service_id"] or (t["country"] + ":" + t["label"]
+                                         + ":" + t["origin"])
+            if key_id in seen_ids:
+                continue
+            seen_ids.add(key_id)
+            ranked_trains.append(t)
+        network_trains = ranked_trains[:12]
     return {"hubs": [{"name": h["name"], "country": h["country"],
                       "lat": h["lat"], "lon": h["lon"],
                       "code": h.get("code") or "", "imp": h.get("imp", 5)}
                      for h in hubs],
-            "routes": routes, "zoom": zoom, "partial": partial,
+            "routes": routes, "trains": network_trains,
+            "zoom": zoom, "partial": partial,
             "generated_at": datetime.now(
                 ZoneInfo("UTC")).isoformat()}
 

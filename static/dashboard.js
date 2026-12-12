@@ -1000,23 +1000,61 @@ let showStations = true;  // "Other stations" toggle (never the
 // popular routes/most traffic." Five detail tiers (0 = furthest
 // out, 4 = closest in); tier 2 is the default and matches the
 // pre-LOD appearance exactly (8 other trains / 5 branches /
-// 12 station trains / 6 representative routes). A ranked
+// 8 station trains / 6 representative routes). A ranked
 // SUPERSET is fetched once (12 nearby others, 18 station board
 // trains, 8 representative routes — all through the existing
 // caches) and zoom only filters what is already on hand: no
 // refetch on zoom, least relevant hidden first.
+// Zoomed-out density (James, 12 Dec 2026: Roma at zoom ~6
+// showed only 4 of 18 trains): tier 0 no longer thins to 4 —
+// it shows 9, and a graduated far-zoom cap (see
+// stationTrainCapForTier / othersCapForTier) thins further
+// only as the absolute zoom drops below tier 0 (zoom 6: 8,
+// zoom 5: 6), so zooming out shows MORE trains, not fewer,
+// until the map is genuinely continent-wide.
 //   others:        other trains drawn in Train view
 //   branches:      branch lines drawn (of those others)
 //   stationTrains: board trains drawn in Station view
 //   repRoutes:     representative routes merged into the graph
 //   scale:         line/graph diagram scale (scrolls when > 1)
 const LOD_TIERS = [
-  {others: 2,  branches: 1, stationTrains: 4,  repRoutes: 3, graphNodes: 18, scale: 0.72},
-  {others: 4,  branches: 3, stationTrains: 6,  repRoutes: 4, graphNodes: 24, scale: 0.86},
-  {others: 8,  branches: 5, stationTrains: 8,  repRoutes: 6, graphNodes: 24, scale: 1},
+  {others: 4,  branches: 2, stationTrains: 9,  repRoutes: 4, graphNodes: 20, scale: 0.72},
+  {others: 6,  branches: 3, stationTrains: 10, repRoutes: 5, graphNodes: 24, scale: 0.86},
+  {others: 8,  branches: 5, stationTrains: 8, repRoutes: 6, graphNodes: 24, scale: 1},
   {others: 12, branches: 6, stationTrains: 14, repRoutes: 8, graphNodes: 34, scale: 1.35},
   {others: 12, branches: 8, stationTrains: 18, repRoutes: 8, graphNodes: 42, scale: 1.8},
 ];
+// Graduated caps by steps out from the fit zoom (0 = fit):
+// station trains 12 / 10 / 9 / 8 / 6 / 5, other trains
+// 8 / 6 / 5 / 4 / 3 / 2. Tier alone cannot tell zoom 5 from
+// zoom 6 (both clamp to tier 0), so the absolute Leaflet zoom
+// (map view) supplies the steps-out count when available;
+// the line view falls back to the tier difference.
+const STATION_TRAINS_BY_STEPS_OUT = [12, 10, 9, 8, 8, 6];
+const OTHERS_BY_STEPS_OUT = [8, 6, 5, 4, 4, 3];
+function stepsOutFromFit() {
+  if (trackView === 'map' && trackMap && trackMap.getZoom
+      && mapBaseZoom != null) {
+    try {
+      return Math.max(0, Math.round(mapBaseZoom - trackMap.getZoom()));
+    } catch (e) { /* fall through to tier */ }
+  }
+  return Math.max(0, LOD_DEFAULT_TIER - currentLodTier());
+}
+function stationTrainCapForTier(tier) {
+  const cfg = lodTierConfig(tier);
+  const steps = stepsOutFromFit();
+  if (steps <= 0) return cfg.stationTrains;
+  return STATION_TRAINS_BY_STEPS_OUT[Math.min(steps,
+    STATION_TRAINS_BY_STEPS_OUT.length - 1)];
+}
+function othersCapForTier(tier) {
+  const cfg = lodTierConfig(tier);
+  const steps = stepsOutFromFit();
+  if (steps <= 0) return cfg.others;
+  return OTHERS_BY_STEPS_OUT[Math.min(steps,
+    OTHERS_BY_STEPS_OUT.length - 1)];
+}
 const LOD_DEFAULT_TIER = 2;
 let diagramZoom = 0;      // line/graph zoom step, -2..+2 (tier - 2)
 // Geometric line-diagram zoom (James 12:47: "add a zoom in and
@@ -1027,6 +1065,9 @@ let lineZoom = {scale: 1, fitScale: 1, tx: 0, ty: 0, key: ''};
 let lineFocus = null;     // {x, y} hub/tracked point, layout px
 let mapBaseZoom = null;   // Leaflet zoom the current view fitted at
 let mapLodTier = LOD_DEFAULT_TIER;
+let mapLodStepsOut = 0;  // steps out from fit zoom; tier alone
+// cannot tell zoom 5 from zoom 6 (both clamp to tier 0), so a
+// zoom step that changes only the graduated cap still re-renders.
 let mapZoomTimer = null;
 // Selection whose geography the map must fit on next render.
 // Set ONLY on train/station change (never on refresh), so a
@@ -1083,7 +1124,7 @@ function fitMapBounds(pts, focus, cap) {
   if (!trackMap.getBoundsZoom && trackMap.getZoom) {
     mapBaseZoom = trackMap.getZoom();
   }
-  mapLodTier = LOD_DEFAULT_TIER;
+  mapLodTier = LOD_DEFAULT_TIER; mapLodStepsOut = 0;
 }
 function currentLodTier() {
   return trackView === 'map' ? mapLodTier : diagramZoom + LOD_DEFAULT_TIER;
@@ -1407,11 +1448,14 @@ function onMapZoomEnd() {
   if (mapBaseZoom == null) mapBaseZoom = zoom;
   const tier = Math.max(0, Math.min(LOD_TIERS.length - 1,
     LOD_DEFAULT_TIER + Math.round(zoom - mapBaseZoom)));
+  const stepsOut = mapBaseZoom == null ? 0
+    : Math.max(0, Math.round(mapBaseZoom - zoom));
   updateZoomButtons();
-  if (tier === mapLodTier) return;
+  if (tier === mapLodTier && stepsOut === mapLodStepsOut) return;
   clearTimeout(mapZoomTimer);
   mapZoomTimer = setTimeout(() => {
     mapLodTier = tier;
+    mapLodStepsOut = stepsOut;
     if (trackView === 'map') {
       renderTrackView(trackData ? trackData.tracked : null, false,
         trackData ? trackData.others || [] : []);
@@ -4787,7 +4831,11 @@ function stationGraphForTier(tier) {
 function stationGraphForTierOn(obj, tier) {
   const cfg = lodTierConfig(tier);
   obj.graphCache = obj.graphCache || {};
-  if (!obj.graphCache[tier]) {
+  // Cache key includes steps-out: tier alone cannot tell zoom
+  // 5 from zoom 6 (both clamp to tier 0), so a zoom-6 graph
+  // must not be reused at zoom 5 with the zoom-6 cap.
+  const cacheKey = tier + ':' + stepsOutFromFit();
+  if (!obj.graphCache[cacheKey]) {
     // East-corridor and Ancona-north spines (Roma) are
     // reserved a slot at every tier: appended after real
     // lines they sat at index 7 and the default tier's
@@ -4806,12 +4854,12 @@ function stationGraphForTierOn(obj, tier) {
     const hubPt = obj.hub && validLatLon([obj.hub.lat, obj.hub.lon])
       ? [obj.hub.lat, obj.hub.lon] : null;
     const trains = selectStationTrainsDistributed(
-      obj.trains, cfg.stationTrains, hubPt);
-    obj.graphCache[tier] = {
+      obj.trains, stationTrainCapForTier(tier), hubPt);
+    obj.graphCache[cacheKey] = {
       graph: buildStationGraph(obj.hub, lines, trains, cfg.graphNodes, tier),
       trains: trains};
   }
-  return obj.graphCache[tier];
+  return obj.graphCache[cacheKey];
 }
 // Station graph data: representative routes (departures grouped
 // by destination, ranked by traffic, top 8 — arrivals grouped by
@@ -6210,8 +6258,9 @@ function classifyFetched(main, tier) {
   // not clustered around the tracked train — corridor trains
   // further down the route stay represented at default zoom.
   const mainN = (main.stations || []).length;
+  const othersCap = othersCapForTier(tier == null ? currentLodTier() : tier);
   let restSelected;
-  if (mainN >= 10 && rest.length > cfg.others) {
+  if (mainN >= 10 && rest.length > othersCap) {
     const quarterOf = c => {
       const shared = c.cls.shared || [];
       const pos = shared.length
@@ -6223,17 +6272,17 @@ function classifyFetched(main, tier) {
     rest.forEach(c => buckets[quarterOf(c)].push(c));
     restSelected = [];
     let added = true;
-    while (restSelected.length < cfg.others && added) {
+    while (restSelected.length < othersCap && added) {
       added = false;
       for (const bucket of buckets) {
-        if (bucket.length && restSelected.length < cfg.others) {
+        if (bucket.length && restSelected.length < othersCap) {
           restSelected.push(bucket.shift());
           added = true;
         }
       }
     }
   } else {
-    restSelected = rest.slice(0, cfg.others);
+    restSelected = rest.slice(0, othersCap);
   }
   const fetched = sameRoute.concat(restSelected);
   // Empty branches are clutter (James, 3876 line view: branch
@@ -6615,7 +6664,7 @@ function renderStationPlaceholder() {
   mapZoomFocus = hubPt;
   trackMap.setView(hubPt, 9, {animate: false});
   mapBaseZoom = 9;
-  mapLodTier = LOD_DEFAULT_TIER;
+  mapLodTier = LOD_DEFAULT_TIER; mapLodStepsOut = 0;
   const marker = L.marker(hubPt,
     {icon: mapStationIcon({name: trackSelected.name}, false, true, false),
      zIndexOffset: 600})
@@ -6643,6 +6692,18 @@ function renderStationLines(fit) {
 // The tracked train stays at its true position, prominent on
 // top; the others ring around it. Returns {positions, spread}
 // where positions are the display lat/lon per train, same order.
+// Spread radius in screen terms: clustered trains must end up
+// at least ~24px apart (a 20px triangle plus a gap), whatever
+// the zoom — a fixed degree radius is ~7px at zoom 6 and ~60px
+// zoomed in. 28px of radius puts two ring neighbours ~48px
+// apart and adjacent ring members >24px apart.
+function spreadRadiusDeg(spanLat) {
+  let h = 600;
+  try {
+    if (trackMap && trackMap.getSize) h = trackMap.getSize().y || 600;
+  } catch (e) { /* viewless map */ }
+  return (spanLat || 0.1) / h * 28;
+}
 function spreadTrainPositions(trains, radiusDeg) {
   const valid = trains.map(t => t.position
     && validLatLon([t.position.lat, t.position.lon]));
@@ -6670,28 +6731,40 @@ function spreadTrainPositions(trains, radiusDeg) {
     const centre = idx.find(i => trains[i].isTracked);
     const ring = idx.filter(i => i !== centre);
     const r = radiusDeg || 0.0022;
+    // r is the 28px radius (see spreadRadiusDeg): 24px in the
+    // same units, the minimum gap between two 20px triangles.
+    const px24 = r * 24 / 28;
     ring.forEach((trainIdx, k) => {
       const bearing = trains[trainIdx].bearingDeg;
       if (bearing != null && isFinite(bearing)) {
         // Spread ALONG the route axis (bearing = CSS deg from
         // east), never a ring: at Trieste the ring put hub
         // triangles SW in the sea (James 14:40). Offsets stay
-        // on the arriving/departing line, max r from true pos.
+        // on the arriving/departing line; slots are at least
+        // 24px apart, even if that pushes the outer trains
+        // further than r from the true position.
         const rad = bearing * Math.PI / 180;
+        const step = ring.length > 1
+          ? Math.max(2 * r / Math.max(1, ring.length - 1), px24)
+          : r;
         const off = ring.length > 1
-          ? (k - (ring.length - 1) / 2)
-            * (2 * r / Math.max(1, ring.length - 1))
+          ? (k - (ring.length - 1) / 2) * step
           : r;
         positions[trainIdx] = [
           trains[trainIdx].position.lat - Math.sin(rad) * off,
           trains[trainIdx].position.lon + Math.cos(rad) * off];
         return;
       }
+      // Ring: enlarge the radius until adjacent members are
+      // at least 24px apart (chord 2*R*sin(pi/n) >= px24).
+      const effR = ring.length > 1
+        ? Math.max(r, px24 / (2 * Math.sin(Math.PI / ring.length)))
+        : r;
       const angle = (2 * Math.PI * k) / ring.length
         + (centre != null ? Math.PI / 4 : 0);
       positions[trainIdx] = [
-        trains[trainIdx].position.lat + r * Math.sin(angle),
-        trains[trainIdx].position.lon + r * Math.cos(angle)];
+        trains[trainIdx].position.lat + effR * Math.sin(angle),
+        trains[trainIdx].position.lon + effR * Math.cos(angle)];
     });
   });
   return {positions: positions, spread: spread};
@@ -7096,6 +7169,69 @@ async function renderNetworkOverlay() {
         {direction: 'top', interactive: false})
       .addTo(networkLayer);
   });
+  // Network trains (James, 12 Dec 2026): important intercity
+  // trains on routes elsewhere in the viewport, not only
+  // through the hub. Relevance-ranked (long-distance first),
+  // capped by zoom (zoom 6: up to 10, zoom 5: up to 6), hub
+  // trains and already-drawn board trains excluded, positions
+  // spread so markers never collide. Positions are estimated
+  // (server flags estimated:true) — tooltip says so, and
+  // clicking a train with a real service id opens it.
+  const hubName = (stationLines && stationLines.hub
+    && stationLines.hub.name) || '';
+  const drawnIds = new Set(
+    ((stationLines && stationLines.trains) || [])
+      .map(t => t.route && t.route.service_id).filter(Boolean));
+  if (trackData && trackData.tracked) {
+    drawnIds.add(trackData.tracked.service_id);
+  }
+  const netCap = zoom <= 5 ? 6 : 10;
+  const netTrains = (r.trains || [])
+    .filter(t => t && validLatLon([t.lat, t.lon])
+      && t.origin !== hubName
+      && !(t.service_id && drawnIds.has(t.service_id)))
+    .sort((a, b) => trainCategoryScore(b.label, b.operator)
+      - trainCategoryScore(a.label, a.operator)
+      || String(a.label).localeCompare(String(b.label)))
+    .slice(0, netCap);
+  window._networkTrains = netTrains;
+  // Truthful hint: hub trains actually drawn (trackMapTrainMarkers)
+  // plus these network trains, over hub board total + network
+  // trains returned — so "Showing X of Y" counts everything
+  // visible, not just the hub pool.
+  if (trackMode === 'station' && stationLines && stationLines.trains) {
+    const hubDrawn = (trackMapTrainMarkers || []).length;
+    const total = stationLines.trains.length + (r.trains || []).length;
+    setLodHint(hubDrawn + netTrains.length, total, 'trains');
+  }
+  if (netTrains.length) {
+    const spanLat = Math.abs(ne.lat - sw.lat) || 0.1;
+    const spread = spreadTrainPositions(netTrains.map(t => ({
+      position: {lat: t.lat, lon: t.lon}, bearingDeg: null})),
+      spreadRadiusDeg(spanLat));
+    netTrains.forEach((t, i) => {
+      const display = spread.positions[i];
+      const routeLike = {service_id: t.service_id || '',
+        uid: t.label, operator: t.operator, country: t.country,
+        origin: t.origin, destination: t.destination,
+        stations: [{name: t.origin, lat: t.from_lat, lon: t.from_lon},
+                   {name: t.destination, lat: t.to_lat, lon: t.to_lon}],
+        polyline: [[t.from_lat, t.from_lon], [t.to_lat, t.to_lon]]};
+      const marker = L.marker(display,
+        {icon: mapTrainIcon(routeLike, t.progress || 0, false),
+         zIndexOffset: 900})
+        .bindTooltip(t.label + ' \u2192 ' + t.destination
+          + ' \u00b7 estimated position',
+          {direction: 'top', interactive: false});
+      if (t.service_id) {
+        marker.on('click', guardedMarkerClick(() =>
+          trackTrain(t.service_id, null, null)));
+      }
+      marker.addTo(networkLayer);
+      const el = marker.getElement && marker.getElement();
+      if (el) el.dataset.serviceId = t.service_id || t.label;
+    });
+  }
 }
 
 // ---- universal segment guard (Reggio dashed fan, 6 Dec 2026) --
@@ -7464,7 +7600,7 @@ function renderTrackMap(r, fit, others) {
   const routeKey = r.country + ':' + r.service_id;
   let fitting = (fit || fresh || trackRouteKey !== routeKey
     || mapFitPendingKey === routeKey) && poly.length;
-  if (fitting) mapLodTier = LOD_DEFAULT_TIER;
+  if (fitting) { mapLodTier = LOD_DEFAULT_TIER; mapLodStepsOut = 0; }
   const tier = currentLodTier();
   const fetched = classifyFetched(r, tier);
   const forkMainIdxs = new Set(fetched.filter(c => c.drawBranch)
@@ -7592,7 +7728,7 @@ function renderTrackMap(r, fit, others) {
     ({position: p || {lat: 0, lon: 0}, isTracked: trains[i].isTracked,
       bearingDeg: trainBearingDeg(trains[i].route,
         (p && p.progress) || 0)})),
-    mapSpanLat / 60);
+    spreadRadiusDeg(mapSpanLat));
   document.getElementById('trackSpreadNote').style.display = spread.spread ? 'block' : 'none';
   trains.forEach((t, i) => {
     const pos = displayPos[i];
@@ -7710,7 +7846,7 @@ function renderStationLinesMap(fit) {
   const routeKey = 'station:' + hub.country + ':' + hub.key;
   const fitting = fit || fresh || trackRouteKey !== routeKey
     || mapFitPendingKey === routeKey;
-  if (fitting) mapLodTier = LOD_DEFAULT_TIER;
+  if (fitting) { mapLodTier = LOD_DEFAULT_TIER; mapLodStepsOut = 0; }
   const tier = currentLodTier();
   const tierGraph = stationGraphForTier(tier);
   const graph = tierGraph.graph;
@@ -7899,7 +8035,7 @@ function renderStationLinesMap(fit) {
       (p, i) => ({position: p || {lat: 0, lon: 0},
         bearingDeg: trainBearingDeg(trains[i].route,
           (p && p.progress) || 0)})),
-      spanLat / 60);
+      spreadRadiusDeg(spanLat));
     document.getElementById('trackSpreadNote').style.display =
       spread.spread ? 'block' : 'none';
     let drawnTrains = 0;

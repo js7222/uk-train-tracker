@@ -120,5 +120,58 @@ class NetworkZoomTests(unittest.TestCase):
         self.assertIn('app.mount("/static"', app_src)
 
 
+class NetworkTrainsProvider:
+    country = "it"
+
+    def get_board(self, station, kind="departure", rows=10, when=None,
+                  recent_cap=None):
+        # Long-distance services only (IC/EC) plus a bare-number
+        # regional that must NOT become a network train.
+        return {"country": "it", "station": station, "kind": kind,
+                "services": [
+                    {"uid": "IC 542", "destination": "Frosinone",
+                     "scheduled": "08:00", "service_id": "IT:S08409:542:1",
+                     "operator": "Trenitalia"},
+                    {"uid": "EC 14", "destination": "Latina",
+                     "scheduled": "08:05", "service_id": "IT:S08409:14:1",
+                     "operator": "Trenitalia"},
+                    {"uid": "12639", "destination": "Frosinone",
+                     "scheduled": "08:10"},
+                ]}
+
+
+class NetworkTrainsTests(unittest.TestCase):
+    def setUp(self):
+        self._orig = route.europe.get_provider
+        route.europe.get_provider = lambda country: NetworkTrainsProvider()
+        route._response_cache.clear()
+
+    def tearDown(self):
+        route.europe.get_provider = self._orig
+        route._response_cache.clear()
+
+    def test_long_distance_network_trains_only(self):
+        r = route.cached_viewport_network(41.0, 11.5, 43.0, 13.5, zoom=6.0)
+        labels = {t["label"] for t in r.get("trains", [])}
+        self.assertIn("IC 542", labels)
+        self.assertIn("EC 14", labels)
+        self.assertNotIn("12639", labels)  # bare regional, not important
+        for t in r["trains"]:
+            self.assertTrue(t["estimated"])
+            # Position lies on the hub->destination edge.
+            self.assertTrue(min(t["from_lat"], t["to_lat"]) - 0.01
+                            <= t["lat"]
+                            <= max(t["from_lat"], t["to_lat"]) + 0.01)
+            self.assertTrue(min(t["from_lon"], t["to_lon"]) - 0.01
+                            <= t["lon"]
+                            <= max(t["from_lon"], t["to_lon"]) + 0.01)
+            self.assertIn("from_lat", t)
+            self.assertIn("to_lat", t)
+
+    def test_no_network_trains_zoomed_in(self):
+        r = route.cached_viewport_network(41.0, 11.5, 43.0, 13.5, zoom=9.0)
+        self.assertEqual(r.get("trains", []), [])
+
+
 if __name__ == "__main__":
     unittest.main()
