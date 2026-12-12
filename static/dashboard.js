@@ -1222,12 +1222,28 @@ function mapIsZoomedOut() {
       && !!trackMap && Math.round(trackMap.getZoom()) <= 6;
   } catch (e) { return false; }
 }
-function setLodHint(shown, total, noun, suffix) {
+function setLodHint(shown, total, noun, suffix, alwaysShow) {
   const el = document.getElementById('lodHint');
   if (!el) return;
-  if (total == null || shown >= total) {
-    el.style.display = 'none';
-    el.firstChild.textContent = '';
+  if (total == null || total <= 0 || shown >= total) {
+    if (!alwaysShow || total == null || total <= 0) {
+      el.style.display = 'none';
+      el.firstChild.textContent = '';
+      return;
+    }
+    // Station view (James, 12 Dec 2026 — the counter vanished
+    // at Bedford after zooming in and back out, twice): the
+    // counter must never vanish just because zooming in
+    // revealed every train. A pinch landing half a step above
+    // the fit zoom still draws them all (tier 3 cap 14 covers
+    // a 13-train board) while the view looks unchanged, so a
+    // missing counter reads as a bug. All drawn reads
+    // "13 of 13 trains drawn." — no "zoom in for more", there
+    // is nothing more to reveal. Train view keeps the
+    // hide-when-complete rule.
+    el.firstChild.textContent = shown + ' of ' + total + ' '
+      + noun + ' drawn.';
+    el.style.display = 'block';
     return;
   }
   // No explicit suffix: zoomed out, zooming in only adds local
@@ -3505,23 +3521,40 @@ function refreshPositions() {
   });
   const updStations = (list, isLine) => {
     const clockS = clock / 1000;
+    // Next stop = first numbered (own-route) stop not yet passed,
+    // in calling order — its marker gets the blue highlight, on
+    // the map and the line alike, matching the Stops table row.
+    // Other markers (branches, graph nodes, hub) have no number
+    // and are never the next stop.
+    const nextRec = list.filter(s => s.stopNumber != null).find(s => {
+      const e = s.expectedTs;
+      return !(e != null && e <= clockS - 120);
+    });
     list.forEach(s => {
       const e = s.expectedTs;
       const passed = e != null && e <= clockS - 120;
-      if (passed === s.passedShown) return;
+      const isNext = s === nextRec;
+      if (passed === s.passedShown && isNext === s.nextShown) return;
       s.passedShown = passed;
+      s.nextShown = isNext;
       if (isLine) {
         s.el.className = 'line-dot ' + stationMarkerClass(
           {passed: passed}, s.isSel, s.isHub)
-          + (s.small ? ' line-station-small' : '');
+          + (s.small ? ' line-station-small' : '')
+          + (s.numbered ? ' station-numbered' : '')
+          + (isNext ? ' line-station-next' : '');
       } else if (s.marker && s.marker.setIcon) {
         s.marker.setIcon(mapStationIcon({passed: passed},
-          s.isSel, s.isHub, s.small));
+          s.isSel, s.isHub, s.small, s.stopNumber, isNext));
       }
     });
   };
   updStations(trackLineStationDots, true);
   updStations(trackMapStationMarkers, false);
+  // Permanent train labels drift into each other as the
+  // triangles move (see updateTrainLabelOverlap): re-check
+  // them on every position tick, not only at render time.
+  updateTrainLabelOverlap();
   if (trackData) {
     updateTrackInfo(trackData.tracked, clock);
     // Passed/next in the stops list follow the replay clock.
@@ -4026,7 +4059,7 @@ function renderStopsList(r, clockMs, rebuild) {
   const table = document.createElement('table');
   table.className = 'stops-table';
   const cols = document.createElement('colgroup');
-  ['stops-col-stop', 'stops-col-time', 'stops-col-time',
+  ['stops-col-num', 'stops-col-stop', 'stops-col-time', 'stops-col-time',
    'stops-col-platform', 'stops-col-status'].forEach(cls => {
     const col = document.createElement('col');
     col.className = cls;
@@ -4034,7 +4067,7 @@ function renderStopsList(r, clockMs, rebuild) {
   });
   table.appendChild(cols);
   const head = document.createElement('tr');
-  ['Stop', 'Sched.', 'Exp.', 'Plat.', 'Status'].forEach(h => {
+  ['#', 'Stop', 'Sched.', 'Exp.', 'Plat.', 'Status'].forEach(h => {
     const th = document.createElement('th');
     th.textContent = h;
     head.appendChild(th);
@@ -4051,6 +4084,14 @@ function renderStopsList(r, clockMs, rebuild) {
     row.dataset.index = String(i);
     row.dataset.name = s.name || '';
     row.title = 'Show ' + (s.name || 'station') + ' in Station view';
+    // "#" column: the stop's number in calling order, matching
+    // the number inside its marker on the map and line diagrams
+    // (James, 12 Dec 2026). Fixed by calling order — it never
+    // renumbers as the train moves along the route.
+    const numCell = document.createElement('td');
+    numCell.className = 'stop-num';
+    numCell.textContent = String(i + 1);
+    row.appendChild(numCell);
     const nameCell = document.createElement('td');
     const nameSpan = document.createElement('span');
     nameSpan.className = 'stop-name';
@@ -6418,14 +6459,24 @@ function stationDotPopup(s) {
     + ' · Expected ' + expectedTime(s)
     + (s.platform ? '<br>Platform ' + s.platform : '');
 }
-function mapStationIcon(station, isSel, isHub, small) {
+// Numbered stops (James, 12 Dec 2026): the tracked train's own
+// stops carry their calling-order number inside the marker,
+// matching the "#" column in the Stops table; the next stop is
+// filled blue. Other markers (branch stations, graph nodes,
+// hub) pass no number and stay plain hollow circles.
+function mapStationIcon(station, isSel, isHub, small, stopNumber, isNext) {
+  const numbered = stopNumber != null;
   const cls = 'map-station-marker station-marker station-hollow'
     + (small ? ' map-station-small' : '')
     + (station && station.passed ? ' line-station-passed' : '')
+    + (numbered ? ' map-station-numbered' : '')
+    + (numbered && isNext ? ' map-station-next' : '')
     + (isHub ? ' line-station-hub' : isSel ? ' line-station-selected' : '');
-  const size = small ? 11 : 14;
+  const size = numbered ? (small ? 17 : 21) : (small ? 11 : 14);
   return L.divIcon({className: 'map-station-icon',
-    html: '<span class="' + cls + '" data-marker="station"></span>',
+    html: '<span class="' + cls + '" data-marker="station"'
+      + (numbered ? ' data-stop-number="' + stopNumber + '"' : '')
+      + '>' + (numbered ? String(stopNumber) : '') + '</span>',
     iconSize: [size, size], iconAnchor: [size / 2, size / 2]});
 }
 // A train that has not left its origin yet is still drawn — at
@@ -7659,6 +7710,53 @@ function trainLabelTooltipOptions(display, text) {
   return {permanent: true, direction: dir, className: 'lod-label',
     interactive: false};
 }
+// Permanent train labels are placed once per render, but the
+// triangles keep moving under them — in Train view the 1 s
+// tick advances every train along its route, so two trains
+// closing on the same line drift into an overlap the bind-time
+// check could not foresee (Bedford, 12 Dec 2026: the
+// "London St Pancras (Intl)" pill over the "Brighton" pill
+// south of Bedford, both southbound on the Midland Main Line).
+// Re-check the live label boxes on every position tick and
+// hide the later one until they separate again. No
+// repositioning, no flipping: a hidden label reappears
+// unchanged when clear. Boxes come from the same estimator as
+// bind time (marker position + text + direction), never from
+// layout, so the check works identically at render and tick.
+// Station labels ('lod-station-label') are excluded — the
+// graph/dot code already keeps those apart.
+function updateTrainLabelOverlap() {
+  if (!trackMap || trackView !== 'map') return;
+  const labels = [];
+  (trackMapTrainMarkers || []).forEach(m => {
+    const marker = m && m.marker;
+    if (!marker || !marker.getTooltip) return;
+    let tt;
+    try { tt = marker.getTooltip(); } catch (e) { return; }
+    if (!tt || !tt.options || !tt.options.permanent) return;
+    if (tt.options.className !== 'lod-label') return;
+    let el = null;
+    try { el = tt.getElement && tt.getElement(); } catch (e) { /* */ }
+    if (!el) return;
+    let pt;
+    try { pt = trackMap.latLngToContainerPoint(marker.getLatLng()); }
+    catch (e) { return; }
+    if (!pt || !isFinite(pt.x) || !isFinite(pt.y)) return;
+    let text = '';
+    try { text = String(tt.getContent ? tt.getContent() : ''); }
+    catch (e) { /* */ }
+    labels.push({el: el,
+      box: trainLabelBoxPx(pt, text, tt.options.direction || 'top')});
+  });
+  // First label in draw order wins; a later label that would
+  // sit on a kept one is hidden, not moved.
+  const kept = [];
+  labels.forEach(l => {
+    const clash = kept.some(b => boxesOverlapPx(l.box, b, 2));
+    l.el.style.display = clash ? 'none' : '';
+    if (!clash) kept.push(l.box);
+  });
+}
 // Map label for a train (12 Dec 2026, East Croydon): UK trains
 // show their destination ("Brighton") instead of the cryptic
 // operator rsid ("TL444000") or bare RID digits ("11587639") —
@@ -8209,9 +8307,9 @@ async function renderNetworkOverlay() {
         && stationLines.trains) {
       // Hub part of the hint counts triangles drawn (see
       // countDrawnTrainMarkers); network trains are added
-      // separately below.
+      // separately below. Always shown in station view.
       setLodHint(countDrawnTrainMarkers(),
-        stationLines.trains.length, 'trains');
+        stationLines.trains.length, 'trains', null, true);
     }
     return;
   }
@@ -8302,7 +8400,8 @@ async function renderNetworkOverlay() {
     // actually drawn.
     const hubDrawn = countDrawnTrainMarkers();
     const total = stationLines.trains.length + (r.trains || []).length;
-    setLodHint(hubDrawn + netTrains.length, total, 'trains');
+    setLodHint(hubDrawn + netTrains.length, total, 'trains',
+      null, true);
   }
   if (netTrains.length) {
     const spanLat = Math.abs(ne.lat - sw.lat) || 0.1;
@@ -8852,12 +8951,18 @@ function renderTrackMap(r, fit, others) {
   // arrivals in the details panel below the map. Drawn above
   // the polyline (zIndexOffset), below the train triangles.
   const ownStopSmall = tier < LOD_DEFAULT_TIER;
+  // Numbered stops: calling order 1..N, fixed by the timetable,
+  // matching the "#" column in the Stops table.
+  const ownStates = stopStates(r, replayClockMs());
   (r.stations || []).forEach((s, i) => {
     // Unmapped stops are in the stops list, never on the map.
     if (s.lat == null || s.lon == null) return;
     const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
     const marker = L.marker([s.lat, s.lon],
-      {icon: mapStationIcon(s, !!isSel, false, ownStopSmall),
+      {icon: mapStationIcon(
+         {...s, passed: ownStates[i] && ownStates[i].passed},
+         !!isSel, false, ownStopSmall,
+         i + 1, ownStates[i] && ownStates[i].isNext),
        zIndexOffset: 500})
       .bindPopup(stationDotPopup(s)
         + '<br>Click the station for departures &amp; arrivals')
@@ -8873,7 +8978,9 @@ function renderTrackMap(r, fit, others) {
       expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
       name: s.name,
       isSel: !!isSel, isHub: false, small: ownStopSmall,
-      passedShown: !!s.passed});
+      passedShown: ownStates[i] && ownStates[i].passed,
+      stopNumber: i + 1,
+      nextShown: ownStates[i] && ownStates[i].isNext});
   });
   // Trains are orange triangles pointing along their route; the
   // tracked one is bigger with a dark outline and ALWAYS drawn
@@ -9519,9 +9626,11 @@ function renderStationLinesMap(fit) {
     const netTotal = window._networkTotal || 0;
     // The counter counts triangles actually drawn in view
     // (see countDrawnTrainMarkers), not trains the code
-    // intended to draw.
+    // intended to draw. Always visible in station view, even
+    // when zooming in has revealed every train.
     setLodHint(countDrawnTrainMarkers() + netDrawn,
-      (stationLines.trains || []).length + netTotal, 'trains');
+      (stationLines.trains || []).length + netTotal, 'trains',
+      null, true);
   } else {
     document.getElementById('trackSpreadNote').style.display = 'none';
     clearLodHint();
@@ -10000,23 +10109,31 @@ function renderLineView(r, others) {
   // tracked route (same rule as the map; small at low tiers).
   // Their LABELS (mainPlan) stay LOD/toggle-filtered.
   const ownStopSmall = tier < LOD_DEFAULT_TIER;
+  const mainStates = stopStates(r, replayClockMs());
   main.forEach((s, i) => {
     const x = mainX(i);
     const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
     const isJoin = forkMainIdxs.has(i);
-    const dot = addEl('line-dot ' + stationMarkerClass(s, !!isSel, false)
-      + (ownStopSmall ? ' line-station-small' : ''),
-      {left: x + 'px', top: mainY + 'px', zIndex: '2'});
+    const dot = addEl('line-dot ' + stationMarkerClass(
+      {...s, passed: mainStates[i].passed}, !!isSel, false)
+      + (ownStopSmall ? ' line-station-small' : '')
+      + ' station-numbered'
+      + (mainStates[i].isNext ? ' line-station-next' : ''),
+      {left: x + 'px', top: mainY + 'px', zIndex: '2'},
+      String(i + 1));
     dot.title = s.name + ' — scheduled ' + s.scheduled
       + ', expected ' + expectedTime(s)
       + (isJoin ? ' (branch joins here)' : '');
     dot.dataset.marker = 'station';
     dot.dataset.name = s.name;
+    dot.dataset.stopNumber = String(i + 1);
     addDotClick(dot, () => showStationDetails(r.country, s));
     trackLineStationDots.push({el: dot,
       expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
       isSel: !!isSel, isHub: false, small: ownStopSmall,
-      passedShown: !!s.passed});
+      passedShown: mainStates[i].passed,
+      stopNumber: i + 1, numbered: true,
+      nextShown: mainStates[i].isNext});
   });
   if (showStations) {
     mainPlan.labels.forEach(plan => {
@@ -10453,9 +10570,10 @@ function renderStationLinesLine() {
     return obj;
   }).filter(o => o.initial);
   // Truthful count: triangles actually placed, not tier pool.
+  // Always visible in station view, even when all are drawn.
   if (showOthers) {
     setLodHint(trainObjs.length,
-      (stationLines.trains || []).length, 'trains');
+      (stationLines.trains || []).length, 'trains', null, true);
   } else {
     clearLodHint();
   }

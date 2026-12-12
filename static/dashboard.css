@@ -11,7 +11,8 @@
 .board-sub{display:block;font-size:12px;color:#555}
 .board-status{font-weight:bold}
 .board-col-train{width:17%}.board-col-time{width:23%}.board-col-place{width:47%}.board-col-platform{width:13%}
-.stops-col-stop{width:37%}.stops-col-time{width:17%}.stops-col-platform{width:12%}.stops-col-status{width:17%}
+.stops-col-num{width:8%}.stops-col-stop{width:29%}.stops-col-time{width:17%}.stops-col-platform{width:12%}.stops-col-status{width:17%}
+.stop-num{font-weight:bold;color:#0b2a6b;text-align:center}
 .stop-row{cursor:pointer}
 .stop-row:hover{background:#eef}
 .stop-passed{opacity:.45}
@@ -53,6 +54,16 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 #trackLineInner .station-graph-label,#trackLineInner .line-train-label,#trackLineInner .line-label,#trackLineInner .branch-label,#trackLineInner .line-row-label{font-size:calc(11px*var(--lzc,1));line-height:calc(13px*var(--lzc,1))}
 .station-marker,.station-hollow{box-sizing:border-box;width:9px;height:9px;border-radius:50%;background:#fff;border:2px solid #2563eb}
 .station-marker.line-station-small{width:7px;height:7px}
+/* Numbered stops (James, 12 Dec 2026): the number in the
+   calling order sits inside the marker, matching the "#" column
+   in the Stops table, so a stop can be matched between map/line
+   and table at a glance. The next stop is filled blue; passed
+   stops fade like any other marker. */
+#trackLineInner .station-marker.station-numbered{width:calc(16px*var(--lzc,1));height:calc(16px*var(--lzc,1));display:flex;align-items:center;justify-content:center;font-size:calc(10px*var(--lzc,1));font-weight:bold;color:#0b2a6b;line-height:1}
+#trackLineInner .station-marker.station-numbered.line-station-next{background:#2563eb;color:#fff;border-color:#0b2a6b}
+.map-station-marker.map-station-numbered{width:21px;height:21px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:bold;color:#0b2a6b;line-height:1}
+.map-station-marker.map-station-numbered.map-station-small{width:17px;height:17px;font-size:10px}
+.map-station-marker.map-station-numbered.map-station-next{background:#2563eb;color:#fff;border-color:#0b2a6b}
 .line-station-passed{opacity:.42;border-color:#94a3b8;background:#f8fafc}
 .line-station-selected,.line-station-hub{box-shadow:0 0 0 3px #fff,0 0 0 5px #0b2a6b}
 .train-marker{background:transparent;border:none;box-shadow:none;line-height:0}
