@@ -68,7 +68,9 @@ class NetworkZoomTests(unittest.TestCase):
         self.assertNotIn(("Roma Termini", "Nowhereville"), edges)
         fros = [e for e in r["routes"]
                 if e["to"]["name"] == "Frosinone"][0]
-        self.assertEqual(fros["trains"], 1)
+        # Two Italian hubs in the viewport can both serve
+        # Frosinone (round-robin fan-out), so count >= 1.
+        self.assertGreaterEqual(fros["trains"], 1)
         self.assertEqual(fros["sample"], "12639")
 
     def test_bad_viewport_rejected_by_endpoint_shape(self):
@@ -171,6 +173,71 @@ class NetworkTrainsTests(unittest.TestCase):
     def test_no_network_trains_zoomed_in(self):
         r = route.cached_viewport_network(41.0, 11.5, 43.0, 13.5, zoom=9.0)
         self.assertEqual(r.get("trains", []), [])
+
+
+class RoundRobinProvider:
+    """Per-country boards: IT returns a bare-number Frecciarossa
+    (no category in the uid), AT an EC, CH an IC."""
+
+    def __init__(self, country):
+        self.country = country
+
+    def get_board(self, station, kind="departure", rows=10, when=None,
+                  recent_cap=None):
+        if self.country == "it":
+            services = [{"uid": "9613", "destination": "Napoli Centrale",
+                         "scheduled": "08:00",
+                         "service_id": "IT:S08409:9613:1",
+                         "operator": "Trenitalia"},
+                        {"uid": "20073", "destination": "Frosinone",
+                         "scheduled": "08:05",
+                         "service_id": "IT:S08409:20073:1",
+                         "operator": "Trenitalia"}]
+        elif self.country == "at":
+            services = [{"uid": "EC 163", "destination": "Wien Hbf",
+                         "scheduled": "08:00",
+                         "service_id": "AT:163:20261212:8100000:0800",
+                         "operator": "OBB"}]
+        elif self.country == "ch":
+            services = [{"uid": "IC 8", "destination": "Bern",
+                         "scheduled": "08:00",
+                         "service_id": "CH:20261212:8:1",
+                         "operator": "SBB"}]
+        else:
+            services = []
+        return {"country": self.country, "station": station, "kind": kind,
+                "services": services}
+
+
+class RoundRobinTests(unittest.TestCase):
+    def setUp(self):
+        self._orig = route.europe.get_provider
+        route.europe.get_provider = lambda country: RoundRobinProvider(country)
+        route._response_cache.clear()
+
+    def tearDown(self):
+        route.europe.get_provider = self._orig
+        route._response_cache.clear()
+
+    def test_board_hubs_round_robin_per_country(self):
+        # Live 12 Dec 2026: a Europe-wide /api/network returned
+        # 12 trains, ALL AT/CH — the first-5-sorted board hubs
+        # were all Austrian/Swiss (country sorts alphabetically)
+        # and Italian hubs never got a fan-out.
+        r = route.cached_viewport_network(40.0, 7.0, 48.5, 16.5, zoom=6.0)
+        by_country = {t["country"] for t in r.get("trains", [])}
+        self.assertIn("it", by_country)
+        self.assertIn("at", by_country)
+
+    def test_italian_far_destination_qualifies_local_does_not(self):
+        # ViaggiaTreno uids are bare numbers, so category bonus
+        # is 0 for every Italian service: distance (>=120km) is
+        # the qualifier. Roma->Napoli (190km) counts,
+        # Roma->Frosinone (70km) stays local.
+        r = route.cached_viewport_network(41.0, 11.5, 43.0, 13.5, zoom=6.0)
+        labels = {t["label"] for t in r.get("trains", [])}
+        self.assertIn("9613", labels)
+        self.assertNotIn("20073", labels)
 
 
 if __name__ == "__main__":

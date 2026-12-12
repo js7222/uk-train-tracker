@@ -283,13 +283,30 @@ def _viewport_network(south: float, west: float, north: float,
     routes: list[dict] = []
     network_trains: list[dict] = []
     partial = False
-    # Board fan-out only zoomed out and live (an anchored/replay
-    # moment has no live boards to draw from); UK hubs have no
-    # board code in the dots dataset, so they contribute hubs
-    # only — their boards live behind /api/departures.
-    board_hubs = [h for h in hubs
-                  if h.get("imp", 5) <= 2 and h.get("code")
-                  and h["country"] != "uk"][:_NETWORK_BOARD_HUBS]
+    # Round-robin per country (max 2 each): the old "first 5
+    # sorted by (imp, country, name)" always picked AT/CH hubs
+    # in a wide viewport (country sorts alphabetically) and
+    # Italian hubs never got a board fan-out — live 12 Dec 2026
+    # a Europe-wide /api/network returned 12 trains, all AT/CH.
+    # Two passes (one hub per country, then a second each):
+    # a plain max-2 scan still starves the 4th country when
+    # the 5 slots fill with 2+2+1.
+    _board_candidates = [h for h in hubs
+                         if h.get("imp", 5) <= 2 and h.get("code")
+                         and h["country"] != "uk"]
+    board_hubs: list[dict] = []
+    _per_country: dict[str, int] = {}
+    for _max_per in (1, 2):
+        for _h in _board_candidates:
+            if len(board_hubs) >= _NETWORK_BOARD_HUBS:
+                break
+            if _per_country.get(_h["country"], 0) >= _max_per:
+                continue
+            _per_country[_h["country"]] = \
+                _per_country.get(_h["country"], 0) + 1
+            board_hubs.append(_h)
+        if len(board_hubs) >= _NETWORK_BOARD_HUBS:
+            break
     if board_hubs and at is None and zoom <= 7:
         counts: dict[tuple[str, str], dict] = {}
 
@@ -330,16 +347,24 @@ def _viewport_network(south: float, west: float, north: float,
                 # flagged estimated:true; the routed line replaces
                 # it on selection.
                 bonus = _category_bonus(svc.get("uid"))
-                if bonus >= 10.0:
+                dist_km = math.hypot(
+                    (dest["lat"] - hub["lat"]) * 110.57,
+                    (dest["lon"] - hub["lon"]) * 111.32
+                    * math.cos(hub["lat"] * math.pi / 180))
+                # Long-distance = IC+ category OR a far destination
+                # (>=120km): ViaggiaTreno uids are bare numbers
+                # ("9613"), so _category_bonus is 0 for every
+                # Italian service — Frecciarossa Roma->Milano
+                # included — and no Italian network train ever
+                # qualified (live 12 Dec 2026). Distance is
+                # geography, not a category guess: Roma->Frascati
+                # (20km) stays local, Roma->Napoli (190km) counts.
+                if bonus >= 10.0 or dist_km >= 120.0:
                     tz = TZ.get(hub["country"], ZoneInfo("UTC"))
                     now_dt = datetime.now(tz)
                     dep_ts = _hhmm_to_ts(
                         svc.get("expected") or svc.get("scheduled") or "",
                         tz, now_dt)
-                    dist_km = math.hypot(
-                        (dest["lat"] - hub["lat"]) * 110.57,
-                        (dest["lon"] - hub["lon"]) * 111.32
-                        * math.cos(hub["lat"] * math.pi / 180))
                     dur_s = max(600.0, dist_km / 100.0 * 3600.0)
                     prog = 0.0
                     if dep_ts is not None:
@@ -362,6 +387,7 @@ def _viewport_network(south: float, west: float, north: float,
                         "progress": round(prog, 3),
                         "estimated": True,
                         "category_bonus": bonus,
+                        "dist_km": round(dist_km, 1),
                     })
                 key = (hub["name"], dest["name"])
                 entry = counts.get(key)
@@ -377,15 +403,23 @@ def _viewport_network(south: float, west: float, north: float,
         pool.shutdown(wait=False)
         routes = sorted(counts.values(), key=lambda r: -r["trains"])[:60]
         # Relevance-ranked, deduped network trains: long-distance
-        # first, then earliest departure.
+        # first (category, then distance — the Italian qualifier),
+        # then earliest departure. Per-country cap 4 so one
+        # country's boards cannot crowd the others out again.
         seen_ids: set[str] = set()
         ranked_trains = []
+        per_country_trains: dict[str, int] = {}
         for t in sorted(network_trains,
-                        key=lambda t: (-t["category_bonus"], t["label"])):
+                        key=lambda t: (-t["category_bonus"],
+                                       -t.get("dist_km", 0.0), t["label"])):
             key_id = t["service_id"] or (t["country"] + ":" + t["label"]
                                          + ":" + t["origin"])
             if key_id in seen_ids:
                 continue
+            if per_country_trains.get(t["country"], 0) >= 4:
+                continue
+            per_country_trains[t["country"]] = \
+                per_country_trains.get(t["country"], 0) + 1
             seen_ids.add(key_id)
             ranked_trains.append(t)
         network_trains = ranked_trains[:12]

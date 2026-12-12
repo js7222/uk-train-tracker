@@ -1459,6 +1459,11 @@ function onMapZoomEnd() {
     if (trackView === 'map') {
       renderTrackView(trackData ? trackData.tracked : null, false,
         trackData ? trackData.others || [] : []);
+      // The network overlay is NOT re-triggered by the zoom
+      // re-render itself — it used to depend entirely on the
+      // map moveend handler, which a zoom that lands without a
+      // movestart (or a fitBounds during render) never fires.
+      scheduleNetworkOverlay();
     }
     updateZoomButtons();
   }, 80);
@@ -6709,12 +6714,26 @@ function spreadTrainPositions(trains, radiusDeg) {
     && validLatLon([t.position.lat, t.position.lon]));
   const parent = trains.map((t, i) => i);
   const find = i => parent[i] === i ? i : (parent[i] = find(parent[i]));
+  // Grouping threshold is in SCREEN pixels, not fixed degrees:
+  // the old 0.0018deg/0.0025deg thresholds are ~0.2px at zoom 6,
+  // so trains genuinely a few km apart near Roma Termini
+  // (arriving/departing, ~3px apart on screen) were never
+  // grouped and drew on top of each other (live 12 Dec 2026:
+  // 4 markers overlapping at the hub). 24px in degrees at this
+  // zoom = radiusDeg * 24/28 (radiusDeg is the 28px radius);
+  // longitude degrees shrink by cos(lat).
+  const r0 = radiusDeg || 0.0022;
+  const px24lat = r0 * 24 / 28;
+  const meanLat = trains.reduce((s, t) => s
+    + ((t.position && t.position.lat) || 0), 0)
+    / Math.max(1, trains.length);
+  const px24lon = px24lat / Math.max(0.2, Math.cos(meanLat * Math.PI / 180));
   trains.forEach((t, i) => {
     if (!valid[i]) return;
     trains.forEach((u, j) => {
       if (j <= i || !valid[j]) return;
-      if (Math.abs(t.position.lat - u.position.lat) < 0.0018
-          && Math.abs(t.position.lon - u.position.lon) < 0.0025) {
+      if (Math.abs(t.position.lat - u.position.lat) < px24lat
+          && Math.abs(t.position.lon - u.position.lon) < px24lon) {
         parent[find(i)] = find(j);
       }
     });
@@ -6734,6 +6753,16 @@ function spreadTrainPositions(trains, radiusDeg) {
     // r is the 28px radius (see spreadRadiusDeg): 24px in the
     // same units, the minimum gap between two 20px triangles.
     const px24 = r * 24 / 28;
+    // Spread around the GROUP CENTRE (mean of the clustered
+    // positions, or the tracked train's position), never around
+    // each train's own jittered position: offsets from own
+    // positions let two adjacent ring members be pulled
+    // together by their jitter and land ~20px apart (live
+    // Roma cluster, 12 Dec 2026).
+    const cLat = centre != null ? trains[centre].position.lat
+      : idx.reduce((s, i) => s + trains[i].position.lat, 0) / idx.length;
+    const cLon = centre != null ? trains[centre].position.lon
+      : idx.reduce((s, i) => s + trains[i].position.lon, 0) / idx.length;
     ring.forEach((trainIdx, k) => {
       const bearing = trains[trainIdx].bearingDeg;
       if (bearing != null && isFinite(bearing)) {
@@ -6750,21 +6779,30 @@ function spreadTrainPositions(trains, radiusDeg) {
         const off = ring.length > 1
           ? (k - (ring.length - 1) / 2) * step
           : r;
+        // Lon degrees are shorter on screen (cos lat): divide
+        // the lon component so the along-axis slot spacing is
+        // really `step` pixels, not step*cos(lat).
+        const cosLatB = Math.max(0.2, Math.cos(cLat * Math.PI / 180));
         positions[trainIdx] = [
-          trains[trainIdx].position.lat - Math.sin(rad) * off,
-          trains[trainIdx].position.lon + Math.cos(rad) * off];
+          cLat - Math.sin(rad) * off,
+          cLon + Math.cos(rad) * off / cosLatB];
         return;
       }
       // Ring: enlarge the radius until adjacent members are
       // at least 24px apart (chord 2*R*sin(pi/n) >= px24).
+      // Elliptical in degrees (lon / cos(lat)) so the ring is
+      // a true circle in screen pixels: a degree-circle is an
+      // ellipse on screen and adjacent members near the lon
+      // axis would otherwise sit ~18px apart.
+      const cosLat = Math.max(0.2, Math.cos(cLat * Math.PI / 180));
       const effR = ring.length > 1
         ? Math.max(r, px24 / (2 * Math.sin(Math.PI / ring.length)))
         : r;
       const angle = (2 * Math.PI * k) / ring.length
         + (centre != null ? Math.PI / 4 : 0);
       positions[trainIdx] = [
-        trains[trainIdx].position.lat + effR * Math.sin(angle),
-        trains[trainIdx].position.lon + effR * Math.cos(angle)];
+        cLat + effR * Math.sin(angle),
+        cLon + effR * Math.cos(angle) / cosLat];
     });
   });
   return {positions: positions, spread: spread};
@@ -6871,15 +6909,21 @@ function ensureTrackMap() {
       ? {center: center, zoom: trackMap.getZoom()} : null;
   });
   trackMap.on('moveend', () => {
-    if (!gestureStart) return;
-    const c = safeCenter();
-    if (!c) { gestureStart = null; return; }
-    const movedPx = trackMap.latLngToContainerPoint
-      ? trackMap.latLngToContainerPoint(gestureStart.center)
-          .distanceTo(trackMap.latLngToContainerPoint(c))
-      : 999;
-    if (movedPx > 8 || trackMap.getZoom() !== gestureStart.zoom) {
-      suppressMarkerClickUntil = Date.now() + 400;
+    // Click suppression needs a real gesture start; the
+    // overlay/dots refresh does not — a zoom or fitBounds
+    // moveend with no movestart must still refresh them
+    // (live 12 Dec 2026: overlay never ran after zoom-out).
+    if (gestureStart) {
+      const c = safeCenter();
+      if (c) {
+        const movedPx = trackMap.latLngToContainerPoint
+          ? trackMap.latLngToContainerPoint(gestureStart.center)
+              .distanceTo(trackMap.latLngToContainerPoint(c))
+          : 999;
+        if (movedPx > 8 || trackMap.getZoom() !== gestureStart.zoom) {
+          suppressMarkerClickUntil = Date.now() + 400;
+        }
+      }
     }
     gestureStart = null;
     scheduleOtherStationDots();
@@ -7151,7 +7195,16 @@ async function renderNetworkOverlay() {
   networkLayer.clearLayers();
   let zoom;
   try { zoom = trackMap.getZoom(); } catch (e) { return; }
-  if (zoom > 6 || (trackData && trackData.tracked)) return;
+  // Fractional fit zooms (zoomSnap 0.25): a Roma fit at 10.25
+  // zoomed out 4 clicks lands on 6.25, which the old strict
+  // `zoom > 6` gate rejected — the overlay never ran at all
+  // (live 12 Dec 2026: hint stayed hub-only). Round first.
+  const zoomR = Math.round(zoom);
+  if (zoomR > 6 || (trackData && trackData.tracked)) {
+    window._networkTrains = [];
+    window._networkTotal = 0;
+    return;
+  }
   let bounds;
   try { bounds = trackMap.getBounds(); } catch (e) { return; }
   const sw = bounds.getSouthWest(), ne = bounds.getNorthEast();
@@ -7159,8 +7212,9 @@ async function renderNetworkOverlay() {
     + '&west=' + sw.lng.toFixed(2) + '&north=' + ne.lat.toFixed(2)
     + '&east=' + ne.lng.toFixed(2) + '&zoom=' + zoom;
   let r;
-  try { r = await api(url, 8000); } catch (e) { return; }
+  try { r = await api(url, 15000); } catch (e) { return; }
   window._networkOverlay = r || null;
+  window._networkTotal = (r.trains || []).length;
   (r.routes || []).forEach(rt => {
     L.polyline([[rt.from.lat, rt.from.lon], [rt.to.lat, rt.to.lon]],
       {color: '#3b82f6', weight: 2, opacity: 0.45, interactive: true})
@@ -7185,7 +7239,7 @@ async function renderNetworkOverlay() {
   if (trackData && trackData.tracked) {
     drawnIds.add(trackData.tracked.service_id);
   }
-  const netCap = zoom <= 5 ? 6 : 10;
+  const netCap = zoomR <= 5 ? 6 : 10;
   const netTrains = (r.trains || [])
     .filter(t => t && validLatLon([t.lat, t.lon])
       && t.origin !== hubName
@@ -8064,8 +8118,15 @@ function renderStationLinesMap(fit) {
         spread: [display[0] - pos.lat, display[1] - pos.lon]});
     });
     // Truthful count: triangles actually drawn, not tier pool.
-    setLodHint(drawnTrains,
-      (stationLines.trains || []).length, 'trains');
+    // Plus network-overlay trains, if the overlay has run:
+    // otherwise every refresh tick re-rendering the station
+    // lines overwrites the overlay's "Showing X of Y" back to
+    // hub-only (live 12 Dec 2026: hint stuck at "8 of 16"
+    // even after the overlay fetched 12 trains).
+    const netDrawn = (window._networkTrains || []).length;
+    const netTotal = window._networkTotal || 0;
+    setLodHint(drawnTrains + netDrawn,
+      (stationLines.trains || []).length + netTotal, 'trains');
   } else {
     document.getElementById('trackSpreadNote').style.display = 'none';
     clearLodHint();

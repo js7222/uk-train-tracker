@@ -181,8 +181,14 @@ async function fetchStub(url) {
     const spanLat = 0.02;  // zoomed-in viewport
     const out = spreadTrainPositions(trains, spanLat / 60);
     const pxPerDeg = 600 / spanLat;
+    // Screen px: a lon degree is cos(lat) of a lat degree
+    // (Mercator) — the old isotropic hypot overstated lon
+    // offsets by 1/cos(lat) and failed a ring that is really
+    // 11px from its centre on screen.
+    const cosLat = Math.cos(40.354 * Math.PI / 180);
     return Math.max(...out.positions.map(p =>
-      Math.hypot(p[0] - 40.354, p[1] - 18.169) * pxPerDeg));
+      Math.hypot((p[0] - 40.354) * pxPerDeg,
+        (p[1] - 18.169) * pxPerDeg * cosLat)));
   })()`);
   check('map spread <=12px zoomed in', spreadPx <= 12,
     'px=' + spreadPx);
