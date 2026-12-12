@@ -3515,10 +3515,16 @@ function refreshPositions() {
     // box edge, clamped inside the diagram at the ends.
     if (d.labelEl) {
       d.labelEl.style.left = clampLabelLeft(p.x + (p.labelDx || 0),
-        d.labelWidth || 56, d.width) + 'px';
+        (d.labelWidth || 56) * lineZoomLzc(), d.width) + 'px';
       d.labelEl.style.top = (p.y + p.labelDy) + 'px';
     }
   });
+  // Line train labels drift onto numbered dots (see
+  // updateLineTrainLabelOverlap); map labels drift onto each
+  // other (see updateTrainLabelOverlap): re-check them on every
+  // position tick, not only at render time.
+  updateLineTrainLabelOverlap();
+  updateTrainLabelOverlap();
   const updStations = (list, isLine) => {
     const clockS = clock / 1000;
     // Next stop = first numbered (own-route) stop not yet passed,
@@ -3551,10 +3557,6 @@ function refreshPositions() {
   };
   updStations(trackLineStationDots, true);
   updStations(trackMapStationMarkers, false);
-  // Permanent train labels drift into each other as the
-  // triangles move (see updateTrainLabelOverlap): re-check
-  // them on every position tick, not only at render time.
-  updateTrainLabelOverlap();
   if (trackData) {
     updateTrackInfo(trackData.tracked, clock);
     // Passed/next in the stops list follow the replay clock.
@@ -5433,6 +5435,9 @@ function corridorWaypoints(country, from, to) {
       picked.map(w => [w.lat, w.lon]))) {
     picked = [];
   }
+  // Drop any waypoint that makes the path double back (a
+  // station on a neighbouring line near the chord).
+  picked = dropZigzagWaypoints(picked, w => [w.lat, w.lon]);
   if (!ferry.length) return picked;
   // Ferry ports in progress order among the other waypoints.
   const withT = ferry.map(w => ({...w,
@@ -6464,6 +6469,81 @@ function stationDotPopup(s) {
 // matching the "#" column in the Stops table; the next stop is
 // filled blue. Other markers (branch stations, graph nodes,
 // hub) pass no number and stay plain hollow circles.
+// Pane for numbered own-stop markers (created in
+// ensureTrackMap): above triangles and labels so a stop number
+// is never covered. Falls back to undefined (plain markerPane,
+// where the high zIndexOffset still puts numbers above
+// triangles) when the map is not up yet.
+function numberedStopPane() {
+  if (!trackMap) return undefined;
+  try {
+    if (!trackMap.getPane('numberedStopPane')) {
+      const pane = trackMap.createPane('numberedStopPane');
+      pane.style.zIndex = 660;
+    }
+    return 'numberedStopPane';
+  } catch (e) { return undefined; }
+}
+// Screen boxes of the numbered own-stop markers (21px, +1px
+// margin): a station label must not sit on one — flip it to
+// the clear side or drop it (Bedford->Brighton, 12 Dec 2026:
+// "St Albans" sat on stop #8).
+function numberedStopMarkerBoxesPx() {
+  const out = [];
+  if (!trackMap) return out;
+  (trackMapStationMarkers || []).forEach(e => {
+    if (!e || e.stopNumber == null || !e.marker) return;
+    let pt = null;
+    try { pt = trackMap.latLngToContainerPoint(e.marker.getLatLng()); }
+    catch (err) { return; }
+    if (!pt || !isFinite(pt.x) || !isFinite(pt.y)) return;
+    // Small (17px) markers get a 18px box: the box still
+    // contains the circle, and the label check runs with
+    // margin 0, so a 1px-oversized box would veto a label that
+    // in fact clears the marker (Liverpool Street's right-side
+    // box clears #12 by a hair at Bedford->Brighton default
+    // zoom, 12 Dec 2026). The 21px markers keep their 24px box.
+    const r = e.small ? 9 : 12;
+    out.push({left: pt.x - r, right: pt.x + r,
+      top: pt.y - r, bottom: pt.y + r,
+      cx: pt.x, cy: pt.y, stopNumber: e.stopNumber});
+  });
+  return out;
+}
+// Own-stop permanent labels (endpoints / forks, tier >= 4)
+// are bound 'top' at creation, but 'top' can sit on another
+// stop's number — "Brighton" over #19 Haywards Heath at
+// Bedford->Brighton zoomed in, 12 Dec 2026. After the spread,
+// flip any such label to the first clear side (bottom, left,
+// right); if no side is clear the numbered pane still paints
+// the number above the label, so leave it.
+function flipOwnStopLabelsClearOfNumbers() {
+  if (!trackMap) return;
+  const boxes = numberedStopMarkerBoxesPx();
+  if (!boxes.length) return;
+  (trackMapStationMarkers || []).forEach(e => {
+    if (!e || !e.marker || e.stopNumber == null) return;
+    const tip = e.marker.getTooltip && e.marker.getTooltip();
+    if (!tip || !tip.options || !tip.options.permanent) return;
+    const text = String(tip.getContent ? tip.getContent() : '');
+    if (!text) return;
+    let pt = null;
+    try { pt = trackMap.latLngToContainerPoint(e.marker.getLatLng()); }
+    catch (err) { return; }
+    if (!pt || !isFinite(pt.x) || !isFinite(pt.y)) return;
+    const others = boxes.filter(b => b.stopNumber !== e.stopNumber);
+    const clear = dir => !others.some(b => boxesOverlapPx(
+      stationLabelBoxFor(pt, text, dir), b, 2));
+    const dir = tip.options.direction || 'top';
+    if (clear(dir)) return;
+    const next = ['bottom', 'left', 'right', 'top']
+      .find(d => d !== dir && clear(d));
+    if (!next) return;
+    e.marker.unbindTooltip();
+    e.marker.bindTooltip(text, {permanent: true, direction: next,
+      className: 'lod-label lod-station-label', interactive: false});
+  });
+}
 function mapStationIcon(station, isSel, isHub, small, stopNumber, isNext) {
   const numbered = stopNumber != null;
   const cls = 'map-station-marker station-marker station-hollow'
@@ -6828,13 +6908,40 @@ function planStationLabels(items, opts) {
           belowH: extent('below'), width: width,
           rowsPerSide: rowsPerSide};
 }
+// Line-diagram zoom compensation: the font is counter-scaled
+// (11px*--lzc, set by applyLineTransform as fitScale/scale),
+// so a label box planned in diagram px at fit scale must grow
+// by the same ratio or the text wraps and is cut at zoom-out
+// (Blackfriars / Hampstead, 12 Dec 2026). Computed from
+// lineZoom, so it is current during a render and on ticks.
+function lineZoomLzc() {
+  return (lineZoom.fitScale || 1) / (lineZoom.scale || 1);
+}
+// Rendered box of a planned station label at the current zoom:
+// width/height and the distance from the line all scale by
+// lzc, so row gaps are preserved (tops scale too).
+function scaledPlannedLabelBox(plan, lineY, lzc) {
+  const w = plan.width * lzc, h = plan.height * lzc;
+  const cx = plan.left + plan.width / 2;
+  return {l: cx - w / 2, r: cx + w / 2,
+    t: lineY + plan.top * lzc,
+    b: lineY + (plan.top + plan.height) * lzc};
+}
 function drawPlannedLabel(inner, plan, lineY, cls, dataset) {
   const el = document.createElement('div');
   el.className = cls;
-  el.style.left = plan.left + 'px';
-  el.style.top = (lineY + plan.top) + 'px';
-  el.style.width = plan.width + 'px';
-  el.style.height = plan.height + 'px';
+  // The box is planned in diagram px at fit scale, but the font
+  // is counter-scaled (11px*--lzc): at zoom-out a fixed box
+  // stays put while the text grows, so it wraps and is cut
+  // (Blackfriars / Hampstead, 12 Dec 2026). Left/top are the
+  // render-time position; width/height are calc() so they track
+  // --lzc live through zooms that do not re-render.
+  const lzc = lineZoomLzc();
+  const box = scaledPlannedLabelBox(plan, lineY, lzc);
+  el.style.left = box.l + 'px';
+  el.style.top = box.t + 'px';
+  el.style.width = 'calc(' + plan.width + 'px*var(--lzc,1))';
+  el.style.height = 'calc(' + plan.height + 'px*var(--lzc,1))';
   el.style.transform = 'none';
   el.style.textAlign = 'center';
   el.textContent = plan.text;
@@ -7449,6 +7556,196 @@ function separateFromPlacedMarkers(display, routePts) {
   catch (e) { return display; }
   return [out.lat, out.lng];
 }
+// Numbered stops at the default fit zoom (Bedford->Brighton,
+// 12 Dec 2026): the Three Bridges->Brighton stops sit 8-16px
+// apart while the numbered markers are 21px wide, so
+// neighbouring numbers cover each other (#18/#20/#21/#23
+// unreadable). Spread the markers apart ALONG the drawn route
+// — never off it — just enough to read: relax their arc
+// positions along the route (screen px) to 20px apart, one
+// forward pass then one backward, so the displacement is
+// shared across the cluster instead of piling onto the
+// terminus. Runs after the fit, when container points are
+// true; markers off screen keep their true positions.
+// Recomputed from the true positions on every render, so it
+// never accumulates.
+function spreadNumberedStopMarkers(route) {
+  if (!trackMap || !route) return;
+  const entries = (trackMapStationMarkers || [])
+    .filter(e => e && e.stopNumber != null && e.marker);
+  if (entries.length < 2) return;
+  const routePts = routeDrawnPoints(route, route.country);
+  if (!routePts || routePts.length < 2) return;
+  // Sample the drawn route in screen px, ~4px steps.
+  const samples = [];
+  for (let i = 1; i < routePts.length; i++) {
+    let a, b;
+    try {
+      a = trackMap.latLngToContainerPoint(routePts[i - 1]);
+      b = trackMap.latLngToContainerPoint(routePts[i]);
+    } catch (e) { continue; }
+    if (!a || !b || !isFinite(a.x) || !isFinite(b.x)) continue;
+    const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+    const steps = Math.max(1, Math.ceil(segLen / 4));
+    for (let k = 0; k < steps; k++) {
+      samples.push({x: a.x + (b.x - a.x) * k / steps,
+        y: a.y + (b.y - a.y) * k / steps});
+    }
+  }
+  let endPt = null;
+  try { endPt = trackMap.latLngToContainerPoint(
+    routePts[routePts.length - 1]); } catch (e) { /* */ }
+  if (!endPt || !isFinite(endPt.x) || !isFinite(endPt.y)) return;
+  samples.push(endPt);
+  const cum = [0];
+  for (let i = 1; i < samples.length; i++) {
+    cum.push(cum[i - 1] + Math.hypot(samples[i].x - samples[i - 1].x,
+      samples[i].y - samples[i - 1].y));
+  }
+  const total = cum[cum.length - 1];
+  if (total <= 0) return;
+  const pointAt = s => {
+    s = Math.max(0, Math.min(total, s));
+    let lo = 0, hi = cum.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (cum[mid] < s) lo = mid + 1; else hi = mid;
+    }
+    const i = Math.max(1, lo);
+    const segLen = cum[i] - cum[i - 1];
+    const f = segLen ? (s - cum[i - 1]) / segLen : 0;
+    return {x: samples[i - 1].x + (samples[i].x - samples[i - 1].x) * f,
+      y: samples[i - 1].y + (samples[i].y - samples[i - 1].y) * f};
+  };
+  const arcAt = pt => {
+    let best = 0, bestD2 = Infinity;
+    for (let i = 0; i < samples.length; i++) {
+      const d2 = (samples[i].x - pt.x) * (samples[i].x - pt.x)
+        + (samples[i].y - pt.y) * (samples[i].y - pt.y);
+      if (d2 < bestD2) { bestD2 = d2; best = i; }
+    }
+    return cum[best];
+  };
+  // Every marker spreads, on-screen or off: after zooming in,
+  // the route ends run off the viewport, and excluding them
+  // left Preston Park/Brighton 11.7px apart at zoom 9
+  // (Bedford->Brighton, 12 Dec 2026) — the user pans there
+  // next and the numbers still collide.
+  const MIN_SEP = 16;
+  const arcs = entries.map(e => {
+    let pt = null;
+    try { pt = trackMap.latLngToContainerPoint(e.marker.getLatLng()); }
+    catch (err) { return null; }
+    if (!pt || !isFinite(pt.x) || !isFinite(pt.y)) return null;
+    return arcAt(pt);
+  });
+  const idxs = entries.map((_, i) => i).filter(i => arcs[i] != null);
+  if (idxs.length < 2) return;
+  // Minimum-displacement relaxation: each marker stays as close
+  // as possible to its true arc position while keeping MIN_SEP
+  // between neighbours and staying on the line. A forward-then-
+  // backward pass cannot do this: on Bedford->Brighton the
+  // 24 markers need 23 gaps along a 418px route, so the forward
+  // cascade alone pushes the tail 80px past the end, and
+  // shifting it back (then clamping) collapsed stops 21-24 onto
+  // Brighton (12 Dec 2026). Coordinate descent instead: each
+  // marker is clamped between its neighbours, sweeping both
+  // ways until it settles — the push spreads into the route's
+  // long slack legs (St Albans->West Hampstead, London
+  // Bridge->East Croydon) instead of piling up at one end.
+  const pos = idxs.map(i => arcs[i]);
+  // Per-pair required arc gaps. Arc distance overstates
+  // screen separation where the line bends (London
+  // Bridge->East Croydon: 16px of arc reads 14.1px on
+  // screen; Gatwick->Three Bridges similar), so measure each
+  // pair's screen/arc ratio at its current positions and
+  // require enough arc to read 15.5px on screen (a margin
+  // over the 15px floor for the lat/lng round-trip). The
+  // relaxation below is the same minimum-displacement
+  // coordinate descent as before, now with per-pair gaps:
+  // the push spreads into the route's long slack legs
+  // instead of piling up at one end. One refinement round
+  // re-measures at the spread positions, since moving
+  // markers changes the local bend each pair sits on.
+  const screenPt = ei => {
+    try {
+      return trackMap.latLngToContainerPoint(
+        entries[ei].marker.getLatLng());
+    } catch (e) { return null; }
+  };
+  const measureReq = () => {
+    const req = [0];
+    for (let k = 1; k < pos.length; k++) {
+      const a = screenPt(idxs[k - 1]), b = screenPt(idxs[k]);
+      const arcD = Math.max(0.1, pos[k] - pos[k - 1]);
+      let ratio = 1;
+      if (a && b) {
+        ratio = Math.max(0.5, Math.min(1,
+          Math.hypot(b.x - a.x, b.y - a.y) / arcD));
+      }
+      req.push(Math.max(MIN_SEP, Math.min(40, 16.5 / ratio)));
+    }
+    return req;
+  };
+  const placeMarkers = () => {
+    idxs.forEach((ei, k) => {
+      if (Math.abs(pos[k] - arcs[ei]) < 0.5
+          && entries[ei].marker.getLatLng) return;
+      const p = pointAt(pos[k]);
+      try {
+        const ll = trackMap.containerPointToLatLng(p);
+        entries[ei].marker.setLatLng([ll.lat, ll.lng]);
+      } catch (err) { /* keep the true position */ }
+    });
+  };
+  // Four refinement rounds: the required arc gap for a pair
+  // depends on the local screen/arc ratio, which changes as
+  // markers move onto different bends — two rounds left the
+  // tightest pair 0.1px under the 15px floor (Bedford->
+  // Brighton 10/11, then 15/16, 12 Dec 2026). Re-measuring
+  // after each placement converges the screen reading.
+  for (let round = 0; round < 4; round++) {
+    const req = measureReq();
+    const relaxOnce = () => {
+      for (let iter = 0; iter < 200; iter++) {
+        let moved = 0;
+        for (let dir = 0; dir < 2; dir++) {
+          for (let k = 0; k < pos.length; k++) {
+            const i = dir === 0 ? k : pos.length - 1 - k;
+            const lo = i === 0 ? 0 : pos[i - 1] + req[i];
+            const hi = i === pos.length - 1 ? total
+              : pos[i + 1] - req[i + 1];
+            const next = lo > hi ? lo
+              : Math.max(lo, Math.min(hi, arcs[idxs[i]]));
+            moved = Math.max(moved, Math.abs(next - pos[i]));
+            pos[i] = next;
+          }
+        }
+        if (moved < 0.01) break;
+      }
+    };
+    for (let settle = 0; settle < 10; settle++) {
+      relaxOnce();
+      if (pos[pos.length - 1] <= total + 0.01 && pos[0] >= -0.01) break;
+      if (pos[pos.length - 1] > total) {
+        pos[pos.length - 1] = total;
+        for (let i = pos.length - 2; i >= 0; i--) {
+          pos[i] = Math.min(pos[i], pos[i + 1] - req[i + 1]);
+        }
+      }
+      if (pos[0] < 0) {
+        pos[0] = 0;
+        for (let i = 1; i < pos.length; i++) {
+          pos[i] = Math.max(pos[i], pos[i - 1] + req[i]);
+        }
+      }
+    }
+    for (let i = 0; i < pos.length; i++) {
+      pos[i] = Math.max(0, Math.min(total, pos[i]));
+    }
+    placeMarkers();
+  }
+}
 // Train-label / station-label collision (12 Dec 2026, East
 // Croydon): a train's permanent label sits above its triangle,
 // and a train at a station puts that label straight over the
@@ -7524,11 +7821,22 @@ function boxesOverlapPx(a, b, margin) {
 function stationLabelBoxFor(pt, text, direction) {
   const halfW = Math.min(110, Math.max(34,
     (String(text).length * 6.5 + 12) / 2));
-  return direction === 'bottom'
-    ? {left: pt.x - halfW, right: pt.x + halfW,
-       top: pt.y + 12, bottom: pt.y + 31}
-    : {left: pt.x - halfW, right: pt.x + halfW,
-       top: pt.y - 34, bottom: pt.y - 4};
+  if (direction === 'bottom') {
+    return {left: pt.x - halfW, right: pt.x + halfW,
+      top: pt.y + 12, bottom: pt.y + 31};
+  }
+  if (direction === 'left') {
+    const w = halfW * 2;
+    return {left: pt.x - 12 - w, right: pt.x - 12,
+      top: pt.y - 10, bottom: pt.y + 9};
+  }
+  if (direction === 'right') {
+    const w = halfW * 2;
+    return {left: pt.x + 12, right: pt.x + 12 + w,
+      top: pt.y - 10, bottom: pt.y + 9};
+  }
+  return {left: pt.x - halfW, right: pt.x + halfW,
+    top: pt.y - 34, bottom: pt.y - 4};
 }
 // Pixel boxes of the permanent labels actually on the map RIGHT
 // NOW, computed live from marker positions — never a stale list
@@ -7757,6 +8065,39 @@ function updateTrainLabelOverlap() {
     if (!clash) kept.push(l.box);
   });
 }
+// Line view: train labels drift onto numbered dots as trains
+// move and as the user zooms — a zoom step that does not cross
+// a detail tier re-scales without re-rendering, so the
+// render-time placement goes stale (Bedford->Brighton line
+// view zoomed out, 12 Dec 2026). Re-check on every position
+// tick and hide a label that sits on a stop number until it
+// clears — same idea as updateTrainLabelOverlap on the map.
+// Never reposition: a hidden label reappears unchanged when
+// clear.
+function updateLineTrainLabelOverlap() {
+  if (trackView !== 'line' || !trackData || !trackData.tracked) return;
+  const lzc = lineZoomLzc();
+  const dotBoxes = (trackLineStationDots || [])
+    .filter(d => d && d.el && d.numbered)
+    .map(d => {
+      const x = parseFloat(d.el.style.left) || 0;
+      const y = parseFloat(d.el.style.top) || 0;
+      const r = 8 * lzc + 1;
+      return {l: x - r, r: x + r, t: y - r, b: y + r};
+    });
+  if (!dotBoxes.length) return;
+  const overlap = (a, b) => a.l < b.r + 1 && b.l < a.r + 1
+    && a.t < b.b + 1 && b.t < a.b + 1;
+  (trackLineTrainDots || []).forEach(d => {
+    if (!d || !d.labelEl) return;
+    const left = parseFloat(d.labelEl.style.left) || 0;
+    const top = parseFloat(d.labelEl.style.top) || 0;
+    const w = (d.labelWidth || 56) * lzc;
+    const box = {l: left, r: left + w, t: top, b: top + 15 * lzc};
+    d.labelEl.style.display = dotBoxes.some(b => overlap(box, b))
+      ? 'none' : '';
+  });
+}
 // Map label for a train (12 Dec 2026, East Croydon): UK trains
 // show their destination ("Brighton") instead of the cryptic
 // operator rsid ("TL444000") or bare RID digits ("11587639") —
@@ -7930,6 +8271,16 @@ function ensureTrackMap() {
     maxZoom: 18,
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
   }).addTo(trackMap);
+  // Numbered own-stop markers live in their own pane above the
+  // tooltip pane (650): a stop number must never be covered by
+  // a train triangle (markerPane) or a station label (tooltip)
+  // — Bedford->Brighton, 12 Dec 2026: #17 under the tracked
+  // triangle, #1 under another train at Bedford. Popups (700)
+  // stay above the numbers.
+  if (!trackMap.getPane('numberedStopPane')) {
+    const pane = trackMap.createPane('numberedStopPane');
+    pane.style.zIndex = 660;
+  }
   trackLayerGroup = L.layerGroup().addTo(trackMap);
   // Zoom drives level-of-detail (see onMapZoomEnd): pinch,
   // ctrl/cmd+wheel and Leaflet's own +/- all land here. No
@@ -8203,6 +8554,11 @@ function renderOtherStationDots() {
   }
   let labelsDrawn = 0;
   const labelPts = [];
+  // Boxes of dot labels placed earlier in this render, so a
+  // later dot label never lands on one (screen-space, not the
+  // lat/lon spacing below — "London Liverpool Street" over
+  // "Clapham Junction", Bedford->Brighton, 12 Dec 2026).
+  const placedDotLabelBoxes = [];
   visible.forEach(d => {
     const imp = dotImportance(d);
     const size = imp === 1 ? 11 : imp === 2 ? 10 : 8;
@@ -8210,34 +8566,68 @@ function renderOtherStationDots() {
     // capped and spaced; everything else labels on hover/tap.
     const wantLabel = (imp === 1 && zoom >= 7)
       || (imp === 2 && zoom >= 9);
-    // In station view a dot label must also clear the labels
-    // the graph and the trains already placed (a dot at the
-    // same place as a graph node would otherwise draw its name
-    // on top of the node's label). The boxes are computed live
-    // from the markers on the map NOW — the old check read
-    // placedStationLabelBoxes, rebuilt only when the graph
-    // renders, so after a pan the boxes were from the pre-pan
-    // viewport and a dot label landed on a graph/train label
-    // (Gatwick Airport doubled; Brighton pill over a Horsham
-    // destination pill, 12 Dec 2026).
-    let dotBoxClear = true;
-    if (wantLabel && trackMode === 'station' && trackMap) {
+    // A dot label must clear the labels already on the map,
+    // dot labels placed earlier in this render, and the
+    // numbered own-stop markers — in Train view as well as
+    // Station view (Bedford->Brighton, 12 Dec 2026: "St Albans"
+    // sat on stop #8; "London Liverpool Street" over "Clapham
+    // Junction"). Try above, then below; if both sides collide
+    // the name stays hover-only. Boxes are computed live from
+    // the markers on the map NOW (see permanentLabelBoxesPx).
+    let dotLabelDir = null;
+    if (wantLabel && trackMap) {
       try {
         const dp = trackMap.latLngToContainerPoint([d.lat, d.lon]);
         if (dp && isFinite(dp.x) && isFinite(dp.y)) {
-          const halfW = Math.min(110, Math.max(34,
-            (String(d.name).length * 6.5 + 12) / 2));
-          const box = {left: dp.x - halfW, right: dp.x + halfW,
-            top: dp.y - 34, bottom: dp.y - 4};
-          dotBoxClear = !permanentLabelBoxesPx()
-            .some(b => boxesOverlapPx(box, b, 2));
+          const labelBlockers = permanentLabelBoxesPx()
+            .concat(placedDotLabelBoxes);
+          const numberBoxes = numberedStopMarkerBoxesPx();
+          // A side label may touch a numbered marker's box edge
+          // (margin 0): the box is already 24px around a 21px
+          // circle, the label clears the marker itself, and the
+          // numbered pane paints the number above any label.
+          // "London Liverpool Street" was dropped at
+          // Bedford->Brighton default zoom only because its
+          // right-side box cleared St Pancras's number box by
+          // 1px and the 2px margin vetoed it (12 Dec 2026).
+          // Covering a number's CENTRE stays forbidden — the
+          // centre check in the harness still uses margin 2.
+          const clear = box => !labelBlockers
+            .some(b => boxesOverlapPx(box, b, 2))
+            && !numberBoxes.some(b => boxesOverlapPx(box, b, 0));
+          if (clear(stationLabelBoxFor(dp, d.name, 'top'))) {
+            dotLabelDir = 'top';
+          } else if (clear(stationLabelBoxFor(dp, d.name, 'bottom'))) {
+            dotLabelDir = 'bottom';
+          } else if (clear(stationLabelBoxFor(dp, d.name, 'left'))) {
+            dotLabelDir = 'left';
+          } else if (clear(stationLabelBoxFor(dp, d.name, 'right'))) {
+            dotLabelDir = 'right';
+          }
         }
       } catch (e) { /* keep the label; spacing still applies */ }
     }
-    const labelled = wantLabel && labelsDrawn < 14 && dotBoxClear
+    // Label spacing is a throttle, not the overlap guard —
+    // the box check above is the accurate one, and it now
+    // tries four sides. At 1.6x it suppressed major stations
+    // 10km apart in London (Paddington's label blocked
+    // Clapham Junction and Liverpool Street at Bedford->
+    // Brighton default zoom, 12 Dec 2026), although their
+    // boxes clear each other. 0.5x still thins labels closer
+    // than ~4km at zoom 8.
+    const labelled = wantLabel && labelsDrawn < 14 && dotLabelDir
       && !labelPts.some(p => Math.hypot(p[0] - d.lat,
-          p[1] - d.lon) < minSep * 1.6);
-    if (labelled) { labelsDrawn++; labelPts.push([d.lat, d.lon]); }
+          p[1] - d.lon) < minSep * 0.5);
+    if (labelled) {
+      labelsDrawn++; labelPts.push([d.lat, d.lon]);
+      try {
+        const dp = trackMap.latLngToContainerPoint([d.lat, d.lon]);
+        if (dp && isFinite(dp.x) && isFinite(dp.y)) {
+          placedDotLabelBoxes.push(
+            stationLabelBoxFor(dp, d.name, dotLabelDir));
+        }
+      } catch (e) { /* spacing still applies */ }
+    }
     const marker = L.marker([d.lat, d.lon], {
       // 30px hit area around an 8-11px dot: phone-tappable,
       // and above route polylines (canvas) so taps land.
@@ -8252,7 +8642,7 @@ function renderOtherStationDots() {
       zIndexOffset: 650, keyboard: true, title: d.name})
       .bindTooltip(d.name,
         labelled
-          ? {permanent: true, direction: 'top',
+          ? {permanent: true, direction: dotLabelDir,
              className: 'lod-label lod-station-label',
              interactive: false}
           : {direction: 'top', interactive: false})
@@ -8631,6 +9021,13 @@ function corridorChain(p, q, cands) {
 // capped at 1.6deg): genuine coastal bends run to ~0.42deg
 // off a 1.98deg leg (Roma -> Ancona via Foligno), and the
 // Trieste coastal hubs to ~0.26deg off a 1.47deg leg.
+// Short legs get an absolute 0.05deg floor: a genuinely bendy
+// short line (Norwood Junction -> London Bridge via Sydenham,
+// 12 Dec 2026: the real line bulges 0.044deg east of a 0.108deg
+// chord around Crystal Palace) needs it, and the known
+// wrong-railway hubs sit far beyond it (Watford 0.299deg off
+// Luton -> St Pancras, St Albans 0.50deg, Watford 0.71deg off
+// Finsbury Park -> Stevenage).
 function corridorDeviationCap(len) {
   // Genuine bends top out at a 0.23 deviation/length ratio
   // (Taormina off the Reggio->Siracusa chord, 12 Dec 2026);
@@ -8642,7 +9039,7 @@ function corridorDeviationCap(len) {
   // Near-endpoint hubs are excluded separately by the t-floor
   // below (West Hampstead Thameslink is only 0.25 off the
   // chord but sits at t=0.02, essentially on the origin).
-  return Math.min(1.6, 0.25 * len);
+  return Math.min(1.6, Math.max(0.25 * len, 0.05));
 }
 // A corridor detour must stay within 30% of the direct leg
 // (+5km slack): Finsbury Park -> Stevenage via Watford/St
@@ -8657,6 +9054,39 @@ function corridorDetourTooLong(from, to, pts) {
     prev = p;
   });
   return path > direct * 1.30 + 5;
+}
+// A picked waypoint that makes the path double back (turn
+// > 90°) is on the wrong railway, not a bend: real lines turn
+// gradually, but two nearby lines crossing the chord can both
+// contribute stations — Denmark Hill on the South London line,
+// picked between New Cross Gate and Honor Oak Park on the
+// Sydenham line, made the London Bridge -> East Croydon leg
+// zigzag west then east (12 Dec 2026). The fold also breaks
+// the numbered-stop spread: markers pushed along a folded arc
+// stay stacked on screen (Farringdon / City Thameslink 10px
+// apart after spreading 30px of arc). Drop the middle point
+// of any sharp reversal and re-check; endpoints are fixed, so
+// only interior points are candidates.
+function dropZigzagWaypoints(items, getPt) {
+  const out = (items || []).slice();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (let i = 1; i < out.length - 1; i++) {
+      const a = getPt(out[i - 1]), b = getPt(out[i]),
+        c = getPt(out[i + 1]);
+      if (!a || !b || !c) continue;
+      const kx = Math.cos(b[0] * Math.PI / 180) * 111.32;
+      const v1x = (b[1] - a[1]) * kx, v1y = (b[0] - a[0]) * 111.32;
+      const v2x = (c[1] - b[1]) * kx, v2y = (c[0] - b[0]) * 111.32;
+      if (v1x * v2x + v1y * v2y < 0) {
+        out.splice(i, 1);
+        changed = true;
+        break;
+      }
+    }
+  }
+  return out;
 }
 // A long straight segment between sparse stops (Firenze->Roma
 // on a Frecciarossa stopping pattern) reads as a chord cutting
@@ -8675,8 +9105,10 @@ function corridorHubPoints(p, q) {
   // Short coastal segments bend too: Trieste->Monfalcone is
   // 0.27deg and chorded the gulf; Sistiana sits 0.03deg off
   // that chord on the real coastal line. Universal rule:
-  // anything over ~15km corridor-expands.
-  if (len2 < 0.018) return ferry.map(w => [w.lat, w.lon]);
+  // anything over ~10km corridor-expands (was ~15km: the
+  // 12km Norwood Junction -> London Bridge leg chorded across
+  // Sydenham at 0.0118deg2, 12 Dec 2026).
+  if (len2 < 0.008) return ferry.map(w => [w.lat, w.lon]);
   const len = Math.sqrt(len2);
   const cands = stationDotsData
     .map(d => {
@@ -8698,7 +9130,7 @@ function corridorHubPoints(p, q) {
       && straitCandidateOk(p[0], p[1], q[0], q[1],
         x.d.lat, x.d.lon));
   const chain = corridorChain(p, q, cands);
-  const picked = (chain && chain.length
+  let picked = (chain && chain.length
       ? chain
       : pickCorridorCandidates(cands.filter(x =>
           x.t > (len > 2 ? 0.02 : 0.08) && x.t < 0.92
@@ -8712,11 +9144,23 @@ function corridorHubPoints(p, q) {
       && corridorDetourTooLong(p, q, picked.map(x => x.pt))) {
     picked.length = 0;
   }
+  // Drop any waypoint that makes the path double back (a
+  // station on a neighbouring line that happens to sit near
+  // the chord). Ferry waypoints merge in below and are exempt.
+  picked = dropZigzagWaypoints(picked, x => x.pt);
   ferry.forEach(w => picked.push({pt: [w.lat, w.lon],
     t: ((w.lat - p[0]) * dLat + (w.lon - p[1]) * dLon) / len2}));
+  // Drop genuine near-duplicates only (same station from two
+  // sources, a few hundred metres apart). The old 0.02deg
+  // (~2.2km) threshold ate whole chains in dense areas: on the
+  // Norwood Junction -> London Bridge leg the Sydenham-line
+  // stations sit 1-2km apart, so every pick after Anerley was
+  // within 0.02deg of an earlier one and the leg drew as a
+  // straight chord (Sutton, 12 Dec 2026). 0.003deg (~330m)
+  // keeps distinct stations while still merging duplicates.
   return picked
     .filter((x, i, arr) => !arr.some((o, j) => j < i
-      && Math.hypot(o.pt[0] - x.pt[0], o.pt[1] - x.pt[1]) < 0.02))
+      && Math.hypot(o.pt[0] - x.pt[0], o.pt[1] - x.pt[1]) < 0.003))
     .sort((a, b) => a.t - b.t)
     .map(x => x.pt);
 }
@@ -8950,7 +9394,16 @@ function renderTrackMap(r, fit, others) {
   // LOD-filtered. Clicking one opens its departures and
   // arrivals in the details panel below the map. Drawn above
   // the polyline (zIndexOffset), below the train triangles.
-  const ownStopSmall = tier < LOD_DEFAULT_TIER;
+  // Small (17px) numbered markers at and below the default tier,
+  // and one zoom step in: on a dense route (Bedford->Brighton,
+  // 12 Dec 2026) the 21px numbers spread along the
+  // central-London cluster sit on Paddington's and Liverpool
+  // Street's dots and block their labels on every side; 17px
+  // markers leave a clear side for both. Full size returns
+  // when zoomed further in (zoom 10+), where the true gaps
+  // are wide enough that the spread stays clear of the dots.
+  const ownStopSmall = tier <= LOD_DEFAULT_TIER
+    || (trackMap && trackMap.getZoom() <= 9);
   // Numbered stops: calling order 1..N, fixed by the timetable,
   // matching the "#" column in the Stops table.
   const ownStates = stopStates(r, replayClockMs());
@@ -8963,7 +9416,11 @@ function renderTrackMap(r, fit, others) {
          {...s, passed: ownStates[i] && ownStates[i].passed},
          !!isSel, false, ownStopSmall,
          i + 1, ownStates[i] && ownStates[i].isNext),
-       zIndexOffset: 500})
+       // Numbered stops sit in the numberedStopPane (above
+       // triangles and labels) with a high offset inside it,
+       // so a stop number is never covered — Bedford->Brighton,
+       // 12 Dec 2026: #17 under the tracked triangle.
+       zIndexOffset: 2500, pane: numberedStopPane()})
       .bindPopup(stationDotPopup(s)
         + '<br>Click the station for departures &amp; arrivals')
       .bindTooltip(stationDotTitle(s))
@@ -9158,6 +9615,12 @@ function renderTrackMap(r, fit, others) {
   // A map created in the same tick its container became visible may
   // have measured a zero size: recalculate now so tiles load.
   if (fresh) trackMap.invalidateSize();
+  // Spread clustered numbered stops along the route (after the
+  // fit, when container points are true) so every number reads
+  // — before the dots render, so dot labels clear the spread
+  // positions.
+  spreadNumberedStopMarkers(r);
+  flipOwnStopLabelsClearOfNumbers();
   renderOtherStationDots();
   // A station re-render (chunk landing / refresh tick) must not
   // leave the zoomed-out overlay stale: re-trigger it here
@@ -9999,14 +10462,48 @@ function renderLineView(r, others) {
     fixedLabelBoxes.push({l: c.labLeft, r: c.labLeft + c.labelWidth,
       t: c.labTop, b: c.labTop + c.labelHeight});
   });
-  const occupiedLabelBoxes = fixedLabelBoxes.slice();
-  if (showStations) {
-    mainPlan.labels.forEach(plan => occupiedLabelBoxes.push({
-      l: plan.left, r: plan.left + plan.width,
-      t: mainY + plan.top, b: mainY + plan.top + plan.height}));
-  }
   const labelBoxesOverlap = (a, b) => a.l < b.r + 1 && b.l < a.r + 1
     && a.t < b.b + 1 && b.t < a.b + 1;
+  // At zoom-out the counter-scaled label boxes are wider than
+  // the planner's spacing, so neighbouring labels in a row
+  // would overlap: keep the highest-priority ones (endpoints,
+  // then the next stop, then calling order) and drop the rest
+  // instead of drawing them on top of each other (Bedford->
+  // Brighton line view zoomed out, 12 Dec 2026: "Blackfriars"
+  // and "Hampstead" wrapped/cut). Dropped names stay in the
+  // dot titles and the Stops table.
+  const lzcLabels = lineZoomLzc();
+  const nextStopIdx = (() => {
+    try {
+      const st = stopStates(r, replayClockMs());
+      return st.findIndex(s => s && s.isNext);
+    } catch (e) { return -1; }
+  })();
+  const keptMainLabels = [];
+  if (showStations) {
+    const byPriority = mainPlan.labels.slice().sort((a, b) => {
+      const pri = l => {
+        const i = main.indexOf(l.station);
+        if (i === 0 || i === main.length - 1) return 0;
+        if (i === nextStopIdx) return 1;
+        return 2;
+      };
+      return pri(a) - pri(b)
+        || main.indexOf(a.station) - main.indexOf(b.station);
+    });
+    const keptBoxes = [];
+    byPriority.forEach(plan => {
+      const box = scaledPlannedLabelBox(plan, mainY, lzcLabels);
+      if (keptBoxes.some(b => labelBoxesOverlap(box, b))) return;
+      keptBoxes.push(box);
+      keptMainLabels.push(plan);
+    });
+  }
+  const occupiedLabelBoxes = fixedLabelBoxes.slice();
+  if (showStations) {
+    keptMainLabels.forEach(plan => occupiedLabelBoxes.push(
+      scaledPlannedLabelBox(plan, mainY, lzcLabels)));
+  }
 
   // Branch connectors, segments, station circles and labels
   // first (under the main line's markers).
@@ -10075,8 +10572,7 @@ function renderLineView(r, others) {
             Math.abs(p.idx - joinIdx));
           return pri(a) - pri(b);
         }).forEach(plan => {
-          const box = {l: plan.left, r: plan.left + plan.width,
-            t: seg.y + plan.top, b: seg.y + plan.top + plan.height};
+          const box = scaledPlannedLabelBox(plan, seg.y, lzcLabels);
           if (occupiedLabelBoxes.some(b => labelBoxesOverlap(box, b))) {
             return;
           }
@@ -10108,6 +10604,12 @@ function renderLineView(r, others) {
   // whatever the Other-stations toggle says — they are the
   // tracked route (same rule as the map; small at low tiers).
   // Their LABELS (mainPlan) stay LOD/toggle-filtered.
+  // Small (17px) numbered markers at and below the default tier:
+  // on a dense route (Bedford->Brighton, 12 Dec 2026) the
+  // 21px numbers spread along the central-London cluster sit
+  // on Paddington's and Liverpool Street's dots and block
+  // their labels on every side; 17px markers leave a clear
+  // side for both. Full size returns when zoomed further in.
   const ownStopSmall = tier < LOD_DEFAULT_TIER;
   const mainStates = stopStates(r, replayClockMs());
   main.forEach((s, i) => {
@@ -10119,7 +10621,10 @@ function renderLineView(r, others) {
       + (ownStopSmall ? ' line-station-small' : '')
       + ' station-numbered'
       + (mainStates[i].isNext ? ' line-station-next' : ''),
-      {left: x + 'px', top: mainY + 'px', zIndex: '2'},
+      // Numbered dots sit above the train triangles (tracked
+      // is zIndex 5), as on the map — a triangle must never
+      // cover a stop number.
+      {left: x + 'px', top: mainY + 'px', zIndex: '6'},
       String(i + 1));
     dot.title = s.name + ' — scheduled ' + s.scheduled
       + ', expected ' + expectedTime(s)
@@ -10136,7 +10641,7 @@ function renderLineView(r, others) {
       nextShown: mainStates[i].isNext});
   });
   if (showStations) {
-    mainPlan.labels.forEach(plan => {
+    keptMainLabels.forEach(plan => {
       drawPlannedLabel(inner, plan, mainY, 'line-label',
         {name: plan.station.name, labelKind: 'main-station'});
     });
@@ -10182,10 +10687,14 @@ function renderLineView(r, others) {
       // line (station labels start 24px away): above the marker
       // on the main line / a branch below, below it on a branch
       // above — always on the side away from that line's
-      // station labels.
+      // station labels. Offsets are counter-scaled like the
+      // label itself (15px*--lzc tall over a 16px*--lzc dot):
+      // an unscaled -18 at zoom-out leaves the label sitting
+      // on the dot (Bedford->Brighton, 12 Dec 2026).
+      const lzc = lineZoomLzc();
       let labelDy;
-      if (p.y < mainY - 4) labelDy = 6;         // branch above: inward
-      else labelDy = -18;                        // main / branch below
+      if (p.y < mainY - 4) labelDy = 8 * lzc + 2;   // branch above: inward
+      else labelDy = -(23 * lzc + 2);               // main / branch below
       if (t.labelDyOverride != null) labelDy = t.labelDyOverride;
       const x = Math.max(13, Math.min(p.x + (t.spreadDx || 0), width - 13));
       return {x: x, y: p.y, labelDy: labelDy,
@@ -10251,39 +10760,55 @@ function renderLineView(r, others) {
   // labels need no check — they are in a different band.
   const boxesOverlap = (a, b) => a.l < b.r + 1 && b.l < a.r + 1
     && a.t < b.b + 1 && b.t < a.b + 1;
+  // Train labels must clear the numbered station dots as well
+  // as each other and the route labels — a label sitting on a
+  // stop number hides it (Bedford->Brighton line view zoomed
+  // out, 12 Dec 2026). Dot boxes use the counter-scaled size
+  // (16px*--lzc), as do the label boxes below.
+  const lzcTrain = lineZoomLzc();
   const placedBoxes = fixedLabelBoxes.slice();
+  trackLineStationDots.forEach(d => {
+    if (!d || !d.el) return;
+    const x = parseFloat(d.el.style.left) || 0;
+    const y = parseFloat(d.el.style.top) || 0;
+    const r = 8 * lzcTrain + 1;
+    placedBoxes.push({l: x - r, r: x + r, t: y - r, b: y + r});
+  });
   trains.filter(t => t.initial)
     .map(t => ({t: t, p: t.place(t.isTracked ? replayClockMs() : renderClock)}))
     .sort((a, b) => a.p.x - b.p.x)
     .forEach(({t, p}) => {
       const onBranch = Math.abs(p.y - mainY) > 4;
       const dyOptions = onBranch ? [p.labelDy]
-        : [p.labelDy, p.labelDy < 0 ? 6 : -18];
+        : [p.labelDy, p.labelDy < 0 ? 8 * lzcTrain + 2 : -(23 * lzcTrain + 2)];
       // Sideways search wide enough for long labels (demo ids):
       // step outward until a clear slot is found.
       // Labels stay near their triangle: a wide sideways search
       // left "3886" floating at Trieste with its (spread,
       // faded) triangle slots away and effectively invisible.
       const dxOptions = [0];
-      for (let d = 14; d <= 56; d += 14) dxOptions.push(-d, d);
+      for (let d = 14 * lzcTrain; d <= 56 * lzcTrain; d += 14 * lzcTrain) {
+        dxOptions.push(-d, d);
+      }
+      const labW = t.labelWidth * lzcTrain, labH = 15 * lzcTrain;
       let chosen = null;
       for (const dy of dyOptions) {
         for (const dx of dxOptions) {
-          const left = clampLabelLeft(p.x + dx, t.labelWidth, width);
-          const box = {l: left, r: left + t.labelWidth,
-            t: p.y + dy, b: p.y + dy + 15};
+          const left = clampLabelLeft(p.x + dx, labW, width);
+          const box = {l: left, r: left + labW,
+            t: p.y + dy, b: p.y + dy + labH};
           if (!placedBoxes.some(b => boxesOverlap(box, b))) {
-            chosen = {dy: dy, dx: left + t.labelWidth / 2 - p.x, box: box};
+            chosen = {dy: dy, dx: left + labW / 2 - p.x, box: box};
             break;
           }
         }
         if (chosen) break;
       }
       if (!chosen) {
-        const left = clampLabelLeft(p.x, t.labelWidth, width);
-        chosen = {dy: p.labelDy, dx: left + t.labelWidth / 2 - p.x,
-          box: {l: left, r: left + t.labelWidth,
-            t: p.y + p.labelDy, b: p.y + p.labelDy + 15}};
+        const left = clampLabelLeft(p.x, labW, width);
+        chosen = {dy: p.labelDy, dx: left + labW / 2 - p.x,
+          box: {l: left, r: left + labW,
+            t: p.y + p.labelDy, b: p.y + p.labelDy + labH}};
       }
       t.labelDyOverride = chosen.dy;
       t.labelDxOverride = chosen.dx;
@@ -10306,7 +10831,8 @@ function renderLineView(r, others) {
     addDotClick(dot, () => trackTrain(t.route.service_id, null,
         hintFromRoute(t.route)));
     const lab = addEl('line-train-label', {
-      left: clampLabelLeft(p.x + p.labelDx, t.labelWidth, width) + 'px',
+      left: clampLabelLeft(p.x + p.labelDx,
+        t.labelWidth * lineZoomLzc(), width) + 'px',
       top: (p.y + p.labelDy) + 'px',
       width: 'calc(' + t.labelWidth + 'px*var(--lzc,1))', height: 'calc(15px*var(--lzc,1))',
       transform: 'none',

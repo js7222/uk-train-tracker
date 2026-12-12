@@ -115,13 +115,21 @@ async function scenario(extraHash) {
   check('branch train hidden by default',
     !/17362/.test(inner().textContent),
     inner().textContent.slice(0, 200));
-  // Labels adjacent + clamped.
+  // Labels adjacent + clamped. Widths are calc(Npx*var(--lzc,1))
+  // since the legibility fix (12 Dec 2026: the box must track
+  // live zoom or text wraps/cuts at zoom-out), so parseFloat
+  // reads NaN off a calc() string — extract the px number
+  // (at default zoom --lzc is 1, so it is the effective width).
+  const effW = el => {
+    const m = /([\d.]+)px/.exec(el.style.width || '');
+    return m ? parseFloat(m[1]) : parseFloat(el.style.width);
+  };
   const innerW = parseFloat(inner().style.width);
   const labels = [...inner().querySelectorAll('.line-label')];
   check('station labels present', labels.length >= 3,
     'labels=' + labels.length);
   check('labels clamped inside diagram', labels.every(el => {
-    const l = parseFloat(el.style.left), wd = parseFloat(el.style.width);
+    const l = parseFloat(el.style.left), wd = effW(el);
     return l >= 0 && l + wd <= innerW + 1;
   }), labels.map(el => el.style.left + '+' + el.style.width).join(' '));
   const dotXs = [...inner().querySelectorAll(
@@ -132,8 +140,7 @@ async function scenario(extraHash) {
     .map(el => parseFloat(el.style.top)));
   check('labels adjacent to a node (centre within 75px, '
     + 'vertically within 95px of line)', labels.every(el => {
-    const cx = parseFloat(el.style.left)
-      + parseFloat(el.style.width) / 2;
+    const cx = parseFloat(el.style.left) + effW(el) / 2;
     const top = parseFloat(el.style.top);
     return dotXs.some(x => Math.abs(x - cx) <= 75)
       && Math.abs(top - dotTop) <= 95;

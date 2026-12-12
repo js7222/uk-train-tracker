@@ -157,6 +157,40 @@ class TestStationDots(unittest.TestCase):
                      "Bedford St Johns"):
             self.assertIn(name, names)
 
+    def test_sutton_london_bridge_corridor_seeded(self):
+        # 12 Dec 2026: the Sutton (London) station view drew the
+        # Sutton -> London Bridge line as a straight chord across
+        # Sydenham, because the dots had NO station between
+        # Norwood Junction and London Bridge, and Sutton, West
+        # Croydon, Wallington, Waddon and Carshalton Beeches
+        # were unmapped too, so the whole branch was interpolated
+        # straight (James's screenshot, 20:31). Nominatim railway
+        # results, 12 Dec 2026.
+        cases = {
+            "SUO": (51.36, -0.19), "WCY": (51.38, -0.10),
+            "NWD": (51.40, -0.07), "ANZ": (51.41, -0.07),
+            "PNW": (51.42, -0.06), "PNE": (51.42, -0.05),
+            "SYD": (51.43, -0.05), "FOH": (51.44, -0.05),
+            "HPA": (51.45, -0.05), "BCY": (51.46, -0.04),
+            "NXG": (51.48, -0.04), "WIM": (51.42, -0.21),
+            "CSB": (51.36, -0.17), "WLT": (51.36, -0.15),
+            "WDO": (51.37, -0.12),
+        }
+        for code, (lat, lon) in cases.items():
+            hit = geo.geocode_station("", "uk", code=code,
+                                      network=False)
+            self.assertIsNotNone(hit, code)
+            self.assertAlmostEqual(hit[0], lat, places=1)
+            self.assertAlmostEqual(hit[1], lon, places=1)
+        names = {d["name"] for d in geo.station_dots()}
+        for name in ("Sutton London", "West Croydon",
+                     "Norwood Junction", "Anerley", "Penge West",
+                     "Penge East", "Sydenham", "Forest Hill",
+                     "Honor Oak Park", "Brockley",
+                     "New Cross Gate", "Wimbledon",
+                     "Carshalton Beeches", "Wallington", "Waddon"):
+            self.assertIn(name, names)
+
     def test_gallipoli_and_ferry_ports_seeded(self):
         # Gallipoli was unmapped (Lecce stub floated
         # disconnected); Villa San Giovanni / Messina Marittima
