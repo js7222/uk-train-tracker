@@ -10440,8 +10440,9 @@ function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
     box.appendChild(retry);
   } else if (noPastBoards) {
     const p = document.createElement('p');
-    p.textContent = 'Past boards aren’t available for '
-      + COUNTRY_NAMES[country] + '.';
+    p.textContent = 'Replay isn’t available for station boards yet — '
+      + 'the railway only gives live boards, so there’s nothing to '
+      + 'rewind to. Open a train to replay its journey.';
     box.appendChild(p);
   } else {
     if (stillLoading && !(deps && arrs)) {
@@ -10519,6 +10520,15 @@ function renderStationPanel(country, key, name, deps, arrs, depErr, arrErr,
     computeStationLines(country, key, titleName, deps, arrs);
   } else if (stillLoading) {
     setDiagramStatus('Looking for trains at ' + titleName + '…');
+  } else if (noPastBoards) {
+    // No past boards: never leave the previous live graph on the
+    // map as if it were the replay state. Clear to the hub
+    // placeholder; the seq bump invalidates any live graph
+    // compute still in flight.
+    if (stationLines) { stationLines = null; stationLinesSeq++; }
+    setDiagramStatus('Station replay isn’t available — '
+      + 'the railway only gives live boards.');
+    renderTrackView(null, false, []);
   }
 }
 async function showStationDetails(country, station, nameArg, force) {
@@ -10576,7 +10586,15 @@ async function showStationDetails(country, station, nameArg, force) {
   setTimeout(() => renderTrackView(
     trackData ? trackData.tracked : null, false,
     trackData ? trackData.others || [] : []), 0);
-  const noPastBoards = replay && (country === 'be' || country === 'de');
+  // Live UK boards have no past: in replay the server 501s every
+  // board request ("Past boards aren't available for live UK
+  // data"), and the old code then kept the stale live board on
+  // screen — live ~16:00 trains parked at their origins while the
+  // replay clock said 10:49, never moving (12 Dec 2026). Say so
+  // plainly instead of fetching. Demo mode is exempt: with no
+  // Darwin key the server synthesises boards and does not 501.
+  const noPastBoards = replay && (country === 'be' || country === 'de'
+    || (country === 'uk' && ukDataSource !== 'demo'));
   if (noPastBoards) {
     renderStationPanel(country, key, name, null, null, '', '', true);
     return;
@@ -10602,11 +10620,16 @@ async function showStationDetails(country, station, nameArg, force) {
   let depErrKind = '', arrErrKind = '';
   let depStaleAt = null, arrStaleAt = null;
   let retryNote = '';
+  // A 501 in replay means the provider has no past boards at all
+  // (live UK Darwin) — not a transient failure. The panel must
+  // say so and drop any stale board, never present live trains
+  // as the replay state.
+  let pastBoards501 = false;
   let depsSettled = !needDeps, arrsSettled = !needArrs;
   const render = () => {
     if (!stillSelected()) return;
     renderStationPanel(country, key, name, deps, arrs,
-      depErr, arrErr, false,
+      depErr, arrErr, pastBoards501,
       {dep: needDeps && !depsSettled, arr: needArrs && !arrsSettled},
       {depErrKind: depErrKind, arrErrKind: arrErrKind,
        depStaleAt: depStaleAt, arrStaleAt: arrStaleAt,
@@ -10634,9 +10657,15 @@ async function showStationDetails(country, station, nameArg, force) {
       .then(b => { deps = b; depErr = ''; depStaleAt = null; },
         e => {
           depErr = e.message; depErrKind = e.kind || '';
-          // Last good board beats an error: keep stale deps
-          // on screen with a "last update HH:MM" note.
-          if (deps && depsHit) depStaleAt = depsHit.at;
+          if (e.status === 501 && replay) {
+            pastBoards501 = true;
+            deps = null; arrs = null; depErr = ''; arrErr = '';
+            depStaleAt = null; arrStaleAt = null;
+          } else if (deps && depsHit) {
+            // Last good board beats an error: keep stale deps
+            // on screen with a "last update HH:MM" note.
+            depStaleAt = depsHit.at;
+          }
         })
       .finally(() => { depsSettled = true; retryNote = ''; render(); });
     jobs.push(depsJob);
@@ -10651,7 +10680,11 @@ async function showStationDetails(country, station, nameArg, force) {
       .then(b => { arrs = b; arrErr = ''; arrStaleAt = null; },
         e => {
           arrErr = e.message; arrErrKind = e.kind || '';
-          if (arrs && arrsHit) arrStaleAt = arrsHit.at;
+          if (e.status === 501 && replay) {
+            pastBoards501 = true;
+            deps = null; arrs = null; depErr = ''; arrErr = '';
+            depStaleAt = null; arrStaleAt = null;
+          } else if (arrs && arrsHit) arrStaleAt = arrsHit.at;
         })
       .finally(() => { arrsSettled = true; retryNote = ''; render(); });
     jobs.push(needDeps
