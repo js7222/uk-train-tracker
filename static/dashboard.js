@@ -3032,7 +3032,11 @@ function replayAtParam() {
 // In replay the anchor is the replay clock. Returns epoch ms, or
 // null when live and running (no anchor needed). The anchor is a
 // scheduled timestamp, so it is stable across refreshes and the
-// server cache can key on it.
+// server cache can key on it. Live Darwin UK is the exception:
+// its boards are live-only, so a future anchor is served by the
+// server as of now (see build_nearby) and othersClockMs places
+// the others at now — the anchor is still sent so the server
+// knows the train has not departed yet.
 function nearbyAnchorMs() {
   if (replay) return replay.atMs;
   const r = trackData && trackData.tracked;
@@ -3051,9 +3055,24 @@ function nearbyAtParam() {
 }
 // The clock other trains' dots are placed at: the anchor when
 // there is one (replay clock, or departure/arrival in live mode),
-// else now — so the view and the nearby list agree.
+// else now — so the view and the nearby list agree. Exception:
+// live Darwin UK with a not-yet-departed tracked train anchors
+// at its departure time, but the others the server returns are
+// the trains running NOW (live boards cannot be anchored in
+// the future) — placing them at the departure time would park
+// them at stations or beyond their routes. Clamp a future
+// anchor to now for live UK Darwin only; anchored European
+// boards genuinely are as of the anchor time and keep it.
 function othersClockMs() {
+  if (replay) return replay.atMs;
   const anchor = nearbyAnchorMs();
+  if (anchor != null && anchor > Date.now()
+      && (ukDataSource === 'darwin'
+        || (trackData && trackData.tracked
+          && trackData.tracked.source === 'darwin'))
+      && trackCurrent && trackCurrent.country === 'uk') {
+    return Date.now();
+  }
   return anchor != null ? anchor : Date.now();
 }
 // The slider/readout use the displayed train or station's timezone

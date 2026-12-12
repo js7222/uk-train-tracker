@@ -1655,6 +1655,19 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
     other-trains list is empty with a note, rather than showing
     current trains as if they ran at the anchor time.
 
+    Exception — live Darwin, not-yet-departed train (12 Dec 2026,
+    11597350 Victoria -> Portsmouth Harbour, checked 14:58 before
+    its 15:05 departure): the client anchors at the departure
+    time, which used to make boards_ok False and return zero
+    others with the "can't be shown for that time" note. Live
+    Darwin boards are live-only — they cannot be anchored at a
+    future time, but they CAN show the trains running NOW. So
+    for a future anchor on live UK data the boards (and the
+    candidate hints / active checks) are anchored at now
+    instead, and the others shown are the ones running now on
+    the route. A past anchor (finished train / replay) still
+    cannot be served from live boards and keeps the note.
+
     Selection (rebuilt 6 Dec 2026 after James found one neighbour
     on the Napoli-Roma corridor and arrows pointing one way):
     departure boards at the tracked train's current segment and
@@ -1680,15 +1693,24 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
     country = (country or "").strip().lower()
     started = time.monotonic()
     tz = TZ[country]
-    when = datetime.fromtimestamp(at, tz) if at is not None else None
     anchor_ts = int(at) if at is not None else int(time.time())
-    anchor_dt = datetime.fromtimestamp(anchor_ts, tz)
+    # Live Darwin boards are live-only: a future anchor (a
+    # not-yet-departed tracked train) cannot anchor them, but
+    # the trains running NOW are a true answer — so board
+    # anchoring (board fetches, candidate hints, active checks)
+    # falls back to now. A past anchor still cannot be served.
+    now_ts = int(time.time())
+    uk_live_future = (country == "uk" and darwin.darwin_configured()
+                      and at is not None and at > now_ts + 120)
+    board_anchor_ts = now_ts if uk_live_future else anchor_ts
+    board_anchor_dt = datetime.fromtimestamp(board_anchor_ts, tz)
     # Which boards can be anchored at ``at`` (see docstring).
     # Austria Scotty boards work past and future (realtime retained
     # for past boards); Spain boards are timetable-derived for any
     # anchor in the loaded window — both always anchorable.
     if at is None or country in ("it", "at", "es", "fr", "ch") \
-            or (country == "uk" and not darwin.darwin_configured()):
+            or (country == "uk" and not darwin.darwin_configured()) \
+            or uk_live_future:
         boards_ok = True
     elif country == "be":
         boards_ok = at >= int(time.time()) - 300
@@ -1812,7 +1834,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
         executor = ThreadPoolExecutor(max_workers=NEARBY_BOARD_WORKERS)
         try:
             futures = {executor.submit(_station_board, country,
-                                       stations[idx], kind, when): (idx, kind)
+                                       stations[idx], kind, board_anchor_dt): (idx, kind)
                        for idx, kind in board_specs}
 
             def _collect(done_futs) -> None:
@@ -1861,7 +1883,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
             try:
                 futures = {executor.submit(
                     _station_board, country, stations[idx], kind,
-                    when): (idx, kind) for idx, kind in missing_specs}
+                    board_anchor_dt): (idx, kind) for idx, kind in missing_specs}
                 done, _pending = wait(
                     futures,
                     timeout=max(0.1, min(_budget_left() - 4.0, 2.5)))
@@ -1927,11 +1949,11 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
                         svc.get("origin"))
                     delta = None if endpoint_idx is None \
                         else board_idx - endpoint_idx
-                board_ts = _hhmm_to_ts(svc.get("scheduled") or "", tz, anchor_dt)
+                board_ts = _hhmm_to_ts(svc.get("scheduled") or "", tz, board_anchor_dt)
                 hint = 10.0 - (0 if board_idx in sample_indices else
                                min(12.0, abs(board_idx - tracked_idx) * 3))
                 if board_ts is not None:
-                    hint -= min(30.0, abs(board_ts - anchor_ts) / 360.0)
+                    hint -= min(30.0, abs(board_ts - board_anchor_ts) / 360.0)
                 hint += _category_bonus(svc.get("uid"))
                 if delta is None:
                     # Destination/origin off the tracked route: a
@@ -2155,7 +2177,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
                         routed_keys.add(routed_key)
                         cls = _classify_other(
                             tracked, other_route, cand["hint_direction"],
-                            cand["hint"], anchor_ts, tracked_idx,
+                            cand["hint"], board_anchor_ts, tracked_idx,
                             route_wide=route_wide)
                         routed.append({"cand": cand, "route": other_route, **cls})
                     if _enough() or _budget_left() <= 0.75:
@@ -2356,7 +2378,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
                     "delay_minutes": svc.get("delay_minutes"),
                     "cancelled": False,
                     "status": "not yet departed"
-                              if (cand["board_ts"] or 0) > anchor_ts + 120
+                              if (cand["board_ts"] or 0) > board_anchor_ts + 120
                               else "running",
                     "position": {
                         "lat": st["lat"], "lon": st["lon"],
