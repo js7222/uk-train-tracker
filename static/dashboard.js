@@ -195,6 +195,18 @@ function serviceKey(id) {
       return 'IT:' + parts[1] + ':' + parts[2] + ':' + day;
     }
   }
+  // UK Darwin ids are an 8-digit RID plus a TIPLOC suffix
+  // (11597500SUTTON__), or the bare RID alone (a hash deep link,
+  // a search result, a cached id). Both spellings are the same
+  // train: a bare-RID deep link used to never render, because
+  // renderLoadedRoute compares serviceKeys and '11597500' !==
+  // '11597500SUTTON__' — the page sat on "Loading train…"
+  // forever (12 Dec 2026). Normalise to the RID so every
+  // spelling — deep link, search, cache, payload — agrees.
+  // Other countries carry ':' in their ids, so this pattern
+  // can only match a Darwin-style id.
+  const uk = /^(\d{8})[A-Z_]*$/.exec(String(id));
+  if (uk) return 'UK:' + uk[1];
   return String(id);
 }
 // The tracked train is never its own neighbour, and no train is
@@ -3077,6 +3089,37 @@ function travelledPolyline(polyline, progress) {
     break;
   }
   return pts;
+}
+// Fraction of a polyline's length at the point nearest to a
+// lat/lon (the travelled overlay's end). Uses the same plain
+// degree-hypot length metric as travelledPolyline, so the
+// fraction it returns lands travelledPolyline exactly on the
+// projected point.
+function fractionAlongPolyline(polyline, lat, lon) {
+  if (!polyline || polyline.length < 2 || lat == null || lon == null) return null;
+  const lens = [];
+  let total = 0;
+  for (let i = 0; i < polyline.length - 1; i++) {
+    const d = Math.hypot(polyline[i + 1][0] - polyline[i][0],
+      polyline[i + 1][1] - polyline[i][1]);
+    lens.push(d); total += d;
+  }
+  if (total === 0) return 0;
+  let best = null, bestD2 = Infinity;
+  for (let i = 1; i < polyline.length; i++) {
+    const ax = polyline[i - 1][1], ay = polyline[i - 1][0],
+      bx = polyline[i][1], by = polyline[i][0];
+    const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+    let t = len2 ? ((lon - ax) * dx + (lat - ay) * dy) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    const cx = ax + t * dx, cy = ay + t * dy;
+    const d2 = (lon - cx) * (lon - cx) + (lat - cy) * (lat - cy);
+    if (d2 < bestD2) { bestD2 = d2; best = {i: i, t: t}; }
+  }
+  if (!best) return null;
+  let walked = 0;
+  for (let i = 0; i < best.i - 1; i++) walked += lens[i];
+  return (walked + lens[best.i - 1] * best.t) / total;
 }
 // ------------------------------------------------------------- replay
 // The replay clock (item 6): live = wall-clock now; replay = the
@@ -6872,6 +6915,50 @@ function planStationLabels(items, opts) {
     ? [0, 1, 2].map(r => [outward, r]).slice(0, rowsPerSide)
     : [['above', 0], ['below', 0], ['above', 1], ['below', 1]]
         .slice(0, rowsPerSide * 2);
+  // Per-label width: the end-clamp above was applied to EVERY
+  // label, so an interior label on a dense route got the same
+  // narrow box as the clamped ends — "West Hampstead
+  // Thameslink" wrapped to three lines in an 81px box live
+  // (Bedford->Brighton, 12 Dec 2026) although its same-row
+  // neighbours are four slots away. A label that would wrap
+  // to three lines is widened just enough to fit on two; the
+  // rest keep the shared width. The time decision still uses
+  // the shared width, so intermediate labels keep showing
+  // name-only exactly as before.
+  const baseWidth = Math.min(118, spacing * perRow - 10);
+  const widthFor = (item, i, text) => {
+    // Only a label that would wrap to three lines at the shared
+    // width is widened, and only to the smallest width that
+    // fits it on two lines — widening every label made short
+    // ones collide with their neighbours and drop.
+    let w = width;
+    if (estimateLabelLines(text, w, false) > 2) {
+      for (let cand = w + 1; cand <= baseWidth; cand++) {
+        if (estimateLabelLines(text, cand, false) <= 2) {
+          w = cand;
+          break;
+        }
+      }
+    }
+    const step = seq.length;
+    const leftN = i - step >= 0 ? items[i - step].x : null;
+    const rightN = i + step < items.length ? items[i + step].x : null;
+    // Same-row neighbours keep their shared-width boxes: this
+    // label's box must clear them (2px gap).
+    if (leftN != null) {
+      w = Math.min(w, 2 * (item.x - leftN - width / 2 - 2));
+    }
+    if (rightN != null) {
+      w = Math.min(w, 2 * (rightN - item.x - width / 2 - 2));
+    }
+    if (item.x - w / 2 < 2 && rightN != null) {
+      w = Math.min(w, (rightN - 2) * 2 / 3);
+    }
+    if (item.x + w / 2 > opts.diagramWidth - 2 && leftN != null) {
+      w = Math.min(w, (opts.diagramWidth - 2 - leftN) * 2 / 3);
+    }
+    return Math.max(52, w);
+  };
   const labels = items.map((item, i) => {
     const s = item.station;
     // Crowded intermediate stops drop their time (the dot title
@@ -6880,10 +6967,15 @@ function planStationLabels(items, opts) {
     const text = (item.endpoint || width >= 84)
       ? s.name + ' ' + s.scheduled : s.name;
     const [side, row] = seq[i % seq.length];
+    const w = widthFor(item, i, text);
     return {station: s, x: item.x, idx: item.idx, text: text, side: side, row: row,
-      width: width, height: labelBoxHeight(text, width, false),
-      left: clampLabelLeft(item.x, width, opts.diagramWidth), top: 0};
-  });
+      width: w, height: labelBoxHeight(text, w, false),
+      left: clampLabelLeft(item.x, w, opts.diagramWidth), top: 0};
+  // No label ever renders three lines tall: a name that still
+  // needs three lines at its full width is dropped (its dot,
+  // number and Stops-table row still carry it) rather than
+  // splitting across three rows.
+  }).filter(l => estimateLabelLines(l.text, l.width, false) <= 2);
   // Row heights per side, then tops: inner row starts 24px from
   // the line (clear of the train-number band), outer row beyond
   // it with a 6px gap.
@@ -7706,6 +7798,19 @@ function spreadNumberedStopMarkers(route) {
   // after each placement converges the screen reading.
   for (let round = 0; round < 4; round++) {
     const req = measureReq();
+    // If the route's screen arc is shorter than the gaps the
+    // markers need (a short phone map on a 23-stop route), the
+    // relaxation below has no feasible solution and clamps the
+    // tail onto one point (Bedford->Brighton live, 12 Dec 2026:
+    // stops 21/22/23 stacked exactly on each other, #22
+    // invisible). Scale the gaps to fit the arc instead — the
+    // stagger pass after the rounds separates any pair the
+    // scaled gaps still leave too close.
+    const need = req.reduce((a, b) => a + b, 0);
+    if (need > total && need > 0) {
+      const s = Math.max(0.35, total / need);
+      for (let i = 1; i < req.length; i++) req[i] *= s;
+    }
     const relaxOnce = () => {
       for (let iter = 0; iter < 200; iter++) {
         let moved = 0;
@@ -7745,6 +7850,65 @@ function spreadNumberedStopMarkers(route) {
     }
     placeMarkers();
   }
+  // Perpendicular stagger: where the arc is too short for the
+  // markers even after scaling (a dense cluster on a short
+  // phone map), separate neighbours sideways so every number
+  // reads. Each marker tries staying on the line, then offsets
+  // of 11px and 22px to either side, perpendicular to the
+  // route, and keeps whichever puts it furthest from every
+  // marker already placed — so a cluster that cannot spread
+  // along the line fans out across it instead of stacking.
+  // The marker stays visibly on its stop (11px is about its
+  // own radius); the number still matches the Stops table.
+  const markerPx = ei => {
+    try {
+      return trackMap.latLngToContainerPoint(
+        entries[ei].marker.getLatLng());
+    } catch (e) { return null; }
+  };
+  const placed = [];
+  idxs.forEach((ei, k) => {
+    const p0 = markerPx(ei);
+    if (!p0) { placed.push(null); return; }
+    const a = pointAt(Math.max(0, pos[k] - 3)),
+      b = pointAt(Math.min(total, pos[k] + 3));
+    let dx = b.x - a.x, dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    dx /= len; dy /= len;
+    const nx = -dy, ny = dx;
+    // Only move a marker that is too close to one already
+    // placed, and only to an offset that actually improves
+    // the separation: maximising unconditionally shoved
+    // well-spaced markers 11px sideways for no reason, which
+    // dropped the Liverpool Street label (12 Dec 2026). The
+    // trigger is the 15px readability floor, not the marker
+    // diameter: a pair 16px apart still reads, and staggering
+    // it anyway moves it onto a station label.
+    let minD0 = Infinity;
+    placed.forEach(r => {
+      if (!r) return;
+      minD0 = Math.min(minD0, Math.hypot(p0.x - r.x, p0.y - r.y));
+    });
+    let best = p0, bestD = minD0;
+    if (minD0 < 15) {
+      [11, -11, 22, -22].forEach(off => {
+        const q = {x: p0.x + nx * off, y: p0.y + ny * off};
+        let minD = Infinity;
+        placed.forEach(r => {
+          if (!r) return;
+          minD = Math.min(minD, Math.hypot(q.x - r.x, q.y - r.y));
+        });
+        if (minD > bestD) { bestD = minD; best = q; }
+      });
+    }
+    placed.push(best);
+    if (best !== p0) {
+      try {
+        const ll = trackMap.containerPointToLatLng(best);
+        entries[ei].marker.setLatLng([ll.lat, ll.lng]);
+      } catch (e) { /* keep the on-line position */ }
+    }
+  });
 }
 // Train-label / station-label collision (12 Dec 2026, East
 // Croydon): a train's permanent label sits above its triangle,
@@ -8085,17 +8249,33 @@ function updateLineTrainLabelOverlap() {
       const r = 8 * lzc + 1;
       return {l: x - r, r: x + r, t: y - r, b: y + r};
     });
-  if (!dotBoxes.length) return;
+  // No early return when there are no dots: the label-vs-label
+  // check below must still run (a route with no numbered dots
+  // can still have two train labels on top of each other).
   const overlap = (a, b) => a.l < b.r + 1 && b.l < a.r + 1
     && a.t < b.b + 1 && b.t < a.b + 1;
-  (trackLineTrainDots || []).forEach(d => {
-    if (!d || !d.labelEl) return;
+  // Greedy in priority order: the tracked train's label is
+  // kept first, then the others in draw order. A label is
+  // hidden when it would sit on a numbered dot OR on a label
+  // already kept. Render-time placement avoids both, but the
+  // 1s tick moves labels with their trains and zooming out
+  // grows them (lzc) without re-placing them, so they drift
+  // onto each other live (11587664 over 11587666, 11588441
+  // over 11597438, Bedford->Brighton, 12 Dec 2026) — only a
+  // tick-time label-vs-label check catches that.
+  const dots = (trackLineTrainDots || []).filter(d => d && d.labelEl);
+  const ordered = dots.slice().sort((a, b) =>
+    ((b.isTracked ? 1 : 0) - (a.isTracked ? 1 : 0)));
+  const kept = [];
+  ordered.forEach(d => {
     const left = parseFloat(d.labelEl.style.left) || 0;
     const top = parseFloat(d.labelEl.style.top) || 0;
     const w = (d.labelWidth || 56) * lzc;
     const box = {l: left, r: left + w, t: top, b: top + 15 * lzc};
-    d.labelEl.style.display = dotBoxes.some(b => overlap(box, b))
-      ? 'none' : '';
+    const hidden = dotBoxes.some(b => overlap(box, b))
+      || kept.some(b => overlap(box, b));
+    d.labelEl.style.display = hidden ? 'none' : '';
+    if (!hidden) kept.push(box);
   });
 }
 // Map label for a train (12 Dec 2026, East Croydon): UK trains
@@ -9337,9 +9517,87 @@ function renderTrackMap(r, fit, others) {
   const mainLine = expandCorridor(poly);
   drawRouteSegments(mainLine, {color: '#0b2a6b', weight: 4},
     trackLayerGroup);
-  const prog = (displayPosition(r) || {}).progress || 0;
-  const travelled = travelledPolyline(poly, prog);
+  // Travelled portion follows the EXPANDED line, ending at the
+  // train's current position — never the raw calling-point
+  // polyline. The raw line chords every long leg the train has
+  // travelled (Norwood Junction -> London Bridge drew a
+  // straight chord over the Sydenham bend, 12 Dec 2026), drawn
+  // thicker (weight 6) on top of the bent line. The fraction
+  // is projected from the train's actual position onto the
+  // expanded line; the raw progress is the fallback, and a
+  // projection that disagrees wildly with it (a parallel leg
+  // nearer than the train's own) falls back to progress too.
+  const posNow = displayPosition(r) || {};
+  const prog = posNow.progress || 0;
+  let travelledFrac = prog;
+  if (mainLine.pts && mainLine.pts.length > 1
+      && posNow.lat != null && posNow.lon != null) {
+    const frac = fractionAlongPolyline(mainLine.pts,
+      posNow.lat, posNow.lon);
+    if (frac != null && Math.abs(frac - prog) <= 0.15) {
+      travelledFrac = frac;
+    }
+  }
+  const travelled = travelledPolyline(mainLine.pts || poly, travelledFrac);
   if (travelled.length > 1) L.polyline(travelled, {color: '#0b2a6b', weight: 6}).addTo(trackLayerGroup);
+  // If the corridor had no dots to expand through, this route
+  // drew as chords — subscribe to the dots landing and
+  // re-render once, instead of waiting for the next poll tick
+  // (up to 240s when the signature is unchanged, and the
+  // one-shot re-render in renderOtherStationDots only fires
+  // for a fetch it started itself). The dots fetch is shared
+  // (loadStationDots dedupes), so this costs no extra request;
+  // the one-shot flag keeps it to a single re-render per
+  // service, so re-renders cannot stack retries. If the fetch
+  // failed (a deploy restart returning 502, 12 Dec 2026),
+  // retry every 10s — the poll tick is the backstop.
+  if (!stationDotsData
+      && window._dotsHealFor !== serviceKey(r.service_id)) {
+    const myService = r.service_id;
+    window._dotsHealFor = serviceKey(myService);
+    let attempts = 0;
+    const heal = () => {
+      if (trackMode !== 'train' || trackView !== 'map'
+          || !trackData || !trackData.tracked
+          || serviceKey(trackData.tracked.service_id)
+            !== serviceKey(myService)) {
+        if (window._dotsHealFor === serviceKey(myService)) {
+          window._dotsHealFor = null;
+        }
+        return;
+      }
+      if (window._dotsRerenderedFor
+          && serviceKey(window._dotsRerenderedFor)
+            === serviceKey(myService)) {
+        window._dotsHealFor = null;
+        return;
+      }
+      loadStationDots().then(() => {
+        if (stationDotsData && stationDotsData.length) {
+          if (window._dotsRerenderedFor
+              && serviceKey(window._dotsRerenderedFor)
+                === serviceKey(myService)) {
+            window._dotsHealFor = null;
+            return;
+          }
+          window._dotsRerenderedFor = myService;
+          window._dotsHealFor = null;
+          renderTrackView(trackData.tracked, false,
+            trackData.others || []);
+        } else if (++attempts <= 12) {
+          setTimeout(heal, 10000);
+        } else {
+          // Still missing after ~2 minutes: stop here and let
+          // the poll tick restart the chain on its next render.
+          window._dotsHealFor = null;
+        }
+      }).catch(() => {
+        if (++attempts <= 12) setTimeout(heal, 10000);
+        else window._dotsHealFor = null;
+      });
+    };
+    heal();
+  }
   // Branch lines: only the DIVERGING part of a partial-share
   // train's route, in a lighter blue, joined at the shared
   // station. Same-route trains get no polyline (their dot sits on
@@ -12225,6 +12483,7 @@ function pollTick() {
     schedulePoll(15000);
     return false;
   }
+  checkAppVersion();
   if (document.getElementById('autoRefresh').checked
       && document.getElementById('pane-live').classList.contains('active')) loadBoard();
   for (const c of ['it', 'be', 'de']) {
@@ -12245,7 +12504,44 @@ document.addEventListener('visibilitychange', () => {
   if (!document.hidden && pollDueAt && pollDueAt <= Date.now()) {
     pollTick();
   }
+  if (!document.hidden) checkAppVersion();
 });
+// A tab loaded just before a deploy keeps running the old JS
+// (and the old corridor/seeds) while the server serves the new
+// build — the live site then "fails" a fix the fixtures pass,
+// exactly as the 21:50 verification on 12 Dec 2026 did (the
+// deploy landed mid-verification). Check the served shell's
+// JS hash against the one this tab loaded, at most every five
+// minutes, and offer a reload when they differ. A failed
+// check is silent: the banner only appears on a definite
+// mismatch. No check when the script was inlined (harness)
+// or the hash is unreadable.
+const loadedJsHash = (() => {
+  try {
+    const s = document.querySelector(
+      'script[src*="/static/dashboard.js"]');
+    const m = s && /[?&]v=([0-9a-f]+)/.exec(s.src);
+    return m ? m[1] : null;
+  } catch (e) { return null; }
+})();
+let lastVersionCheckAt = 0;
+let versionBannerShown = false;
+function checkAppVersion() {
+  if (!loadedJsHash || versionBannerShown) return;
+  const now = Date.now();
+  if (now - lastVersionCheckAt < 300000) return;
+  lastVersionCheckAt = now;
+  try {
+    fetch('/', {cache: 'no-store'}).then(r => r.text()).then(html => {
+      const m = /\/static\/dashboard\.js\?v=([0-9a-f]+)/.exec(html);
+      if (m && m[1] !== loadedJsHash) {
+        versionBannerShown = true;
+        const b = document.getElementById('versionBanner');
+        if (b) b.style.display = 'block';
+      }
+    }).catch(() => {});
+  } catch (e) { /* never break the poll for a version check */ }
+}
 schedulePoll(POLL_BASE_MS);
 let resizeTimer = null;
 let lastResizeWidth = window.innerWidth;

@@ -39,7 +39,7 @@ function dashboardHtml() {
   return html;
 }
 
-function loadPage({fetch: fetchStub, hash, width}) {
+function loadPage({fetch: fetchStub, hash, width, height}) {
   const {JSDOM} = require('jsdom');
   let html = dashboardHtml();
   const leaflet = fs.readFileSync(
@@ -65,7 +65,13 @@ function loadPage({fetch: fetchStub, hash, width}) {
       Object.defineProperty(window.HTMLElement.prototype, 'clientWidth',
         {get() { return width || 800; }});
       Object.defineProperty(window.HTMLElement.prototype, 'clientHeight',
-        {get() { return 600; }});
+        // Phone viewports are much shorter than a desktop map:
+        // a 390px-wide phone map is ~420px tall, and the
+        // numbered-stop spread collapses there while it fits at
+        // 600px (Bedford->Brighton, 12 Dec 2026: stops 21/22/23
+        // stacked on one point). Harnesses must be able to run
+        // at phone height, so the height is a load option.
+        {get() { return height || 600; }});
       window.matchMedia = window.matchMedia
         || (() => ({matches: false, addEventListener() {},
           removeEventListener() {}}));

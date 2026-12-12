@@ -5,6 +5,7 @@
 <link rel="stylesheet" href="/static/dashboard.css?v=__ASSET_V__"></head><body>
 <h1>UK Train Tracker</h1>
 <div id="banner" class="banner demo" style="display:none"></div>
+<div id="versionBanner" class="banner live" style="display:none">A newer version of the tracker is available — reload to get it. <button type="button" onclick="location.reload()">Reload</button> <button type="button" onclick="document.getElementById('versionBanner').style.display='none'">Dismiss</button></div>
 <div class="tab-row">
 <button class="tab" id="tab-live" onclick="showPane('live',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">Live board</button>
 <button class="tab" id="tab-service" onclick="showPane('service',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">Service details</button>
