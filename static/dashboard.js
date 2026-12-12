@@ -3726,6 +3726,35 @@ function nextStopAt(route, clockMs) {
   }
   return null;
 }
+// Progress along the leg the train is currently travelling, from
+// the timetable at the clock (same interpolation as positionAt):
+// fraction of the leg done and whole minutes left to the next
+// stop. The header otherwise reads identically for a whole leg
+// ("between A and B · Next stop: B 15:56") — on a 16-minute leg
+// a user watching for two minutes sees nothing change, even
+// though the 1 s tick is firing and the map triangle moves
+// (11608182 Victoria -> Ramsgate, 12 Dec 2026: "Updated" also
+// stayed at 15:41:45, which is expected — that is the data fetch
+// time, and the poll backs off 60->240 s while the delay/status
+// signature is unchanged, so it need not move for ~3 minutes).
+// Shown only for estimated positions, never as live GPS.
+function legProgressAt(route, clockMs) {
+  const sts = route.stations || [];
+  if (sts.length < 2) return null;
+  const clock = clockMs / 1000;
+  const exp = s => (s.expected_ts != null ? s.expected_ts : s.scheduled_ts);
+  let nextIdx = -1;
+  for (let i = 0; i < sts.length; i++) {
+    const e = exp(sts[i]);
+    if (e == null || e > clock - 120) { nextIdx = i; break; }
+  }
+  if (nextIdx <= 0) return null;  // not yet departed, or at a stop
+  const t0 = exp(sts[nextIdx - 1]), t1 = exp(sts[nextIdx]);
+  if (t0 == null || t1 == null || t1 <= t0) return null;
+  if (clock <= t0 || clock >= t1) return null;
+  return {frac: (clock - t0) / (t1 - t0),
+    minsLeft: Math.max(0, Math.ceil((t1 - clock) / 60))};
+}
 function updateTrackInfo(r, clockMs) {
   if (trackMode !== 'train') return;  // station heading owns the line
   const info = document.getElementById('trackInfo');
@@ -3808,6 +3837,17 @@ function updateTrackInfo(r, clockMs) {
     middle = ' · ' + status + delayPart
       + (next ? ' · Next stop: <strong>' + next.name + '</strong> ' + expectedTime(next)
               : ' · No further stops');
+    // Visible progress along the current leg, advancing every
+    // second with the tick: without it the header is word-identical
+    // for the whole leg. Estimated from the timetable, not GPS.
+    if (clockPos && pos.between) {
+      const leg = legProgressAt(r, clockMs);
+      if (leg) {
+        const pct = Math.round(leg.frac * 100);
+        middle += ' · about ' + pct + '% of the way there'
+          + (leg.minsLeft > 0 ? ' · ~' + leg.minsLeft + ' min to go' : '');
+      }
+    }
   }
   info.innerHTML = '<h3>' + r.origin + ' → ' + r.destination + ' (' + r.operator + ')</h3>'
     + '<p><strong>' + head + '</strong>' + middle

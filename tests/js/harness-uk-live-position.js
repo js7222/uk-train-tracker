@@ -233,6 +233,46 @@ function infoHtml(d) {
     !!notice && /Updating/.test(notice.textContent),
     notice ? notice.textContent : 'notice gone');
 
+  // 10. Leg progress is visible and advances (11608182
+  // Victoria -> Ramsgate, 12 Dec 2026): the header was
+  // word-identical for a whole 16-minute leg while the tick
+  // fired — "between A and B · Next stop: B 15:56" — so a user
+  // watching for two minutes saw nothing move, and "Updated"
+  // (the data fetch time) stayed put under the 60-240 s poll
+  // backoff. The header must now show leg progress that moves.
+  failRoute = false;
+  check('legProgressAt exists', typeof w.legProgressAt === 'function');
+  const leg0 = w.legProgressAt(TRACKED, nowMs);
+  const leg5 = w.legProgressAt(TRACKED, nowMs + 300000);
+  check('leg progress fraction advances over 5 min on the same leg',
+    leg0 && leg5 && leg5.frac > leg0.frac,
+    'leg0=' + JSON.stringify(leg0) + ' leg5=' + JSON.stringify(leg5));
+  check('minutes left shrink over 5 min on the same leg',
+    leg0 && leg5 && leg5.minsLeft < leg0.minsLeft,
+    'leg0=' + JSON.stringify(leg0) + ' leg5=' + JSON.stringify(leg5));
+  check('no leg progress before departure',
+    w.legProgressAt(TRACKED, nowMs - 660000) === null);
+  w.updateTrackInfo(TRACKED, nowMs);
+  html = infoHtml(d);
+  const pct = m => { const x = /about (\d+)% of the way there/.exec(m);
+    return x ? parseInt(x[1], 10) : null; };
+  check('header shows leg progress text mid-leg',
+    pct(html) != null && /min to go/.test(html),
+    'info=' + html.replace(/<[^>]+>/g, ' ').slice(0, 240));
+  // The live 1 s tick in Map view must visibly advance the
+  // progress text with no new payload: wait ~12 s (the 17-min
+  // leg moves ~1% per 10 s) and the % must differ.
+  const pct0 = pct(html);
+  await sleep(12500);
+  html = infoHtml(d);
+  check('header progress % advances under the live 1 s tick in Map view',
+    pct(html) != null && pct(html) !== pct0,
+    'pct0=' + pct0 + ' pctNow=' + pct(html)
+      + ' info=' + html.replace(/<[^>]+>/g, ' ').slice(0, 240));
+  check('header still says between Victoria and East Croydon after the wait',
+    /between London Victoria and East Croydon/.test(html),
+    'info=' + html.replace(/<[^>]+>/g, ' ').slice(0, 200));
+
   summary('harness-uk-live-position');
   dom.window.close();
 })();
