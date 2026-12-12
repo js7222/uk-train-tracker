@@ -3389,6 +3389,16 @@ function refreshLivePositionsFromData() {
     renderTrackView(trackData.tracked, false, trackData.others || []);
   }
 }
+// Live Train view, once a second: advance the header, stops
+// and markers from the clock (see refreshPositions). Cheap:
+// updateTrackInfo rewrites one small element and
+// renderStopsList only flips row states when the rows exist —
+// the replay tick already does this every second at 1x.
+function tickLiveTrack() {
+  if (replay || trackMode !== 'train'
+      || !trackData || !trackData.tracked) return;
+  refreshPositions();
+}
 function replayTick() {
   if (!replay || !replay.playing || replayScrub) return;
   replay.atMs += 1000 * replay.speed;
@@ -3404,8 +3414,15 @@ function replayTick() {
   if (replay.hashTicks % 5 === 0) updateHash();
 }
 function refreshPositions() {
-  if (!replay) return;
-  const clock = replay.atMs;
+  // Positions advance from the clock, in replay AND in live:
+  // the map/line markers, the header and the stops list must
+  // keep moving between payload arrivals. In live the header
+  // used to show only the server position, frozen at fetch
+  // time, so it sat at "London Victoria · Updated 14:58:32"
+  // for ~17 minutes while 11597350 was running (12 Dec 2026)
+  // — nothing re-rendered it between polls. In replay the
+  // clock is replay.atMs; in live it is now.
+  const clock = replay ? replay.atMs : Date.now();
   trackMapTrainMarkers.forEach(m => {
     const p = positionAt(m.route, clock);
     if (!p || p.lat == null || p.lon == null || !m.marker) return;
@@ -3712,6 +3729,14 @@ function nextStopAt(route, clockMs) {
 function updateTrackInfo(r, clockMs) {
   if (trackMode !== 'train') return;  // station heading owns the line
   const info = document.getElementById('trackInfo');
+  // A refresh-failure notice lives INSIDE #trackInfo (appended
+  // by loadRoute's catch). This function rebuilds that element,
+  // and the 1 s live tick calls it every second — without
+  // preserving the notice it would vanish within a second of
+  // appearing. Keep it while refreshes are still failing; a
+  // successful load resets routeRefreshFailures to 0, and the
+  // next rebuild then drops it, as before.
+  const prevNotice = document.getElementById('trackRefreshError');
   // A payload built for another anchor (replay clock, departure)
   // can be on screen briefly in Live while the live payload
   // fetches behind it. Its position/status/next_stop/generated_at
@@ -3727,9 +3752,17 @@ function updateTrackInfo(r, clockMs) {
     // at 11:24).
     || (r.as_of_ts != null && r.as_of_ts > Date.now() / 1000 + 120));
   const byClock = replay || anchoredPayload;
-  const pos = byClock ? positionAt(r, clockMs) : r.position;
+  // Live mode, estimated server position: derive it from the
+  // clock, exactly as the map triangle already does
+  // (displayPosition). The server position is frozen at fetch
+  // time, so using it here left the header saying "at London
+  // Victoria" minutes after departure (11597350, 12 Dec 2026).
+  // A genuinely live position (Belgium) still uses the server's.
+  const liveSource = r.position && r.position.source === 'live';
+  const clockPos = byClock || !liveSource;
+  const pos = clockPos ? (positionAt(r, clockMs) || r.position) : r.position;
   if (!pos) return;
-  let status = byClock ? pos.status : r.status;
+  let status = clockPos ? pos.status : r.status;
   // Defensive, for payloads built before the origin-window fix:
   // at the origin with the origin as next stop is not "running".
   const firstStop = (r.stations || [])[0];
@@ -3738,7 +3771,7 @@ function updateTrackInfo(r, clockMs) {
       && r.next_stop && r.next_stop.name === firstStop.name) {
     status = 'not yet departed';
   }
-  const livePos = !byClock && r.position && r.position.source === 'live';
+  const livePos = !clockPos && liveSource;
   // "Updated" follows the clock on screen: in replay that is the
   // replay clock (which advances every tick), not the moment the
   // route was fetched — otherwise it freezes at the replay start.
@@ -3746,6 +3779,18 @@ function updateTrackInfo(r, clockMs) {
     ? formatZonedTime(clockMs, replayTimeZone(), true)
     : anchoredPayload ? ''
     : (r.generated_at || '').slice(11, 19) || '';
+  // "Updated" is when the DATA was last fetched — the position
+  // above is clock-derived, so it moves even while the data
+  // ages. If the data is older than 5 minutes in live mode
+  // (past the 240 s poll backoff), say so plainly instead of
+  // letting a stale time look fresh.
+  let staleNote = '';
+  if (!replay && !anchoredPayload && r.generated_at) {
+    const genMs = Date.parse(r.generated_at);
+    if (!Number.isNaN(genMs) && Date.now() - genMs > 300000) {
+      staleNote = ' · waiting for an update';
+    }
+  }
   const delayPart = (anchoredPayload || r.delay_minutes == null) ? ''
     : ' · ' + delayLabel(r.delay_minutes);
   let head, middle;
@@ -3758,7 +3803,7 @@ function updateTrackInfo(r, clockMs) {
   } else {
     const at = pos.at_station ? ('at ' + pos.at_station)
       : pos.between ? ('between ' + pos.between[0] + ' and ' + pos.between[1]) : '';
-    const next = byClock ? nextStopAt(r, clockMs) : r.next_stop;
+    const next = clockPos ? nextStopAt(r, clockMs) : r.next_stop;
     head = 'Train is ' + at;
     middle = ' · ' + status + delayPart
       + (next ? ' · Next stop: <strong>' + next.name + '</strong> ' + expectedTime(next)
@@ -3767,11 +3812,12 @@ function updateTrackInfo(r, clockMs) {
   info.innerHTML = '<h3>' + r.origin + ' → ' + r.destination + ' (' + r.operator + ')</h3>'
     + '<p><strong>' + head + '</strong>' + middle
     + '</p><p><small>' + (livePos ? 'Live position' : 'Estimated position')
-    + (updated ? ' · Updated ' + updated : '')
+    + (updated ? ' · Updated ' + updated : '') + staleNote
     + (r.unmapped_stops
       ? ' · ' + r.unmapped_stops + ' stop'
         + (r.unmapped_stops === 1 ? '' : 's')
         + ' not shown on the map' : '') + '</small></p>';
+  if (prevNotice && routeRefreshFailures > 0) info.appendChild(prevNotice);
 }
 // ---------------------------------------------------------- stops list
 // The tracked train's calling points, in Train view below the
@@ -10636,8 +10682,14 @@ restoreFromHash();
 updateReplayControls();
 // One-second clock for the live thumb/readout and the advancing
 // slider maximum. It never fetches; replay playback has its own
-// timer and also updates these controls on each tick.
-replayClockTimer = setInterval(updateReplayControls, 1000);
+// timer and also updates these controls on each tick. The live
+// tick also advances the tracked train's header, stops and
+// markers from the clock (tickLiveTrack) — without it the
+// position froze between polls (11597350, 12 Dec 2026).
+replayClockTimer = setInterval(() => {
+  updateReplayControls();
+  tickLiveTrack();
+}, 1000);
 maybeLoadBeDisturbances();
 loadStatus(); loadBoard('departure'); loadWatchlist();
 // Adaptive polling (James, 6 Dec 2026: check periodically if
