@@ -1,0 +1,234 @@
+"""Darwin ArrDep product regressions (12 Dec 2026).
+
+James subscribed to RDM "Live Arrival and Departure Boards"
+(arr-and-dep1_1), not the standalone Live Departure Board
+(dep1_2). Only GetArrDepBoardWithDetails works on it; every
+other endpoint (GetDepartureBoard, GetArrivalBoard,
+GetServiceDetails, ...) returns HTTP 500. The mixed board is
+split into departures/arrivals, and service details are derived
+from the board payload. Uses the real captured payload in
+tests/fixtures/darwin-arrdep-hrh.json (Horsham, 12 Dec 2026
+13:13 GMT). No network: urlopen is stubbed.
+"""
+import json
+import os
+import sys
+import unittest
+from unittest import mock
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+from src import darwin  # noqa: E402
+from src.cache import TTLCache  # noqa: E402
+
+FIXTURE = os.path.join(
+    os.path.dirname(__file__), "fixtures", "darwin-arrdep-hrh.json")
+
+
+class _FakeResp:
+    def __init__(self, payload):
+        self._body = json.dumps(payload).encode()
+
+    def read(self):
+        return self._body
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class ArrDepTestCase(unittest.TestCase):
+    def setUp(self):
+        with open(FIXTURE) as fh:
+            self.fixture = json.load(fh)
+        self._old_key = os.environ.get("DARWIN_API_KEY")
+        os.environ["DARWIN_API_KEY"] = "test-key-never-real"
+        self._old_cache = darwin._darwin_cache
+        darwin._darwin_cache = TTLCache()
+        darwin._ARRDEP_SERVICES.clear()
+        self.calls = []
+
+        def fake_urlopen(req, timeout=None):
+            self.calls.append(req)
+            return _FakeResp(self.fixture)
+
+        self._patcher = mock.patch.object(
+            darwin.urllib.request, "urlopen", fake_urlopen)
+        self._patcher.start()
+
+    def tearDown(self):
+        self._patcher.stop()
+        darwin._darwin_cache = self._old_cache
+        darwin._ARRDEP_SERVICES.clear()
+        if self._old_key is None:
+            os.environ.pop("DARWIN_API_KEY", None)
+        else:
+            os.environ["DARWIN_API_KEY"] = self._old_key
+
+    def test_departures_split_keeps_std_services_only(self):
+        board = darwin.live_board("HRH", kind="departure")
+        self.assertEqual(board["source"], "darwin")
+        self.assertEqual(board["station"], "HRH")
+        self.assertEqual(board["station_name"], "Horsham")
+        self.assertEqual(len(board["services"]), 4)
+        for svc in board["services"]:
+            self.assertTrue(svc["scheduled"], svc)
+            self.assertTrue(svc.get("destination"), svc)
+        first = board["services"][0]
+        self.assertEqual(first["scheduled"], "13:14")
+        self.assertEqual(first["destination"], "London Victoria")
+        self.assertEqual(first["platform"], "1")
+        self.assertEqual(first["status"], "On time")
+        self.assertEqual(first["operator"], "Southern")
+        self.assertEqual(first["service_id"], "11597854HORSHAM_")
+
+    def test_arrivals_split_keeps_sta_services_only(self):
+        board = darwin.live_board("HRH", kind="arrival")
+        self.assertEqual(len(board["services"]), 3)
+        for svc in board["services"]:
+            self.assertTrue(svc["scheduled"], svc)
+            self.assertTrue(svc.get("origin"), svc)
+        # Through service appears on both boards.
+        ids = {s["service_id"] for s in board["services"]}
+        self.assertIn("11595512HORSHAM_", ids)
+        cancelled = next(
+            s for s in board["services"]
+            if s["service_id"] == "11612528HORSHAM_")
+        self.assertEqual(cancelled["scheduled"], "13:12")
+        self.assertEqual(cancelled["origin"], "Peterborough")
+        self.assertTrue(cancelled["cancelled"])
+        self.assertEqual(cancelled["status"], "Cancelled")
+        self.assertIn("shortage of train crew",
+                      cancelled["cancel_reason"])
+
+    def test_cancelled_departure_and_rsid(self):
+        board = darwin.live_board("HRH", kind="departure")
+        cancelled = next(
+            s for s in board["services"]
+            if s["service_id"] == "11612513HORSHAM_")
+        self.assertEqual(cancelled["scheduled"], "13:25")
+        self.assertEqual(cancelled["destination"], "Peterborough")
+        self.assertEqual(cancelled["expected"], "Cancelled")
+        self.assertTrue(cancelled["cancelled"])
+        self.assertIn("shortage of train crew",
+                      cancelled["cancel_reason"])
+        arrivals = darwin.live_board("HRH", kind="arrival")
+        rsid = next(
+            s for s in arrivals["services"]
+            if s["service_id"] == "11612528HORSHAM_")
+        self.assertEqual(rsid["rsid"], "TL440000")
+        self.assertEqual(rsid["uid"], "TL440000")
+
+    def test_filter_passthrough(self):
+        darwin.live_board("HRH", to="VIC", kind="departure")
+        url = self.calls[-1].full_url
+        self.assertIn("GetArrDepBoardWithDetails/HRH", url)
+        self.assertIn("filterCrs=VIC", url)
+        self.assertIn("filterType=to", url)
+        darwin.live_board("HRH", to="VIC", kind="arrival")
+        url = self.calls[-1].full_url
+        self.assertIn("filterType=from", url)
+
+    def test_browser_user_agent_on_every_request(self):
+        darwin.live_board("HRH", kind="departure")
+        self.assertTrue(self.calls)
+        for req in self.calls:
+            ua = req.get_header("User-agent")
+            self.assertEqual(ua, darwin.DARWIN_USER_AGENT)
+            self.assertFalse(ua.startswith("Python-urllib"), ua)
+            self.assertTrue(req.get_header("X-apikey"), req.headers)
+
+    def test_no_legacy_endpoints_called(self):
+        darwin.live_board("HRH", kind="departure")
+        darwin.live_board("HRH", kind="arrival")
+        darwin.live_service_details("11597854HORSHAM_")
+        for req in self.calls:
+            url = req.full_url
+            for banned in ("GetServiceDetails", "GetDepartureBoard",
+                           "GetArrivalBoard", "GetDepBoardWithDetails",
+                           "GetArrBoardWithDetails", "dep1_2"):
+                self.assertNotIn(banned, url, url)
+            self.assertIn("arr-and-dep1_1", url, url)
+
+    def test_details_from_board_cache(self):
+        darwin.live_board("HRH", kind="departure")
+        calls_before = len(self.calls)
+        details = darwin.live_service_details("11597854HORSHAM_")
+        # Served from the board just viewed: no extra HTTP call.
+        self.assertEqual(len(self.calls), calls_before)
+        self.assertEqual(details["source"], "darwin")
+        self.assertEqual(details["service_id"], "11597854HORSHAM_")
+        self.assertEqual(details["origin"], "Horsham")
+        self.assertEqual(details["destination"], "London Victoria")
+        self.assertEqual(details["scheduled"], "13:14")
+        points = details["calling_points"]
+        self.assertEqual(points[0]["name"], "Horsham")
+        self.assertEqual(points[0]["crs"], "HRH")
+        self.assertEqual(points[0]["scheduled"], "13:14")
+        self.assertEqual(points[1]["name"], "Warnham")
+        self.assertEqual(points[-1]["name"], "London Victoria")
+        self.assertEqual(points[-1]["scheduled"], "14:45")
+        self.assertEqual(len(points), 19)
+        for point in points:
+            self.assertIn("scheduled_ts", point)
+            self.assertIn("delay_minutes", point)
+
+    def test_details_through_service_in_travel_order(self):
+        # 11595473 Bognor Regis -> London Victoria via Horsham:
+        # 8 previous + Horsham itself + 10 subsequent.
+        darwin.live_board("HRH", kind="departure")
+        details = darwin.live_service_details("11595473HORSHAM_")
+        points = details["calling_points"]
+        self.assertEqual(points[0]["name"], "Bognor Regis")
+        self.assertEqual(points[-1]["name"], "London Victoria")
+        self.assertEqual(len(points), 19)
+        names = [p["name"] for p in points]
+        self.assertEqual(names[8], "Horsham")
+        self.assertEqual(names[9], "Littlehaven")
+        self.assertEqual(details["scheduled"], "13:20")
+        # 11595512 Portsmouth -> Victoria has previous points
+        # only in this payload: 9 previous + Horsham, ending
+        # at the board station.
+        details2 = darwin.live_service_details("11595512HORSHAM_")
+        points2 = details2["calling_points"]
+        self.assertEqual(len(points2), 10)
+        self.assertEqual(points2[0]["name"], "Portsmouth Harbour")
+        self.assertEqual(points2[-1]["name"], "Horsham")
+
+    def test_details_fetches_board_when_not_cached(self):
+        darwin.live_board("HRH", kind="departure")
+        darwin._ARRDEP_SERVICES.clear()
+        calls_before = len(self.calls)
+        details = darwin.live_service_details("11597854HORSHAM_")
+        self.assertGreater(len(self.calls), calls_before)
+        self.assertIn("GetArrDepBoardWithDetails/HRH",
+                      self.calls[-1].full_url)
+        self.assertEqual(details["destination"], "London Victoria")
+
+    def test_details_unknown_service_raises(self):
+        with self.assertRaises(RuntimeError):
+            darwin.live_service_details("99999999NOWHERE_")
+
+    def test_service_id_station_parsing(self):
+        self.assertEqual(
+            darwin._station_crs_from_service_id("11597854HORSHAM_"),
+            "HRH")
+        self.assertEqual(
+            darwin._station_crs_from_service_id("1LONDONVICTORIA"),
+            "VIC")
+        self.assertIsNone(
+            darwin._station_crs_from_service_id("DEMO-HRH-2100-1"))
+        self.assertIsNone(
+            darwin._station_crs_from_service_id("nonsense"))
+
+    def test_get_board_and_get_service_details_wrappers(self):
+        board = darwin.get_board("HRH", kind="departure")
+        self.assertEqual(board["source"], "darwin")
+        self.assertEqual(len(board["services"]), 4)
+        details = darwin.get_service_details("11597854HORSHAM_")
+        self.assertEqual(details["service_id"], "11597854HORSHAM_")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,14 +1,26 @@
 """Live UK train data from National Rail Darwin (Rail Data Marketplace).
 
 Official source: Rail Data Marketplace (RDM), free.
-  https://api1.raildata.org.uk/1010-live-departure-board-dep1_2/LDBWS/api/20220120/
-  GetDepartureBoard/{CRS}      — departures, optional filterCrs / filterType=to
-  GetArrivalBoard/{CRS}        — arrivals
-  GetDepBoardWithDetails/{CRS} — departures with calling points
-  GetServiceDetails/{serviceId}
+Product: Live Arrival and Departure Boards (arr-and-dep1_1)
+  https://api1.raildata.org.uk/1010-live-arrival-and-departure-boards-arr-and-dep1_1/LDBWS/api/20220120/
+  GetArrDepBoardWithDetails/{CRS} — ONE mixed board of arrivals and
+  departures, with calling points. The only working endpoint on
+  this product (verified live 12 Dec 2026, HRH 13:13 GMT):
+  GetDepartureBoard, GetArrivalBoard, GetDepBoardWithDetails,
+  GetArrBoardWithDetails, GetServiceDetails and
+  GetServiceDetailsByRID all return HTTP 500
+  {"fault": {"faultstring": "Unable to route the message to a
+  Target Endpoint"}}. Do NOT use them. Service details are
+  derived from the ArrDep board payload instead (see
+  live_service_details).
 
 Auth: header ``x-apikey: <consumer key>`` (DARWIN_API_KEY env var).
-Without a key the endpoint answers 401 — verified 5 Dec 2026.
+
+User-Agent quirk (verified 12 Dec 2026): requests with the
+default ``Python-urllib/3.12`` User-Agent get an HTML 403 from
+the egress path, while a browser-like User-Agent gets 200 with
+identical headers. Every Darwin request therefore sends
+``Mozilla/5.0 (compatible; uk-train-tracker)``.
 
 When no key is configured the app runs in demo mode: plausible,
 deterministic departures generated locally (see demo.py-style
@@ -29,6 +41,8 @@ import binascii
 import hashlib
 import json
 import os
+import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -55,9 +69,12 @@ _darwin_cache = TTLCache(max_entries=200)
 DARWIN_CACHE_TTL_SECONDS = 60.0
 
 DARWIN_BASE = (
-    "https://api1.raildata.org.uk/1010-live-departure-board-dep1_2"
+    "https://api1.raildata.org.uk/1010-live-arrival-and-departure-boards-arr-and-dep1_1"
     "/LDBWS/api/20220120"
 )
+# Browser-like UA: the egress path returns HTML 403 for the
+# default Python-urllib User-Agent (verified 12 Dec 2026).
+DARWIN_USER_AGENT = "Mozilla/5.0 (compatible; uk-train-tracker)"
 HUXLEY_CRS_URL = "https://huxley2.azurewebsites.net/crs/{name}"
 TIMEOUT = 15
 
@@ -181,7 +198,11 @@ def _darwin_get(path: str, params: dict | None = None) -> dict:
     url = DARWIN_BASE + path
     if params:
         url += "?" + urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
-    req = urllib.request.Request(url, headers={"x-apikey": key, "Accept": "application/json"})
+    req = urllib.request.Request(url, headers={
+        "x-apikey": key,
+        "Accept": "application/json",
+        "User-Agent": DARWIN_USER_AGENT,
+    })
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
             return json.loads(resp.read().decode())
@@ -225,7 +246,15 @@ def _delay_minutes(scheduled: str, expected: str) -> int | None:
 
 
 def _service_from_darwin(svc: dict, kind: str = "departure") -> dict:
-    """Normalise one Darwin trainServices entry to the app's shape."""
+    """Normalise one Darwin ArrDep trainServices entry to the app's
+    shape. The mixed board carries both arrival (sta/eta) and
+    departure (std/etd) times; ``kind`` picks which side this row
+    represents. Through services have both and appear on both
+    boards. ArrDep ids are ``serviceID`` (capital D, e.g.
+    "11597854HORSHAM_"); ``rsid`` (e.g. "TL440000") is the
+    operator's service id where present and is used as ``uid``.
+    There is no separate delayReason on this product; the
+    cancellation reason is ``cancelReason``."""
     if kind == "arrival":
         scheduled = svc.get("sta") or ""
         expected = svc.get("eta") or ""
@@ -250,9 +279,11 @@ def _service_from_darwin(svc: dict, kind: str = "departure") -> dict:
         status = "On time"
     else:
         status = f"{delay} min late"
+    service_id = svc.get("serviceID") or svc.get("serviceId") or ""
     return {
-        "service_id": svc.get("serviceId") or svc.get("serviceID") or "",
-        "uid": svc.get("serviceId") or "",
+        "service_id": service_id,
+        "uid": svc.get("rsid") or service_id,
+        "rsid": svc.get("rsid") or "",
         "operator": svc.get("operator") or "",
         "scheduled": scheduled,
         "expected": expected,
@@ -268,24 +299,101 @@ def _service_from_darwin(svc: dict, kind: str = "departure") -> dict:
     }
 
 
+# Raw ArrDep services seen on a board recently, keyed by
+# serviceID: {"raw", "board_crs", "board_name", "at" (monotonic)}.
+# live_service_details is served from here whenever the user
+# just viewed the board (the usual flow), because this product
+# has no GetServiceDetails endpoint. Entries expire after 120s.
+_ARRDEP_SERVICES: dict = {}
+_ARRDEP_SERVICE_TTL = 120.0
+
+
+def _norm_station_key(name: str) -> str:
+    """Station name as it appears in a serviceID trailing segment:
+    uppercased, no spaces or punctuation ("London Victoria" ->
+    "LONDONVICTORIA", "Horsham" -> "HORSHAM")."""
+    return re.sub(r"[^A-Z0-9]", "", (name or "").upper())
+
+
+def _station_crs_from_service_id(service_id: str) -> str | None:
+    """Board station CRS parsed from a serviceID trailing segment,
+    e.g. "11597854HORSHAM_" -> "HRH". The segment is the board
+    station NAME, so it is mapped through the built-in station
+    list (plus demo-route destinations). None when unknown."""
+    token = str(service_id or "").strip()
+    match = re.match(r"^\d+([A-Z]+)_?$", token)
+    if not match:
+        return None
+    key = match.group(1)
+    if not hasattr(_station_crs_from_service_id, "_lookup"):
+        lookup: dict[str, str] = {}
+        names = {crs: name for name, crs in FALLBACK_STATIONS}
+        for _routes in list(DEMO_ROUTES.values()) + [GENERIC_ROUTES]:
+            for _name, _crs, _op in _routes:
+                names.setdefault(_crs, _name)
+        for _crs, _name in names.items():
+            lookup.setdefault(_norm_station_key(_name), _crs)
+        _station_crs_from_service_id._lookup = lookup  # type: ignore[attr-defined]
+    return _station_crs_from_service_id._lookup.get(key)  # type: ignore[attr-defined]
+
+
+def _arrdep_cache_service(raw: dict, board_crs: str, board_name: str) -> None:
+    service_id = raw.get("serviceID") or raw.get("serviceId") or ""
+    if not service_id:
+        return
+    _ARRDEP_SERVICES[service_id] = {
+        "raw": raw, "board_crs": board_crs,
+        "board_name": board_name, "at": time.monotonic(),
+    }
+
+
+def _arrdep_cached_service(service_id: str) -> dict | None:
+    entry = _ARRDEP_SERVICES.get(service_id)
+    if entry is None:
+        return None
+    if time.monotonic() - entry["at"] > _ARRDEP_SERVICE_TTL:
+        del _ARRDEP_SERVICES[service_id]
+        return None
+    return entry
+
+
+def _fetch_arrdep_board(station: str, params: dict) -> dict:
+    """One GetArrDepBoardWithDetails call; caches every raw
+    service so live_service_details can be served from it."""
+    raw = _darwin_get(f"/GetArrDepBoardWithDetails/{station}", params)
+    board_crs = raw.get("crs", station)
+    board_name = raw.get("locationName", "")
+    for svc in raw.get("trainServices") or []:
+        if isinstance(svc, dict):
+            _arrdep_cache_service(svc, board_crs, board_name)
+    return raw
+
+
 def live_board(station: str, to: str | None = None, rows: int = 10,
                kind: str = "departure",
                recent_cap: int | None = None) -> dict:
-    """Live Darwin board. kind: 'departure' or 'arrival'.
-    ``recent_cap`` is accepted for a uniform signature and
-    ignored until the live parser has seen a real response;
-    widening ``rows`` widens the board."""
+    """Live Darwin board from the single mixed ArrDep endpoint.
+    GetArrDepBoardWithDetails returns arrivals AND departures
+    together; kind="departure" keeps services with a std,
+    kind="arrival" keeps services with a sta. Through services
+    have both and appear on both boards. ``recent_cap`` is
+    accepted for a uniform signature and ignored: the ArrDep
+    board is live-only and already includes recently departed
+    services. ``to`` passes filterCrs/filterType through
+    ("to" for departures, "from" for arrivals)."""
     station = station.upper()
-    endpoint = "GetArrivalBoard" if kind == "arrival" else "GetDepartureBoard"
+    filter_type = "to" if kind == "departure" else "from"
     params: dict = {"numRows": rows}
     if to:
         params["filterCrs"] = to.upper()
-        params["filterType"] = "to" if kind == "departure" else "from"
+        params["filterType"] = filter_type
     raw = _darwin_cache.get_or_fetch(
-        ("board", station, kind, rows, (to or "").upper()),
+        ("arrdep-board", station, rows, (to or "").upper(), filter_type),
         DARWIN_CACHE_TTL_SECONDS,
-        lambda: _darwin_get(f"/{endpoint}/{station}", params))
-    services = [_service_from_darwin(s, kind) for s in raw.get("trainServices") or []]
+        lambda: _fetch_arrdep_board(station, params))
+    time_key = "std" if kind == "departure" else "sta"
+    services = [s for s in (raw.get("trainServices") or [])
+                if isinstance(s, dict) and s.get(time_key)]
     return {
         "source": "darwin",
         "station": raw.get("crs", station),
@@ -293,7 +401,7 @@ def live_board(station: str, to: str | None = None, rows: int = 10,
         "generated_at": raw.get("generatedAt", ""),
         "kind": kind,
         "filter_to": to.upper() if to else None,
-        "services": services,
+        "services": [_service_from_darwin(s, kind) for s in services],
     }
 
 
@@ -314,44 +422,116 @@ def _hhmm_ts(hhmm: str, now: datetime) -> int | None:
     return int(candidate.timestamp())
 
 
+def _arrdep_calling_point(cp: dict, now: datetime) -> dict:
+    """One ArrDep calling point (previous or subsequent) to the
+    app's shape. Previous points carry "at" (actual) where
+    available, subsequent points "et" (expected); both may be a
+    clock time or a word ("On time", "Cancelled"). "actual" is
+    the "at" clock time when present, else a past "et" clock
+    time; arrived/departed follow it, honestly False otherwise."""
+    scheduled = cp.get("st") or ""
+    et = cp.get("et") or ""
+    at = cp.get("at") or ""
+    expected = et or at
+    actual = ""
+    if at and ":" in str(at):
+        actual = str(at)
+    elif et and ":" in str(et):
+        et_ts = _hhmm_ts(str(et), now)
+        if et_ts is not None and et_ts <= int(now.timestamp()):
+            actual = str(et)
+    sched_ts = _hhmm_ts(scheduled, now)
+    exp_ts = _hhmm_ts(expected, now)
+    if exp_ts is None:
+        exp_ts = sched_ts
+    return {
+        "name": cp.get("locationName", ""),
+        "crs": cp.get("crs", ""),
+        "scheduled": scheduled,
+        "expected": expected,
+        "actual": actual,
+        "platform": cp.get("platform") or "",
+        "cancelled": bool(cp.get("isCancelled")),
+        "scheduled_ts": sched_ts,
+        "expected_ts": exp_ts,
+        "delay_minutes": _delay_minutes(scheduled, expected),
+        "arrived": bool(actual),
+        "departed": bool(actual),
+    }
+
+
 def live_service_details(service_id: str) -> dict:
-    """Live Darwin GetServiceDetails for one service."""
-    raw = _darwin_cache.get_or_fetch(
-        ("details", service_id), DARWIN_CACHE_TTL_SECONDS,
-        lambda: _darwin_get(
-            f"/GetServiceDetails/{urllib.parse.quote(service_id, safe='')}"))
-    from zoneinfo import ZoneInfo
+    """Live Darwin service details, derived from the ArrDep board
+    — this product has NO GetServiceDetails endpoint (HTTP 500).
+    The service is taken from the board cache populated by a
+    board the user just viewed; otherwise the board station is
+    parsed from the serviceID trailing segment and that board is
+    fetched. Calling points are previousCallingPoints + the
+    board station itself + subsequentCallingPoints, in travel
+    order. Raises RuntimeError when the service is not found."""
+    entry = _arrdep_cached_service(service_id)
+    if entry is None:
+        station_crs = _station_crs_from_service_id(service_id)
+        if station_crs is None:
+            raise RuntimeError(
+                "Darwin details unavailable: cannot tell which "
+                f"station board {service_id!r} belongs to")
+        raw = _darwin_cache.get_or_fetch(
+            ("arrdep-board", station_crs, 20, "", ""),
+            DARWIN_CACHE_TTL_SECONDS,
+            lambda: _fetch_arrdep_board(
+                station_crs, {"numRows": 20}))
+        entry = _arrdep_cached_service(service_id)
+        if entry is None:
+            raise RuntimeError(
+                "Darwin details unavailable: service "
+                f"{service_id!r} is not on the {station_crs} board")
+    raw = entry["raw"]
+    board_crs = entry["board_crs"]
+    board_name = entry["board_name"]
     now = datetime.now(ZoneInfo("Europe/London"))
     calling = []
-    for cp in raw.get("callingPoints") or []:
-        scheduled = cp.get("st") or ""
-        expected = cp.get("et") or ""
-        actual = cp.get("at") or ""
-        sched_ts = _hhmm_ts(scheduled, now)
-        exp_ts = _hhmm_ts(expected, now)
-        if exp_ts is None:
-            exp_ts = sched_ts
-        happened = bool(actual) and actual.lower() not in ("on time",)
-        calling.append({
-            "name": cp.get("locationName", ""),
-            "crs": cp.get("crs", ""),
-            "scheduled": scheduled,
-            "expected": expected,
-            "actual": actual,
-            "platform": cp.get("platform") or "",
-            "cancelled": bool(cp.get("isCancelled")),
-            "scheduled_ts": sched_ts,
-            "expected_ts": exp_ts,
-            "delay_minutes": _delay_minutes(scheduled, expected),
-            "arrived": happened,
-            "departed": happened,
-        })
+    for group in raw.get("previousCallingPoints") or []:
+        for cp in group.get("callingPoint") or []:
+            if isinstance(cp, dict):
+                calling.append(_arrdep_calling_point(cp, now))
+    # The board station itself: departure side when present,
+    # else the arrival side.
+    scheduled = raw.get("std") or raw.get("sta") or ""
+    expected = raw.get("etd") or raw.get("eta") or ""
+    sched_ts = _hhmm_ts(scheduled, now)
+    exp_ts = _hhmm_ts(expected, now)
+    if exp_ts is None:
+        exp_ts = sched_ts
+    board_actual = ""
+    if expected and ":" in str(expected) and exp_ts is not None \
+            and exp_ts <= int(now.timestamp()):
+        board_actual = str(expected)
+    calling.append({
+        "name": board_name,
+        "crs": board_crs,
+        "scheduled": scheduled,
+        "expected": expected,
+        "actual": board_actual,
+        "platform": raw.get("platform") or "",
+        "cancelled": bool(raw.get("isCancelled")),
+        "scheduled_ts": sched_ts,
+        "expected_ts": exp_ts,
+        "delay_minutes": _delay_minutes(scheduled, expected),
+        "arrived": bool(board_actual),
+        "departed": bool(board_actual),
+    })
+    for group in raw.get("subsequentCallingPoints") or []:
+        for cp in group.get("callingPoint") or []:
+            if isinstance(cp, dict):
+                calling.append(_arrdep_calling_point(cp, now))
     return {
         "source": "darwin",
-        "service_id": raw.get("serviceId", service_id),
+        "service_id": raw.get("serviceID") or raw.get("serviceId")
+        or service_id,
         "operator": raw.get("operator", ""),
-        "scheduled": raw.get("std") or raw.get("sta") or "",
-        "expected": raw.get("etd") or raw.get("eta") or "",
+        "scheduled": scheduled,
+        "expected": expected,
         "platform": raw.get("platform") or "",
         "cancelled": bool(raw.get("isCancelled")),
         "origin": _loc_name(raw.get("origin")),
