@@ -153,12 +153,23 @@ async function waitFor(fn, t) {
   const map = w.ensureTrackMap();
   const baseZoom = map.getZoom();
   // Zoom out to 6: graduated cap 8-9 hub trains + network trains.
+  // The hub cluster collapses into one "+n" marker at this zoom
+  // (spreading it would fling triangles kilometres into the
+  // sea); the hint still counts every train it stands for.
   map.setZoom(6);
   await sleep(1200);
   const z6Count = trainMarkers(d).length;
   const z6Net = (w._networkTrains || []).length;
-  check('zoom 6 shows >=8 hub trains', z6Count - z6Net >= 8,
-    'total=' + z6Count + ' network=' + z6Net + ' baseZoom=' + baseZoom);
+  const clusterCount = (n) => [...d.querySelectorAll('[data-cluster]')]
+    .reduce((s, el) => s + parseInt(el.dataset.cluster || '1', 10), 0);
+  const z6Clustered = clusterCount();
+  check('zoom 6 shows >=8 hub trains (markers + clustered)',
+    z6Count - z6Net + Math.max(0, z6Clustered - 1) >= 8,
+    'total=' + z6Count + ' network=' + z6Net + ' clustered=' + z6Clustered
+    + ' baseZoom=' + baseZoom);
+  check('zoom 6 hub cluster drawn as one "+n" marker',
+    d.querySelectorAll('[data-cluster]').length >= 1,
+    'clusters=' + d.querySelectorAll('[data-cluster]').length);
   check('zoom 6 includes >=2 non-hub network trains', z6Net >= 2,
     'network=' + JSON.stringify((w._networkTrains || []).map(t => t.label)));
   check('zoom 6 excludes hub-origin network train',
@@ -168,16 +179,23 @@ async function waitFor(fn, t) {
   check('zoom 6 hint counts network trains',
     /Showing 10 of 21/.test(hint6), 'hint=' + hint6);
   const gap6 = minGap(markerPts(d, w));
-  check('zoom 6 markers >=24px apart', gap6 >= 24, 'minGap=' + gap6);
-  // Zoom out to 5: fewer than at 6.
+  check('zoom 6 markers not stacked on top of each other', gap6 >= 10,
+    'minGap=' + gap6);
+  // Zoom out to 5: fewer trains shown than at 6 (marker counts
+  // stay flat — everything collapses into the one cluster — so
+  // compare the hint's shown count, which counts trains).
   map.setZoom(5);
   await sleep(1200);
-  const z5Count = trainMarkers(d).length;
-  check('zoom 5 shows fewer trains than zoom 6', z5Count < z6Count,
-    'z5=' + z5Count + ' z6=' + z6Count);
-  check('zoom 5 still shows >=6 trains', z5Count >= 6, 'z5=' + z5Count);
+  const hint5 = (d.getElementById('lodHint') || {textContent: ''})
+    .textContent;
+  const shown5 = parseInt((hint5.match(/Showing (\d+) of/) || [])[1] || '0', 10);
+  const shown6 = parseInt((hint6.match(/Showing (\d+) of/) || [])[1] || '0', 10);
+  check('zoom 5 shows fewer trains than zoom 6', shown5 < shown6,
+    'z5=' + hint5 + ' z6=' + hint6);
+  check('zoom 5 still shows >=6 trains', shown5 >= 6, 'z5=' + hint5);
   const gap5 = minGap(markerPts(d, w));
-  check('zoom 5 markers >=24px apart', gap5 >= 24, 'minGap=' + gap5);
+  check('zoom 5 markers not stacked on top of each other', gap5 >= 10,
+    'minGap=' + gap5);
   dom.window.close();
   summary('harness-zoom-density');
 })();

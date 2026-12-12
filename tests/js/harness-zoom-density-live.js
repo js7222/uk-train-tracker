@@ -165,21 +165,38 @@ async function waitFor(fn, t) {
   map.getZoom = realGetZoom;
   // Spread, measured in screen pixels via the map projection
   // (DOM marker transforms do not exist in jsdom, so reading
-  // marker elements proves nothing — minGap([]) is Infinity):
-  // 4 trains a few km apart near the hub at zoom-6 span.
-  const b = map.getBounds();
-  const spanLat = b.getNorth() - b.getSouth();
-  const spread = w.spreadTrainPositions(
-    [0, 0.008, 0.016, 0.024].map((dlat, i) => ({
-      position: {lat: HUB.lat + dlat, lon: HUB.lon + [0, 0.006, 0.013, 0.02][i]},
-      bearingDeg: null})),
-    w.spreadRadiusDeg(spanLat));
-  const pxPts = spread.positions.map(p =>
-    map.latLngToContainerPoint([p[0], p[1]]))
-    .map(pt => [pt.x, pt.y]);
+  // marker elements proves nothing — minGap([]) is Infinity).
+  // At a zoom-6 span a hub cluster must COLLAPSE to its mean,
+  // not spread: a 28px ring there is ~200km and put triangles
+  // in the Tyrrhenian Sea (live 12 Dec 2026). At a fit span
+  // the same trains spread >=20px apart.
+  const clusterTrains = [0, 0.008, 0.016, 0.024].map((dlat, i) => ({
+    position: {lat: HUB.lat + dlat, lon: HUB.lon + [0, 0.006, 0.013, 0.02][i]},
+    bearingDeg: null}));
+  const collapsed = w.spreadTrainPositions(clusterTrains,
+    w.spreadRadiusDeg(15));
+  const maxKm = Math.max(...collapsed.positions.map((p, i) => {
+    const dlat = (p[0] - (HUB.lat + [0, 0.008, 0.016, 0.024][i])) * 110.57;
+    const dlon = (p[1] - (HUB.lon + [0, 0.006, 0.013, 0.02][i])) * 111.32
+      * Math.cos(HUB.lat * Math.PI / 180);
+    return Math.hypot(dlat, dlon);
+  }));
+  check('hub cluster collapses at zoom-6 span (no sea displacement)',
+    collapsed.groups.length === 1 && collapsed.groups[0].collapsed
+      && maxKm < 5,
+    'collapsed=' + JSON.stringify(collapsed.groups.map(g => g.collapsed))
+    + ' maxKm=' + maxKm.toFixed(1));
+  const spread = w.spreadTrainPositions(clusterTrains,
+    w.spreadRadiusDeg(1.0));
+  // Fit-span pixels: 600px per degree of span (same convention
+  // as the Lecce harness), not the map's current zoom-6
+  // projection — the spread was computed for a 1deg span.
+  const cosLat = Math.cos(HUB.lat * Math.PI / 180);
+  const pxPts = spread.positions.map(p => [
+    (p[1] - HUB.lon) * cosLat * 600, -(p[0] - HUB.lat) * 600]);
   const gap = minGap(pxPts);
-  check('near-hub markers >=24px apart at zoom-6 span', gap >= 24,
-    'minGap=' + gap.toFixed(1) + ' spanLat=' + spanLat.toFixed(2));
+  check('near-hub markers >=20px apart at fit span', gap >= 20,
+    'minGap=' + gap.toFixed(1));
   // Integer zoom-out through the real flow: wait for the hint
   // itself to settle (the overlay fetch is async and a station
   // re-render in between resets it — reading it too early

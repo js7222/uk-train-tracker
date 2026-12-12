@@ -6712,100 +6712,163 @@ function spreadRadiusDeg(spanLat) {
 function spreadTrainPositions(trains, radiusDeg) {
   const valid = trains.map(t => t.position
     && validLatLon([t.position.lat, t.position.lon]));
-  const parent = trains.map((t, i) => i);
-  const find = i => parent[i] === i ? i : (parent[i] = find(parent[i]));
-  // Grouping threshold is in SCREEN pixels, not fixed degrees:
-  // the old 0.0018deg/0.0025deg thresholds are ~0.2px at zoom 6,
-  // so trains genuinely a few km apart near Roma Termini
-  // (arriving/departing, ~3px apart on screen) were never
-  // grouped and drew on top of each other (live 12 Dec 2026:
-  // 4 markers overlapping at the hub). 24px in degrees at this
-  // zoom = radiusDeg * 24/28 (radiusDeg is the 28px radius);
-  // longitude degrees shrink by cos(lat).
+  // Everything below is computed in SCREEN pixels, then
+  // converted back to degrees at the end: the old version did
+  // its arithmetic in degrees with a 28px ring radius, so at a
+  // zoom-5 span (30deg) that ring was ~1.4deg = ~200km and hub
+  // triangles landed in the Tyrrhenian Sea (live 12 Dec 2026).
+  // radiusDeg is the degree value of a 28px radius, so 1px =
+  // radiusDeg/28 degrees of latitude.
   const r0 = radiusDeg || 0.0022;
-  const px24lat = r0 * 24 / 28;
+  const degPerPx = r0 / 28;
   const meanLat = trains.reduce((s, t) => s
     + ((t.position && t.position.lat) || 0), 0)
     / Math.max(1, trains.length);
-  const px24lon = px24lat / Math.max(0.2, Math.cos(meanLat * Math.PI / 180));
+  const cosLat = Math.max(0.2, Math.cos(meanLat * Math.PI / 180));
+  const toPx = (lat, lon) => [lon * cosLat / degPerPx, -lat / degPerPx];
+  const parent = trains.map((t, i) => i);
+  const find = i => parent[i] === i ? i : (parent[i] = find(parent[i]));
+  // Group trains whose markers would overlap (<20px apart).
+  const pts = trains.map(t => (t.position
+    ? toPx(t.position.lat, t.position.lon) : null));
   trains.forEach((t, i) => {
     if (!valid[i]) return;
     trains.forEach((u, j) => {
       if (j <= i || !valid[j]) return;
-      if (Math.abs(t.position.lat - u.position.lat) < px24lat
-          && Math.abs(t.position.lon - u.position.lon) < px24lon) {
+      if (Math.hypot(pts[i][0] - pts[j][0], pts[i][1] - pts[j][1]) < 20) {
         parent[find(i)] = find(j);
       }
     });
   });
-  const groups = {};
+  const grouped = {};
   trains.forEach((t, i) => {
-    if (valid[i]) (groups[find(i)] = groups[find(i)] || []).push(i);
+    if (valid[i]) (grouped[find(i)] = grouped[find(i)] || []).push(i);
   });
   const positions = trains.map(t => [t.position.lat, t.position.lon]);
+  const groups = [];
   let spread = false;
-  Object.values(groups).forEach(idx => {
-    if (idx.length < 2) return;
+  Object.values(grouped).forEach(idx => {
+    if (idx.length < 2) {
+      groups.push({members: idx, collapsed: false,
+        centre: [trains[idx[0]].position.lat,
+          trains[idx[0]].position.lon]});
+      return;
+    }
     spread = true;
     const centre = idx.find(i => trains[i].isTracked);
     const ring = idx.filter(i => i !== centre);
-    const r = radiusDeg || 0.0022;
-    // r is the 28px radius (see spreadRadiusDeg): 24px in the
-    // same units, the minimum gap between two 20px triangles.
-    const px24 = r * 24 / 28;
-    // Spread around the GROUP CENTRE (mean of the clustered
-    // positions, or the tracked train's position), never around
-    // each train's own jittered position: offsets from own
-    // positions let two adjacent ring members be pulled
-    // together by their jitter and land ~20px apart (live
-    // Roma cluster, 12 Dec 2026).
-    const cLat = centre != null ? trains[centre].position.lat
-      : idx.reduce((s, i) => s + trains[i].position.lat, 0) / idx.length;
-    const cLon = centre != null ? trains[centre].position.lon
-      : idx.reduce((s, i) => s + trains[i].position.lon, 0) / idx.length;
+    const meanOf = list => [
+      list.reduce((s, i) => s + trains[i].position.lat, 0) / list.length,
+      list.reduce((s, i) => s + trains[i].position.lon, 0) / list.length];
+    const c = centre != null
+      ? [trains[centre].position.lat, trains[centre].position.lon]
+      : meanOf(idx);
+    // Ring radius for a 22px chord between adjacent members.
+    // No pixel cap: separating 8 coincident trains needs a
+    // ~29px ring, which is only ~4km at a fit zoom. The guard
+    // is geographic instead (below): if even that radius would
+    // move a marker further than ~13km, the group collapses.
+    const ringPx = ring.length > 1
+      ? Math.max(10, 22 / (2 * Math.sin(Math.PI / ring.length)))
+      : 16;
+    const maxAxisOffPx = ring.length > 1 ? (ring.length - 1) / 2 * 22 : 16;
+    // Geographic collapse: when the spread would move a marker
+    // further than ~13km (0.12deg) the map is too zoomed out
+    // for spreading to mean anything — the group collapses to
+    // its mean and the callers draw ONE "+n" marker there
+    // instead of scattering triangles across the sea (live
+    // 12 Dec 2026: a 28px ring at a 30deg span is ~200km).
+    // Zooming in separates them (the cluster marker zooms in
+    // on click).
+    if (Math.max(ringPx, maxAxisOffPx) * degPerPx > 0.12) {
+      const m = centre != null ? meanOf(ring) : meanOf(idx);
+      ring.forEach(i => { positions[i] = [m[0], m[1]]; });
+      groups.push({members: idx, collapsed: true, centre: m});
+      return;
+    }
+    groups.push({members: idx, collapsed: false, centre: c});
     ring.forEach((trainIdx, k) => {
       const bearing = trains[trainIdx].bearingDeg;
       if (bearing != null && isFinite(bearing)) {
         // Spread ALONG the route axis (bearing = CSS deg from
         // east), never a ring: at Trieste the ring put hub
-        // triangles SW in the sea (James 14:40). Offsets stay
-        // on the arriving/departing line; slots are at least
-        // 24px apart, even if that pushes the outer trains
-        // further than r from the true position.
+        // triangles SW in the sea (James 14:40). Slots are
+        // 22px apart along the line, a single ring member sits
+        // 16px out — all in pixels, never in the old degree
+        // step (up to 2.8deg at zoom 5).
         const rad = bearing * Math.PI / 180;
-        const step = ring.length > 1
-          ? Math.max(2 * r / Math.max(1, ring.length - 1), px24)
-          : r;
-        const off = ring.length > 1
-          ? (k - (ring.length - 1) / 2) * step
-          : r;
-        // Lon degrees are shorter on screen (cos lat): divide
-        // the lon component so the along-axis slot spacing is
-        // really `step` pixels, not step*cos(lat).
-        const cosLatB = Math.max(0.2, Math.cos(cLat * Math.PI / 180));
+        const offPx = ring.length > 1
+          ? (k - (ring.length - 1) / 2) * 22 : 16;
+        const offDeg = offPx * degPerPx;
         positions[trainIdx] = [
-          cLat - Math.sin(rad) * off,
-          cLon + Math.cos(rad) * off / cosLatB];
+          c[0] - Math.sin(rad) * offDeg,
+          c[1] + Math.cos(rad) * offDeg / cosLat];
         return;
       }
-      // Ring: enlarge the radius until adjacent members are
-      // at least 24px apart (chord 2*R*sin(pi/n) >= px24).
-      // Elliptical in degrees (lon / cos(lat)) so the ring is
-      // a true circle in screen pixels: a degree-circle is an
-      // ellipse on screen and adjacent members near the lon
-      // axis would otherwise sit ~18px apart.
-      const cosLat = Math.max(0.2, Math.cos(cLat * Math.PI / 180));
-      const effR = ring.length > 1
-        ? Math.max(r, px24 / (2 * Math.sin(Math.PI / ring.length)))
-        : r;
+      // Ring: radius in degrees from the pixel radius, lon
+      // divided by cos(lat) so the ring is a true circle on
+      // screen, not a degree-ellipse.
+      const rDeg = ringPx * degPerPx;
       const angle = (2 * Math.PI * k) / ring.length
         + (centre != null ? Math.PI / 4 : 0);
       positions[trainIdx] = [
-        cLat + effR * Math.sin(angle),
-        cLon + effR * Math.cos(angle) / cosLat];
+        c[0] + rDeg * Math.sin(angle),
+        c[1] + rDeg * Math.cos(angle) / cosLat];
     });
   });
-  return {positions: positions, spread: spread};
+  return {positions: positions, spread: spread, groups: groups};
+}
+// One marker for a collapsed cluster (spreadTrainPositions
+// groups with collapsed:true): a train triangle with a "+n"
+// count badge at the group's true mean position. Clicking it
+// zooms the map in one step, which separates the trains.
+function clusterMarkerIcon(count) {
+  return L.divIcon({className: 'map-train-icon',
+    html: '<span class="map-train-marker train-marker train-triangle"'
+      + ' data-marker="train" data-cluster="' + count + '"'
+      + ' style="width:20px;height:20px">'
+      + trainTriangleSvg(false)
+      + '<span class="train-count-badge">' + count + '</span></span>',
+    iconSize: [20, 20], iconAnchor: [10, 10]});
+}
+function zoomInOnCluster(centre) {
+  if (!trackMap) return;
+  try {
+    const z = trackMap.getZoom();
+    trackMap.setView(centre, Math.min(18, (z || 9) + 1),
+      {animate: false});
+  } catch (e) { /* viewless map */ }
+}
+// Draws train markers honouring spread groups: collapsed
+// groups (too zoomed out to spread honestly) become one "+n"
+// cluster marker at their true mean; every other train draws
+// at its spread position. The tracked train is never swallowed
+// into a cluster — it always draws at its true position.
+function drawSpreadMarkers(spread, isTracked, drawOne, drawCluster) {
+  const done = new Set();
+  (spread.groups || []).forEach(g => {
+    if (!g.collapsed || g.members.length < 2) {
+      g.members.forEach(i => {
+        if (!done.has(i)) { done.add(i); drawOne(i, spread.positions[i]); }
+      });
+      return;
+    }
+    const tracked = g.members.find(i => isTracked(i));
+    if (tracked != null) {
+      drawOne(tracked, spread.positions[tracked]);
+      done.add(tracked);
+    }
+    const rest = g.members.filter(i => i !== tracked);
+    if (rest.length === 1) {
+      drawOne(rest[0], spread.positions[rest[0]]);
+      done.add(rest[0]);
+    } else if (rest.length > 1) {
+      drawCluster(rest, g.centre);
+      rest.forEach(i => done.add(i));
+    }
+  });
+  // Trains with no group (invalid position) still draw once.
+  return done;
 }
 function renderTrackFallback(r) {
   const fb = document.getElementById('trackFallback');
@@ -7185,6 +7248,9 @@ function scheduleOtherStationDots() {
 // as _networkOverlay for the regression harness.
 let networkLayer = null;
 let networkTimer = null;
+let networkAbort = null;  // abort a superseded overlay fetch:
+// four rapid zoom clicks used to pile up four 5s fan-outs and
+// the stale ones could land last and wipe the fresh overlay.
 function scheduleNetworkOverlay() {
   clearTimeout(networkTimer);
   networkTimer = setTimeout(renderNetworkOverlay, 200);
@@ -7208,11 +7274,33 @@ async function renderNetworkOverlay() {
   let bounds;
   try { bounds = trackMap.getBounds(); } catch (e) { return; }
   const sw = bounds.getSouthWest(), ne = bounds.getNorthEast();
-  const url = '/api/network?south=' + sw.lat.toFixed(2)
+  // Exclude the hub's own board: its trains are already drawn
+  // from the station board, and its slot in the server's
+  // round-robin would otherwise crowd out the next Italian hub
+  // (Milano/Venezia/Napoli) that actually adds new trains.
+  const hubName = (stationLines && stationLines.hub
+    && stationLines.hub.name) || '';
+  const hubCountry = (stationLines && stationLines.hub
+    && stationLines.hub.country) || '';
+  let url = '/api/network?south=' + sw.lat.toFixed(2)
     + '&west=' + sw.lng.toFixed(2) + '&north=' + ne.lat.toFixed(2)
     + '&east=' + ne.lng.toFixed(2) + '&zoom=' + zoom;
+  if (hubCountry && hubName) {
+    url += '&exclude_country=' + encodeURIComponent(hubCountry)
+      + '&exclude_station=' + encodeURIComponent(hubName);
+  }
+  if (networkAbort) { try { networkAbort.abort(); } catch (e) {} }
   let r;
-  try { r = await api(url, 15000); } catch (e) { return; }
+  try {
+    r = await api(url, 15000, c => { networkAbort = c; });
+  } catch (e) {
+    // Recorded, not swallowed silently: the next debug check
+    // can see whether the overlay died on timeout/abort.
+    window._networkError = (e && (e.kind || e.message)) || 'fetch failed';
+    return;
+  }
+  networkAbort = null;
+  window._networkError = null;
   window._networkOverlay = r || null;
   window._networkTotal = (r.trains || []).length;
   (r.routes || []).forEach(rt => {
@@ -7231,8 +7319,6 @@ async function renderNetworkOverlay() {
   // spread so markers never collide. Positions are estimated
   // (server flags estimated:true) — tooltip says so, and
   // clicking a train with a real service id opens it.
-  const hubName = (stationLines && stationLines.hub
-    && stationLines.hub.name) || '';
   const drawnIds = new Set(
     ((stationLines && stationLines.trains) || [])
       .map(t => t.route && t.route.service_id).filter(Boolean));
@@ -7254,7 +7340,12 @@ async function renderNetworkOverlay() {
   // trains returned — so "Showing X of Y" counts everything
   // visible, not just the hub pool.
   if (trackMode === 'station' && stationLines && stationLines.trains) {
-    const hubDrawn = (trackMapTrainMarkers || []).length;
+    // Count TRAINS represented, not markers: a collapsed "+n"
+    // cluster marker stands for n trains (live 12 Dec 2026:
+    // the overlay read marker count and the hint dropped to
+    // "Showing 3 of 21" after the Roma cluster collapsed).
+    const hubDrawn = (trackMapTrainMarkers || [])
+      .reduce((s, m) => s + (m.clusterCount || 1), 0);
     const total = stationLines.trains.length + (r.trains || []).length;
     setLodHint(hubDrawn + netTrains.length, total, 'trains');
   }
@@ -7263,8 +7354,8 @@ async function renderNetworkOverlay() {
     const spread = spreadTrainPositions(netTrains.map(t => ({
       position: {lat: t.lat, lon: t.lon}, bearingDeg: null})),
       spreadRadiusDeg(spanLat));
-    netTrains.forEach((t, i) => {
-      const display = spread.positions[i];
+    const drawOneNet = (i, display) => {
+      const t = netTrains[i];
       const routeLike = {service_id: t.service_id || '',
         uid: t.label, operator: t.operator, country: t.country,
         origin: t.origin, destination: t.destination,
@@ -7284,7 +7375,17 @@ async function renderNetworkOverlay() {
       marker.addTo(networkLayer);
       const el = marker.getElement && marker.getElement();
       if (el) el.dataset.serviceId = t.service_id || t.label;
-    });
+    };
+    drawSpreadMarkers(spread, () => false, drawOneNet,
+      (members, centre) => {
+        const marker = L.marker(centre,
+          {icon: clusterMarkerIcon(members.length), zIndexOffset: 900})
+          .bindTooltip(members.length + ' trains here (estimated)'
+            + ' — click to zoom in',
+            {direction: 'top', interactive: false})
+          .on('click', guardedMarkerClick(() => zoomInOnCluster(centre)))
+          .addTo(networkLayer);
+      });
   }
 }
 
@@ -7784,10 +7885,10 @@ function renderTrackMap(r, fit, others) {
         (p && p.progress) || 0)})),
     spreadRadiusDeg(mapSpanLat));
   document.getElementById('trackSpreadNote').style.display = spread.spread ? 'block' : 'none';
-  trains.forEach((t, i) => {
+  const drawOneTrain = (i, display) => {
+    const t = trains[i];
     const pos = displayPos[i];
     if (!pos || !validLatLon([pos.lat, pos.lon])) return;
-    const display = spread.positions[i];
     const marker = L.marker(display,
       {icon: mapTrainIcon(t.route, pos.progress, t.isTracked,
          t.notDeparted),
@@ -7806,7 +7907,22 @@ function renderTrackMap(r, fit, others) {
       isTracked: t.isTracked, kind: t.kind,
       notDeparted: !!t.notDeparted,
       spread: [display[0] - pos.lat, display[1] - pos.lon]});
-  });
+  };
+  drawSpreadMarkers(spread, i => trains[i].isTracked, drawOneTrain,
+    (members, centre) => {
+      const labels = members.map(i => trains[i].label).join(', ');
+      const marker = L.marker(centre, {icon: clusterMarkerIcon(members.length),
+        zIndexOffset: 1000})
+        .bindTooltip(members.length + ' trains here (' + labels
+          + ') — click to zoom in',
+          {direction: 'top', interactive: false})
+        .on('click', guardedMarkerClick(() => zoomInOnCluster(centre)))
+        .addTo(trackLayerGroup);
+      trackMapTrainMarkers.push({marker: marker,
+        route: trains[members[0]].route, isTracked: false,
+        kind: 'same', notDeparted: false, spread: [0, 0],
+        clusterCount: members.length});
+    });
   // Own stops are never hidden, so the hint is trains-only.
   if (showOthers && fetched.shownOthers < fetched.totalOthers) {
     setLodHint(fetched.shownOthers, fetched.totalOthers, 'trains',
@@ -7880,6 +7996,11 @@ function renderTrackMap(r, fit, others) {
   // have measured a zero size: recalculate now so tiles load.
   if (fresh) trackMap.invalidateSize();
   renderOtherStationDots();
+  // A station re-render (chunk landing / refresh tick) must not
+  // leave the zoomed-out overlay stale: re-trigger it here
+  // (debounced) so the network trains refresh with the board
+  // instead of only on pan/zoom.
+  if (trackView === 'map') scheduleNetworkOverlay();
 }
 // Station graph on the map: the same merged network as the line
 // view, drawn geographically — each shared segment is ONE
@@ -8093,11 +8214,11 @@ function renderStationLinesMap(fit) {
     document.getElementById('trackSpreadNote').style.display =
       spread.spread ? 'block' : 'none';
     let drawnTrains = 0;
-    trains.forEach((t, i) => {
+    const drawOneStationTrain = (i, display) => {
+      const t = trains[i];
       const pos = displayPos[i];
       if (!pos || !validLatLon([pos.lat, pos.lon])) return;
       drawnTrains++;
-      const display = spread.positions[i];
       const marker = L.marker(display,
         {icon: mapTrainIcon(t.route, pos.progress, false),
          zIndexOffset: 1000})
@@ -8116,7 +8237,24 @@ function renderStationLinesMap(fit) {
       trackMapTrainMarkers.push({marker: marker, route: t.route,
         isTracked: false,
         spread: [display[0] - pos.lat, display[1] - pos.lon]});
-    });
+    };
+    drawSpreadMarkers(spread, () => false, drawOneStationTrain,
+      (members, centre) => {
+        // A collapsed cluster still counts every train it
+        // stands for in the "Showing X of Y" hint.
+        drawnTrains += members.length;
+        const labels = members.map(i => trains[i].label).join(', ');
+        const marker = L.marker(centre,
+          {icon: clusterMarkerIcon(members.length), zIndexOffset: 1000})
+          .bindTooltip(members.length + ' trains here (' + labels
+            + ') — click to zoom in',
+            {direction: 'top', interactive: false})
+          .on('click', guardedMarkerClick(() => zoomInOnCluster(centre)))
+          .addTo(trackLayerGroup);
+        trackMapTrainMarkers.push({marker: marker,
+          route: trains[members[0]].route, isTracked: false,
+          spread: [0, 0], clusterCount: members.length});
+      });
     // Truthful count: triangles actually drawn, not tier pool.
     // Plus network-overlay trains, if the overlay has run:
     // otherwise every refresh tick re-rendering the station
@@ -8133,6 +8271,11 @@ function renderStationLinesMap(fit) {
   }
   if (fresh) trackMap.invalidateSize();
   renderOtherStationDots();
+  // A station re-render (chunk landing / refresh tick) must not
+  // leave the zoomed-out overlay stale: re-trigger it here
+  // (debounced) so the network trains refresh with the board
+  // instead of only on pan/zoom.
+  if (trackView === 'map') scheduleNetworkOverlay();
 }
 // ------------------------------------------------------------- line view
 // One straight main line with branches forking where other

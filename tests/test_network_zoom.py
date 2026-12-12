@@ -229,6 +229,28 @@ class RoundRobinTests(unittest.TestCase):
         self.assertIn("it", by_country)
         self.assertIn("at", by_country)
 
+    def test_zoom5_europe_wide_italy_not_starved(self):
+        # Live 12 Dec 2026 11:24: zoom-5 Europe-wide /api/network
+        # returned 10 trains, ALL FR/AT/CH — _NETWORK_BOARD_HUBS
+        # was 5 and round-robin pass 1 filled all 5 slots with
+        # AT/BE/CH/DE/ES before Italy was reached. With 8 slots
+        # (one per country + spare) Italy must be boarded.
+        r = route.cached_viewport_network(30.0, -10.0, 60.0, 30.0, zoom=5.0)
+        by_country = {t["country"] for t in r.get("trains", [])}
+        self.assertIn("it", by_country)
+
+    def test_exclude_station_frees_hub_slot(self):
+        # The client excludes the hub's own board (its trains
+        # are already drawn): Roma's 9613 must go, while another
+        # Italian hub's 9613 (same stub service, different
+        # origin — Milano in this wider viewport) survives.
+        r = route.cached_viewport_network(
+            40.0, 7.0, 48.5, 16.5, zoom=6.0,
+            exclude_country="it", exclude_station="Roma Termini")
+        origins = {t["origin"] for t in r.get("trains", [])}
+        self.assertNotIn("Roma Termini", origins)
+        self.assertIn("9613", {t["label"] for t in r.get("trains", [])})
+
     def test_italian_far_destination_qualifies_local_does_not(self):
         # ViaggiaTreno uids are bare numbers, so category bonus
         # is 0 for every Italian service: distance (>=120km) is

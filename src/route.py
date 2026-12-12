@@ -245,7 +245,9 @@ def _enrich_nearby_bg(key, country, service_id, at, have: int) -> None:
 # (stale 15min) per rounded viewport+zoom, so panning does
 # not re-fan-out upstream on every move.
 NETWORK_CACHE_TTL_SECONDS = 90.0
-_NETWORK_BOARD_HUBS = 5
+_NETWORK_BOARD_HUBS = 8  # one board per country (it/at/be/ch/de/es/fr)
+# plus one spare: the old 5 starved Italy in a wide viewport
+# (round-robin pass 1 filled all 5 slots with AT/BE/CH/DE/ES).
 _NETWORK_BOARD_TIMEOUT = 6.0
 
 
@@ -274,8 +276,21 @@ def _viewport_network(south: float, west: float, north: float,
             and south <= d["lat"] <= north and west <= d["lon"] <= east
             and not (exclude_country and d["country"] == exclude_country
                      and excl and _norm_name(d["name"]) == excl)]
-    hubs.sort(key=lambda d: (d.get("imp", 5), d["country"], d["name"]))
-    hubs = hubs[:40]
+    # Fair-share hub cap: sorting by (imp, country, name) then
+    # taking 40 starved whole countries in a wide viewport (live
+    # 12 Dec 2026: 43 AT/BE/CH/DE/ES/FR imp-1 hubs filled the
+    # cap and no Italian hub appeared at all at zoom 5).
+    # Round-robin by country instead, imp-first within each.
+    _by_country: dict[str, list[dict]] = {}
+    for _d in sorted(hubs, key=lambda d: (d.get("imp", 5), d["name"])):
+        _by_country.setdefault(_d["country"], []).append(_d)
+    hubs = []
+    while len(hubs) < 40 and any(_by_country.values()):
+        for _c in sorted(_by_country):
+            if _by_country[_c]:
+                hubs.append(_by_country[_c].pop(0))
+                if len(hubs) >= 40:
+                    break
     by_name: dict[tuple[str, str], dict] = {}
     for d in dots:
         by_name.setdefault((d["country"], _norm_name(d["name"])), d)
