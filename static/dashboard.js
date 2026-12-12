@@ -1069,6 +1069,16 @@ let mapLodStepsOut = 0;  // steps out from fit zoom; tier alone
 // cannot tell zoom 5 from zoom 6 (both clamp to tier 0), so a
 // zoom step that changes only the graduated cap still re-renders.
 let mapZoomTimer = null;
+let mapUserZoomed = false; // the user has zoomed the map at least
+// once (pinch, buttons, +/-): a zoom the code itself made (fit,
+// placeholder centre) does not count. The first station-lines
+// render fits the map ONLY if the user has not already chosen
+// a zoom — otherwise the fit yanks a deliberate zoom-out back
+// to the fit zoom, the overlay switches off and the hint drops
+// its network trains (live harness, 12 Dec 2026). New stations
+// still fit: showStationDetails sets mapFitPendingKey, which
+// the gate below leaves alone.
+let mapFittingZoom = false; // transient: a fit/centre is in progress
 // Selection whose geography the map must fit on next render.
 // Set ONLY on train/station change (never on refresh), so a
 // retained hash selection can never pin the old geography and
@@ -1120,7 +1130,9 @@ function fitMapBounds(pts, focus, cap) {
       pts.map(p => L.latLng(p[0], p[1]))).pad(0.15);
   }
   if (trackMap.getBoundsZoom) mapBaseZoom = trackMap.getBoundsZoom(bounds);
-  trackMap.fitBounds(bounds, {animate: false});
+  mapFittingZoom = true;
+  try { trackMap.fitBounds(bounds, {animate: false}); }
+  finally { mapFittingZoom = false; }
   if (!trackMap.getBoundsZoom && trackMap.getZoom) {
     mapBaseZoom = trackMap.getZoom();
   }
@@ -1193,6 +1205,19 @@ function rankByRelevance(items, describe) {
 // "Showing 5 of 12 trains — zoom in for more" when LOD hides
 // things; hidden entirely when everything fetched is shown or
 // the Other-trains toggle is off (the toggle wins over zoom).
+// Station map zoomed out far enough that the wide-area network
+// overlay is running (zoom <= 6, the overlay's own gate):
+// zooming in switches the overlay off, so it cannot reveal
+// MORE trains overall — the network trains vanish while only
+// hub detail grows. "Zoom in for more" is false there (Roma
+// zoom 6, 12 Dec 2026: "Showing 18 of 26 — zoom in for
+// more", while zooming in would have shown fewer trains).
+function mapIsZoomedOut() {
+  try {
+    return trackView === 'map' && !(trackData && trackData.tracked)
+      && !!trackMap && Math.round(trackMap.getZoom()) <= 6;
+  } catch (e) { return false; }
+}
 function setLodHint(shown, total, noun, suffix) {
   const el = document.getElementById('lodHint');
   if (!el) return;
@@ -1201,8 +1226,12 @@ function setLodHint(shown, total, noun, suffix) {
     el.firstChild.textContent = '';
     return;
   }
+  // No explicit suffix: zoomed out, zooming in only adds local
+  // detail — never promise it reveals more trains.
+  const text = suffix || (mapIsZoomedOut()
+    ? 'zoom in for more detail' : 'zoom in for more');
   el.firstChild.textContent = 'Showing ' + shown + ' of ' + total + ' '
-    + noun + ' — ' + (suffix || 'zoom in for more') + '.';
+    + noun + ' — ' + text + '.';
   el.style.display = 'block';
 }
 function clearLodHint() { setLodHint(0, 0, 'trains'); }
@@ -1430,6 +1459,11 @@ function initLineZoomGestures() {
 // never a refetch, never a re-fit.
 function onMapZoomEnd() {
   if (!trackMap) return;
+  // A zoom the user chose (pinch, buttons, setZoom): remember
+  // it, so the first station-lines render does not fit over
+  // it. Zoom changes from a fit/centre do not count (see
+  // mapFittingZoom).
+  if (!mapFittingZoom) mapUserZoomed = true;
   // Pinch / Leaflet +/- zoom around the gesture or map centre;
   // if that pushed the subject (hub / tracked train) out of
   // view, bring it back. Only when it was visible at zoom
@@ -6667,7 +6701,9 @@ function renderStationPlaceholder() {
     return;
   }
   mapZoomFocus = hubPt;
-  trackMap.setView(hubPt, 9, {animate: false});
+  mapFittingZoom = true;
+  try { trackMap.setView(hubPt, 9, {animate: false}); }
+  finally { mapFittingZoom = false; }
   mapBaseZoom = 9;
   mapLodTier = LOD_DEFAULT_TIER; mapLodStepsOut = 0;
   const marker = L.marker(hubPt,
@@ -6817,6 +6853,56 @@ function spreadTrainPositions(trains, radiusDeg) {
     });
   });
   return {positions: positions, spread: spread, groups: groups};
+}
+// Hub-label collision (Roma Termini, zoomed out, 12 Dec 2026):
+// the permanent hub tooltip sits above the hub dot, and train
+// markers just north of the hub — or a collapsed "+n" cluster
+// at the hub itself — end up underneath it, unreadable and
+// effectively hidden. Nudge those markers just clear of the
+// label box, in SCREEN pixels only, by the smallest move that
+// clears both the label and the hub dot: markers clearly north
+// of the hub lift above the label (staying on their own side
+// of the hub), markers at the hub drop below the hub dot +
+// halo (down from the label alone would land on the dot).
+// Never more than ~40px, never in degrees — the old
+// degree-space spread shoved markers ~200km into the sea.
+function hubLabelBoxPx() {
+  if (!trackMap || trackMode !== 'station'
+      || !stationLines || !stationLines.hub) return null;
+  const hub = stationLines.hub;
+  const pt = mapZoomFocus && validLatLon(mapZoomFocus)
+    ? mapZoomFocus : (validLatLon([hub.lat, hub.lon])
+      ? [hub.lat, hub.lon] : null);
+  if (!pt) return null;
+  let p;
+  try { p = trackMap.latLngToContainerPoint(pt); }
+  catch (e) { return null; }
+  // "Roma Termini" at 11px bold is ~6.5px/char + padding; the
+  // tooltip sits ~4px above the dot and is ~30px tall incl.
+  // its arrow. Generous on purpose: a marker the label merely
+  // grazes is still unreadable.
+  const halfW = Math.min(110, Math.max(34,
+    ((hub.name || '').length * 6.5 + 12) / 2));
+  return {left: p.x - halfW, right: p.x + halfW,
+    top: p.y - 34, bottom: p.y - 4, hubX: p.x, hubY: p.y};
+}
+function clearOfHubLabel(display) {
+  if (!display || !trackMap) return display;
+  const box = hubLabelBoxPx();
+  if (!box) return display;
+  let pt;
+  try { pt = trackMap.latLngToContainerPoint(display); }
+  catch (e) { return display; }
+  const r = 12; // half a 20px train triangle + a gap
+  if (pt.x + r < box.left || pt.x - r > box.right
+      || pt.y + r < box.top || pt.y - r > box.bottom) return display;
+  const upY = box.top - r - 2;
+  const downY = box.hubY + 26;
+  const newY = pt.y < box.hubY - 11 ? upY : downY;
+  let out;
+  try { out = trackMap.containerPointToLatLng([pt.x, newY]); }
+  catch (e) { return display; }
+  return [out.lat, out.lng];
 }
 // One marker for a collapsed cluster (spreadTrainPositions
 // groups with collapsed:true): a train triangle with a "+n"
@@ -7269,6 +7355,16 @@ async function renderNetworkOverlay() {
   if (zoomR > 6 || (trackData && trackData.tracked)) {
     window._networkTrains = [];
     window._networkTotal = 0;
+    // Zooming back in switches the overlay off: the station
+    // render that ran on the zoom used the STALE network
+    // counts, so refresh the hint hub-only here — otherwise
+    // it keeps reading "Showing 10 of 13" at zoom 10.
+    if (trackMode === 'station' && stationLines
+        && stationLines.trains) {
+      const hubDrawn = (trackMapTrainMarkers || [])
+        .reduce((s, m) => s + (m.clusterCount || 1), 0);
+      setLodHint(hubDrawn, stationLines.trains.length, 'trains');
+    }
     return;
   }
   let bounds;
@@ -7356,6 +7452,7 @@ async function renderNetworkOverlay() {
       spreadRadiusDeg(spanLat));
     const drawOneNet = (i, display) => {
       const t = netTrains[i];
+      display = clearOfHubLabel(display);
       const routeLike = {service_id: t.service_id || '',
         uid: t.label, operator: t.operator, country: t.country,
         origin: t.origin, destination: t.destination,
@@ -7378,6 +7475,7 @@ async function renderNetworkOverlay() {
     };
     drawSpreadMarkers(spread, () => false, drawOneNet,
       (members, centre) => {
+        centre = clearOfHubLabel(centre);
         const marker = L.marker(centre,
           {icon: clusterMarkerIcon(members.length), zIndexOffset: 900})
           .bindTooltip(members.length + ' trains here (estimated)'
@@ -8019,8 +8117,8 @@ function renderStationLinesMap(fit) {
   trackMapStationMarkers = [];
   const hub = stationLines.hub;
   const routeKey = 'station:' + hub.country + ':' + hub.key;
-  const fitting = fit || fresh || trackRouteKey !== routeKey
-    || mapFitPendingKey === routeKey;
+  const fitting = fit || fresh || mapFitPendingKey === routeKey
+    || (trackRouteKey !== routeKey && !mapUserZoomed);
   if (fitting) { mapLodTier = LOD_DEFAULT_TIER; mapLodStepsOut = 0; }
   const tier = currentLodTier();
   const tierGraph = stationGraphForTier(tier);
@@ -8218,6 +8316,7 @@ function renderStationLinesMap(fit) {
       const t = trains[i];
       const pos = displayPos[i];
       if (!pos || !validLatLon([pos.lat, pos.lon])) return;
+      display = clearOfHubLabel(display);
       drawnTrains++;
       const marker = L.marker(display,
         {icon: mapTrainIcon(t.route, pos.progress, false),
@@ -8242,6 +8341,7 @@ function renderStationLinesMap(fit) {
       (members, centre) => {
         // A collapsed cluster still counts every train it
         // stands for in the "Showing X of Y" hint.
+        centre = clearOfHubLabel(centre);
         drawnTrains += members.length;
         const labels = members.map(i => trains[i].label).join(', ');
         const marker = L.marker(centre,
