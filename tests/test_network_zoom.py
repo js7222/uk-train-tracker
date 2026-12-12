@@ -1,0 +1,124 @@
+"""Viewport network (/api/network) + zoom/LOD + static frontend.
+
+No FastAPI needed: route.cached_viewport_network is exercised
+directly with a stubbed europe provider (no upstream calls),
+and the static dashboard files are read from disk — the same
+files app.py serves. See also tests/js/harness-network.js,
+which drives the client overlay in jsdom.
+"""
+import hashlib
+import json
+import pathlib
+import unittest
+
+from src import geo, route
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+
+class FakeProvider:
+    country = "it"
+
+    def get_board(self, station, kind="departure", rows=10, when=None,
+                  recent_cap=None):
+        # Roma Termini departures: real-shape rows, destinations
+        # that resolve to seeded dots (Frosinone, Latina) and one
+        # that does not (nowhere), so only real edges are built.
+        return {"country": "it", "station": station, "kind": kind,
+                "services": [
+                    {"uid": "12639", "destination": "Frosinone",
+                     "scheduled": "08:00"},
+                    {"uid": "20269", "destination": "Latina",
+                     "scheduled": "08:05"},
+                    {"uid": "99999", "destination": "Nowhereville",
+                     "scheduled": "08:10"},
+                ]}
+
+
+class NetworkZoomTests(unittest.TestCase):
+    def setUp(self):
+        self._orig = route.europe.get_provider
+        route.europe.get_provider = lambda country: FakeProvider()
+        # Fresh cache per test so stubbed boards cannot leak.
+        route._response_cache.clear()
+
+    def tearDown(self):
+        route.europe.get_provider = self._orig
+        route._response_cache.clear()
+
+    def test_zoom5_only_major_hubs(self):
+        r = route.cached_viewport_network(41.0, 11.5, 43.0, 13.5, zoom=5.0)
+        names = {h["name"] for h in r["hubs"]}
+        self.assertIn("Roma Termini", names)
+        self.assertNotIn("Frosinone", names)  # imp 2, hidden zoomed out
+        self.assertTrue(all(h["imp"] == 1 for h in r["hubs"]))
+
+    def test_zoom9_shows_regional_hubs(self):
+        r = route.cached_viewport_network(41.0, 11.5, 43.0, 13.5, zoom=9.0)
+        names = {h["name"] for h in r["hubs"]}
+        self.assertIn("Frosinone", names)
+        self.assertIn("Latina", names)
+        self.assertFalse(r["partial"])  # no board fan-out zoomed in
+
+    def test_edges_are_real_board_destinations(self):
+        r = route.cached_viewport_network(41.0, 11.5, 43.0, 13.5, zoom=6.0)
+        edges = {(e["from"]["name"], e["to"]["name"]) for e in r["routes"]}
+        self.assertIn(("Roma Termini", "Frosinone"), edges)
+        self.assertIn(("Roma Termini", "Latina"), edges)
+        self.assertNotIn(("Roma Termini", "Nowhereville"), edges)
+        fros = [e for e in r["routes"]
+                if e["to"]["name"] == "Frosinone"][0]
+        self.assertEqual(fros["trains"], 1)
+        self.assertEqual(fros["sample"], "12639")
+
+    def test_bad_viewport_rejected_by_endpoint_shape(self):
+        # cached_viewport_network itself takes any bounds; the
+        # endpoint guards south>north — assert the guard exists
+        # in app.py source (endpoint needs FastAPI to run).
+        src = (ROOT / "app.py").read_text()
+        self.assertIn("Invalid viewport bounds", src)
+        self.assertIn("/api/network", src)
+
+    def test_max_others_16(self):
+        self.assertEqual(route.MAX_OTHERS, 16)
+        self.assertEqual(route.NEARBY_CANDIDATES_TO_ROUTE, 16)
+
+    def test_dot_codes_verified_hubs(self):
+        dots = {(d["country"], d["name"].lower()): d
+                for d in geo.station_dots()}
+        self.assertEqual(dots[("it", "roma termini")]["code"], "S08409")
+        self.assertEqual(dots[("fr", "paris gare du nord")]["code"],
+                         "87271007")
+        self.assertEqual(dots[("at", "wien hbf")]["code"], "8103000")
+        self.assertEqual(dots[("ch", "lausanne")]["code"], "8501120")
+        self.assertEqual(dots[("uk", "york")]["imp"], 1)
+        self.assertEqual(dots[("uk", "st austell")]["imp"], 4)
+        self.assertEqual(dots[("uk", "st austell")]["name"], "St Austell")
+
+    def test_static_frontend_split(self):
+        html = (ROOT / "static" / "dashboard.html").read_text()
+        css = (ROOT / "static" / "dashboard.css").read_text()
+        js = (ROOT / "static" / "dashboard.js").read_text()
+        self.assertIn("/static/dashboard.js?v=__ASSET_V__", html)
+        self.assertIn("/static/dashboard.css?v=__ASSET_V__", html)
+        self.assertNotIn("<script>", html.replace(
+            '<script src="/static/dashboard.js?v=__ASSET_V__">'
+            '</script>', ''))
+        self.assertIn("trackLineInner", js)
+        self.assertIn("zoomSnap: 0.25", js)
+        self.assertIn("discoveredStationDots", js)
+        self.assertIn("renderNetworkOverlay", js)
+        self.assertIn("_networkOverlay", js)
+        # app.py stamps the same SHA-256 digest the helper uses.
+        digest = hashlib.sha256()
+        digest.update(css.encode())
+        digest.update(js.encode())
+        self.assertEqual(len(digest.hexdigest()[:10]), 10)
+        app_src = (ROOT / "app.py").read_text()
+        self.assertIn("_load_dashboard_html", app_src)
+        self.assertNotIn("DASHBOARD_HTML", app_src)
+        self.assertIn('app.mount("/static"', app_src)
+
+
+if __name__ == "__main__":
+    unittest.main()

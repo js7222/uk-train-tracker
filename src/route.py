@@ -36,7 +36,7 @@ from zoneinfo import ZoneInfo
 from src import darwin, europe
 from src.cache import TTLCache
 from src.persistent_cache import register_cache as _register_persistent
-from src.geo import geocode_station
+from src.geo import geocode_station, station_dots
 
 COUNTRIES = {"uk", "it", "be", "de", "at", "es", "fr", "ch"}
 TZ = {
@@ -50,7 +50,7 @@ TZ = {
     "ch": ZoneInfo("Europe/Zurich"),
 }
 AT_STATION_WINDOW = 120  # seconds either side of a point's expected time
-MAX_OTHERS = 12  # LOD superset cap on other trains in /api/nearby;
+MAX_OTHERS = 16  # LOD superset cap on other trains in /api/nearby;
 # the client draws 8 at the default zoom tier and reveals the
 # rest (relevance-ranked) as the user zooms in — no refetch
 # Nearby selection reserves room for trains coming the other way:
@@ -79,7 +79,7 @@ MAX_REVERSE_OTHERS = 4
 # in both directions have landed (see _route_wave), otherwise
 # keep waiting to the hard budget; abandoned calls still finish
 # into the route cache for the next build.
-NEARBY_CANDIDATES_TO_ROUTE = 14
+NEARBY_CANDIDATES_TO_ROUTE = 16
 NEARBY_ROUTE_WORKERS = 12
 NEARBY_BOARD_WORKERS = 7
 # Soft deadline for a cold build: with >=6 eligible others in
@@ -227,6 +227,137 @@ def _enrich_nearby_bg(key, country, service_id, at, have: int) -> None:
 
     threading.Thread(target=run, daemon=True,
                      name="nearby-enrich").start()
+
+
+# ------------------------------------------------- viewport network
+# GET /api/network: the zoomed-out map overlay — important
+# stations + real corridor edges across the visible viewport,
+# filtered by zoom level (zoomed out: major hubs and
+# intercity corridors; zoomed in: regional/local too).
+# Edges are REAL board destinations, never invented geometry:
+# for up to 5 coded major hubs in view, one departures board
+# each (parallel, 6s bound, best-effort — a failed board just
+# drops that hub's edges), and a destination becomes an edge
+# only when it resolves to a seeded dot. Edge geometry is the
+# hub->destination straight segment: this is a network
+# overview, not a routed line — the routed geometry replaces
+# it the moment a train/station is selected. Cached 90s
+# (stale 15min) per rounded viewport+zoom, so panning does
+# not re-fan-out upstream on every move.
+NETWORK_CACHE_TTL_SECONDS = 90.0
+_NETWORK_BOARD_HUBS = 5
+_NETWORK_BOARD_TIMEOUT = 6.0
+
+
+def _network_max_imp(zoom: float) -> int:
+    if zoom <= 5:
+        return 1
+    if zoom <= 6:
+        return 2
+    if zoom <= 7:
+        return 3
+    if zoom <= 8:
+        return 4
+    return 5
+
+
+def _viewport_network(south: float, west: float, north: float,
+                      east: float, zoom: float,
+                      exclude_country: str | None = None,
+                      exclude_station: str | None = None,
+                      at: int | None = None) -> dict:
+    dots = station_dots()
+    max_imp = _network_max_imp(zoom)
+    excl = _norm_name(exclude_station or "") if exclude_station else ""
+    hubs = [d for d in dots
+            if d.get("imp", 5) <= max_imp
+            and south <= d["lat"] <= north and west <= d["lon"] <= east
+            and not (exclude_country and d["country"] == exclude_country
+                     and excl and _norm_name(d["name"]) == excl)]
+    hubs.sort(key=lambda d: (d.get("imp", 5), d["country"], d["name"]))
+    hubs = hubs[:40]
+    by_name: dict[tuple[str, str], dict] = {}
+    for d in dots:
+        by_name.setdefault((d["country"], _norm_name(d["name"])), d)
+        by_name.setdefault(("", _norm_name(d["name"])), d)
+    routes: list[dict] = []
+    partial = False
+    # Board fan-out only zoomed out and live (an anchored/replay
+    # moment has no live boards to draw from); UK hubs have no
+    # board code in the dots dataset, so they contribute hubs
+    # only — their boards live behind /api/departures.
+    board_hubs = [h for h in hubs
+                  if h.get("imp", 5) <= 2 and h.get("code")
+                  and h["country"] != "uk"][:_NETWORK_BOARD_HUBS]
+    if board_hubs and at is None and zoom <= 7:
+        counts: dict[tuple[str, str], dict] = {}
+
+        def one(hub: dict):
+            try:
+                provider = europe.get_provider(hub["country"])
+                board = provider.get_board(hub["code"], kind="departure",
+                                           rows=10, when=None)
+                return hub, board
+            except Exception:  # noqa: BLE001 — hub drops its edges
+                return hub, None
+
+        pool = ThreadPoolExecutor(max_workers=len(board_hubs))
+        futs = {pool.submit(one, h): h for h in board_hubs}
+        done, _pending = wait(futs, timeout=_NETWORK_BOARD_TIMEOUT)
+        for fut in done:
+            hub, board = fut.result()
+            if not board:
+                partial = True
+                continue
+            for svc in (board.get("services") or []):
+                dest = by_name.get(
+                    (hub["country"], _norm_name(svc.get("destination") or "")))
+                if not dest:
+                    continue
+                # Edge counts as a corridor only if the far end is
+                # in/near the viewport (expanded 1 degree).
+                if not (south - 1 <= dest["lat"] <= north + 1
+                        and west - 1 <= dest["lon"] <= east + 1):
+                    continue
+                key = (hub["name"], dest["name"])
+                entry = counts.get(key)
+                if entry is None:
+                    entry = counts[key] = {
+                        "from": {"name": hub["name"], "country": hub["country"],
+                                 "lat": hub["lat"], "lon": hub["lon"]},
+                        "to": {"name": dest["name"], "country": dest["country"],
+                               "lat": dest["lat"], "lon": dest["lon"]},
+                        "trains": 0, "sample": svc.get("uid") or "",
+                    }
+                entry["trains"] += 1
+        pool.shutdown(wait=False)
+        routes = sorted(counts.values(), key=lambda r: -r["trains"])[:60]
+    return {"hubs": [{"name": h["name"], "country": h["country"],
+                      "lat": h["lat"], "lon": h["lon"],
+                      "code": h.get("code") or "", "imp": h.get("imp", 5)}
+                     for h in hubs],
+            "routes": routes, "zoom": zoom, "partial": partial,
+            "generated_at": datetime.now(
+                ZoneInfo("UTC")).isoformat()}
+
+
+def cached_viewport_network(south: float, west: float, north: float,
+                            east: float, zoom: float = 6.0,
+                            exclude_country: str | None = None,
+                            exclude_station: str | None = None,
+                            at: int | None = None) -> dict:
+    """cached _viewport_network: 90s success cache per rounded
+    viewport+zoom (stale 15min). Empty hub lists are never
+    cached — a viewport with no seeded hubs retries next time."""
+    key = ("network", round(float(south), 2), round(float(west), 2),
+           round(float(north), 2), round(float(east), 2),
+           round(float(zoom), 1), exclude_country, exclude_station, at)
+    return _response_cache.get_or_fetch(
+        key, NETWORK_CACHE_TTL_SECONDS,
+        lambda: _viewport_network(south, west, north, east, zoom,
+                                  exclude_country, exclude_station, at),
+        stale_ttl=900.0,
+        should_cache=lambda v: bool(v.get("hubs")))
 
 
 # ------------------------------------------------- station graph batch
@@ -1927,13 +2058,13 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
             unattempted = [c for c in pool + remaining
                            if c["key"] not in attempted_keys]
             if unattempted:
-                _route_wave(_interleave(unattempted[:14]))
+                _route_wave(_interleave(unattempted[:16]))
             if len([r for r in routed
                     if r["shared_stations"] >= 1]) < 4 and pool:
                 budget_seconds = min(budget_cap, max(
                     budget_seconds,
                     (time.monotonic() - started) + 2.0))
-                _route_wave(pool[:14])
+                _route_wave(pool[:16])
 
         # Selection: reserve reverse slots first, then fill by
         # score under direction caps, then any remaining by score.

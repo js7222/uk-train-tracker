@@ -1,0 +1,177 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>UK Train Tracker</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="stylesheet" href="/static/dashboard.css?v=__ASSET_V__"></head><body>
+<h1>UK Train Tracker</h1>
+<div id="banner" class="banner demo" style="display:none"></div>
+<div class="tab-row">
+<button class="tab" id="tab-live" onclick="showPane('live',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">Live board</button>
+<button class="tab" id="tab-service" onclick="showPane('service',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">Service details</button>
+<button class="tab" id="tab-history" onclick="showPane('history',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">History &amp; stats</button>
+<button class="tab" id="tab-it" onclick="showPane('it',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">Italy</button>
+<button class="tab" id="tab-be" onclick="showPane('be',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">Belgium</button>
+<button class="tab" id="tab-de" onclick="showPane('de',this)" disabled aria-disabled="true" title="Disabled for now — coming back to this later">Germany</button>
+<button class="tab active" id="tab-track" onclick="showPane('track',this)">Track a train</button>
+</div>
+<div id="pane-live" class="pane">
+<h2>Live board</h2>
+<p><label>Station: <input id="stationSearch" placeholder="e.g. Horsham" size="20" oninput="searchStations()"></label>
+<span id="searchResults"></span></p>
+<p><label>CRS: <input id="crs" value="HRH" size="4"></label>
+<label>To (optional): <input id="toCrs" size="4" placeholder="VIC"></label>
+<label>Rows: <input id="rows" type="number" value="10" min="1" max="50" style="width:60px"></label></p>
+<p>
+<button onclick="loadBoard('departure')">Departures</button>
+<button onclick="loadBoard('arrival')">Arrivals</button>
+<label><input type="checkbox" id="autoRefresh" checked> Auto-refresh every minute</label>
+</p>
+<p><small>Last updated: <span id="updated">—</span></small></p>
+<div id="board"></div>
+<h3>Watchlist — stations polled every 5 minutes</h3>
+<div id="watchlist"></div>
+<p><button onclick="addWatch()">Watch this station</button></p>
+</div>
+
+<div id="pane-service" class="pane">
+<h2>Service details</h2>
+<p><label>Service ID: <input id="serviceId" size="40" placeholder="e.g. DEMO-HRH-2030-0"></label>
+<button onclick="loadService()">Show calling points</button></p>
+<p><small>Click a service's ID on the live board to fill this in. Demo IDs start with DEMO-.</small></p>
+<div id="service"></div>
+</div>
+
+<div id="pane-history" class="pane">
+<h2>History &amp; stats</h2>
+<p><label>Station CRS: <input id="histCrs" value="HRH" size="4"></label>
+<label>Date: <input id="histDate" type="date"></label>
+<button onclick="loadHistory()">Show snapshots</button>
+<button onclick="loadStats()">Show stats (last 7 days)</button></p>
+<div id="histStats"></div>
+<div id="histTable"></div>
+</div>
+
+<div id="pane-it" class="pane">
+<h2>Italy — live boards, no account needed</h2>
+<p class="banner demo">ViaggiaTreno (Trenitalia/RFI) — unofficial, undocumented API; may change without notice. Covers Trenitalia and regional RFI operators, NOT Italo.</p>
+<p><label>Station: <input id="itStationSearch" placeholder="e.g. Milano, Roma" size="22" oninput="countrySearch('it')"></label>
+<span id="itSearchResults"></span></p>
+<p><label>Station ID: <input id="itStation" value="S01700" size="20"></label>
+<label>Rows: <input id="itRows" type="number" value="10" min="1" max="50" style="width:60px"></label></p>
+<p>
+<button onclick="countryLoadBoard('it','departure')">Departures</button>
+<button onclick="countryLoadBoard('it','arrival')">Arrivals</button>
+<label><input type="checkbox" id="itAutoRefresh" checked> Auto-refresh every minute</label>
+</p>
+<p><small>Italy uses S-codes (e.g. S01700 Milano Centrale, S08409 Roma Termini). Last updated: <span id="itUpdated">—</span></small></p>
+<div id="itBoard"></div>
+<h3>Service details</h3>
+<p><label>Service ID: <input id="itServiceId" size="40" placeholder="e.g. IT:S01700:9552:1796425200000"></label>
+<button onclick="countryLoadService('it')">Show calling points</button></p>
+<div id="itService"></div>
+</div>
+
+<div id="pane-be" class="pane">
+<h2>Belgium — live boards, no account needed</h2>
+<p class="banner demo">iRail (SNCB/NMBS) — community JSON API, no key. Rate limit 3 req/sec.</p>
+<p><label>Station: <input id="beStationSearch" placeholder="e.g. Brussels, Antwerp" size="22" oninput="countrySearch('be')"></label>
+<span id="beSearchResults"></span></p>
+<p><label>Station ID: <input id="beStation" value="Brussels-South" size="20"></label>
+<label>Rows: <input id="beRows" type="number" value="10" min="1" max="50" style="width:60px"></label></p>
+<p>
+<button onclick="countryLoadBoard('be','departure')">Departures</button>
+<button onclick="countryLoadBoard('be','arrival')">Arrivals</button>
+<label><input type="checkbox" id="beAutoRefresh" checked> Auto-refresh every minute</label>
+</p>
+<p><small>Belgium uses station names (e.g. Brussels-South). Last updated: <span id="beUpdated">—</span></small></p>
+<div id="beBoard"></div>
+<h3>Service details</h3>
+<p><label>Service ID: <input id="beServiceId" size="40" placeholder="e.g. BE.NMBS.IC3120"></label>
+<button onclick="countryLoadService('be')">Show calling points</button></p>
+<div id="beService"></div>
+</div>
+
+<div id="pane-de" class="pane">
+<h2>Germany — live boards, no account needed</h2>
+<p class="banner demo">db.transport.rest (Deutsche Bahn HAFAS) — free, no key, community proxy, best-effort. <strong>Not verified live from this server</strong>: live checks repeatedly fail with the connection closing, so German boards may return a 502. No data is faked.</p>
+<p><label>Station: <input id="deStationSearch" placeholder="e.g. Berlin, München" size="22" oninput="countrySearch('de')"></label>
+<span id="deSearchResults"></span></p>
+<p><label>Station ID: <input id="deStation" value="8011160" size="20"></label>
+<label>Rows: <input id="deRows" type="number" value="10" min="1" max="50" style="width:60px"></label></p>
+<p>
+<button onclick="countryLoadBoard('de','departure')">Departures</button>
+<button onclick="countryLoadBoard('de','arrival')">Arrivals</button>
+<label><input type="checkbox" id="deAutoRefresh" checked> Auto-refresh every minute</label>
+</p>
+<p><small>Germany uses numeric stop IDs (e.g. 8011160 Berlin Hbf). Last updated: <span id="deUpdated">—</span></small></p>
+<div id="deBoard"></div>
+<h3>Service details</h3>
+<p><label>Service ID: <input id="deServiceId" size="40" placeholder="e.g. DE:1|123456|0|81|..."></label>
+<button onclick="countryLoadService('de')">Show calling points</button></p>
+<div id="deService"></div>
+</div>
+
+<div id="pane-track" class="pane active">
+<div class="track-mode-toggle" role="group" aria-label="Train or station view">
+<button id="trainModeBtn" class="active" aria-pressed="true" onclick="setTrackMode('train')">Train</button>
+<button id="stationModeBtn" aria-pressed="false" onclick="setTrackMode('station')">Station</button>
+</div>
+<form id="trackSearch" class="track-search" onsubmit="submitTrackSearch(event)">
+<div class="track-search-field"><label for="trackSearchInput">Station or train number</label>
+<input id="trackSearchInput" placeholder="e.g. Treviso or RJ 84" autocomplete="off" oninput="trackSearchInputChanged()">
+<button type="button" id="trackSearchClear" class="track-search-clear" style="display:none" onclick="clearTrackSearch()" aria-label="Clear search">×</button></div>
+<button type="submit" class="track-search-action">Search</button>
+</form>
+<div id="trackHint" style="display:none"><span>Type a station (Treviso) or a train number with its station (RJ 84 Venezia), then tap a result.</span><button type="button" aria-label="Dismiss hint" onclick="dismissTrackHint()">×</button></div>
+<div id="wakeNote" style="display:none" aria-live="polite">Waking up the server…</div>
+<div id="trackSearchResults" aria-live="polite"></div>
+<div class="track-controls" id="trackControls">
+<span>View: <button id="mapViewBtn" class="viewbtn active" onclick="setTrackView('map')">Map</button>
+<button id="lineViewBtn" class="viewbtn" onclick="setTrackView('line')">Line</button></span>
+<label><input type="checkbox" id="showOthersToggle" checked onchange="setTrackToggles()"> Other trains</label>
+<label id="showBranchesWrap"><input type="checkbox" id="showBranchesToggle" onchange="setTrackToggles()"> Branches</label>
+<label><input type="checkbox" id="showStationsToggle" checked onchange="setTrackToggles()"> Other stations</label>
+<span class="zoom-controls" role="group" aria-label="Zoom: more detail in, less out"><button type="button" id="zoomOutBtn" aria-label="Zoom out — fewer, most relevant trains" onclick="diagramZoomStep(-1)">−</button><button type="button" id="zoomInBtn" aria-label="Zoom in — more trains and detail" onclick="diagramZoomStep(1)">+</button></span>
+<span class="spacer"></span>
+<span class="jump-to"><label>Jump to <input type="date" id="replayDate" onchange="replaySeek()" aria-label="Replay date"></label>
+<label><input type="time" id="replayTime" onchange="replaySeek()" aria-label="Replay time"></label></span>
+</div>
+<div class="replay-panel" aria-label="Replay controls">
+<div class="replay-meta"><span id="replayClock" aria-live="polite">Live</span><span id="replayDayLabel"></span></div>
+<input id="replaySlider" type="range" min="0" max="0" step="1" value="0" aria-label="Replay time slider" oninput="replaySliderInput()" onchange="replaySliderChange()" onkeydown="replaySliderKeydown(event)" onpointercancel="replaySliderChange()">
+<div class="replay-scale"><span id="replayStartLabel">00:00</span><span>Now</span></div>
+<div class="replay-actions">
+<button id="replayPlayBtn" onclick="toggleReplayPlay()">Pause</button>
+<label><select id="replaySpeed" onchange="setReplaySpeed()" aria-label="Replay speed"><option value="1">1×</option><option value="5">5×</option><option value="15">15×</option><option value="60">60×</option></select></label>
+<button id="replayLiveBtn" class="active" onclick="goLive()">Live</button>
+<span class="replay-hint">Drag left to rewind, right to fast-forward. Release at Now for realtime.</span>
+</div>
+</div>
+<div id="beDisturbances" style="display:none"><h3>Disruptions in Belgium</h3><div id="beDisturbancesList"></div></div>
+<div id="trackInfo"><p>Search for a station or train number — e.g. Treviso, or RJ 84 Venezia.</p></div>
+<div id="trackDiagram">
+<div id="trackMap"></div>
+<div id="trackLine" style="display:none"><div id="trackLineInner"></div></div>
+<span class="line-zoom-controls" id="lineZoomControls" role="group" aria-label="Line diagram zoom"><button type="button" id="lineZoomOutBtn" aria-label="Zoom line diagram out" onclick="diagramZoomStep(-1)">−</button><button type="button" class="line-fit-btn" id="lineFitBtn" aria-label="Fit line diagram" onclick="lineZoomFit()">Fit</button><button type="button" id="lineZoomInBtn" aria-label="Zoom line diagram in" onclick="diagramZoomStep(1)">+</button></span>
+<div id="diagramStatusSlot"><p id="diagramStatus" style="display:none" aria-live="polite"></p><p id="lodHint" style="display:none" aria-live="polite"><small></small></p><p id="trackUpdating" style="display:none" aria-live="polite"><small>Updating…</small></p></div>
+<p id="trackSpreadNote" style="display:none"><small>Overlapping trains spread apart.</small></p>
+<p class="legend"><span class="legend-item"><span class="sw legend-line" style="background:#0b2a6b"></span><span id="legendRoute1">tracked route</span></span>
+<span class="legend-item" id="legendRoute2Item"><span class="sw legend-line" style="background:#60a5fa"></span><span id="legendRoute2">other route</span></span>
+<span class="legend-item" id="legendYourTrain"><span class="sw legend-train legend-train-tracked"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="4,3 21,12 4,21" fill="#f97316" stroke="#0b2a6b" stroke-width="2.5" stroke-linejoin="round"/></svg></span>your train</span>
+<span class="legend-item"><span class="sw legend-train"><svg viewBox="0 0 24 24" aria-hidden="true"><polygon points="4,3 21,12 4,21" fill="#f97316" stroke="#fff" stroke-width="1.5" stroke-linejoin="round"/></svg></span><span id="legendOtherTrain">other train</span></span>
+<span class="legend-item" id="legendStopUpcoming"><span class="sw legend-station"></span><span id="legendStopUpcomingText">upcoming stop</span></span>
+<span class="legend-item" id="legendStopPassed"><span class="sw legend-station legend-station-passed"></span>already passed</span>
+<span class="legend-item"><span class="sw legend-station legend-station-small"></span>other station</span>
+<span class="legend-item" id="legendApproxItem"><span class="sw legend-line legend-line-dashed"></span>dashed = approximate route between stops</span></p>
+<div id="trackFallback" class="track-fallback" style="display:none"></div>
+</div>
+<div id="trackDetails" style="display:none"></div>
+<div id="trackStops" style="display:none"><h3>Stops</h3><div id="stopsList"></div></div>
+<p><small><a href="#" onclick="toggleDebugPanel();return false;">Debug</a></small></p>
+<div id="debugPanel" style="display:none;font-family:monospace;font-size:12px;white-space:pre-wrap"></div>
+<div id="trackNearby"><h3>Other trains nearby</h3><div id="nearbyList"><p>No train selected yet.</p></div></div>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="/static/dashboard.js?v=__ASSET_V__"></script>
+</body></html>

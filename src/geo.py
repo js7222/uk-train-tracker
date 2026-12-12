@@ -569,16 +569,23 @@ _MAJOR_STATIONS = {
     "clapham junction", "birmingham new street",
     "manchester piccadilly", "leeds", "edinburgh waverley",
     "glasgow central", "brighton", "gatwick airport", "reading",
+    "bristol temple meads", "cardiff central", "newcastle", "york",
     # Belgium / Germany / Austria / Switzerland / France / Spain
     "brussels south", "brussels central", "brussels north",
     "antwerp central", "ghent sint pieters", "liege guillemins",
     "berlin hbf", "munchen hbf", "hamburg hbf",
     "frankfurt main hbf", "koln hbf", "stuttgart hbf",
+    "dusseldorf hbf", "hannover hbf", "leipzig hbf",
     "wien hbf", "salzburg hbf", "innsbruck hbf", "graz hbf",
     "linz donau hbf", "zurich hb", "bern", "geneve", "basel sbb",
-    "paris gare de lyon", "paris nord", "lyon part dieu",
-    "marseille saint charles", "madrid atocha", "barcelona sants",
-    "valencia joaquin sorolla", "sevilla santa justa",
+    "lausanne", "luzern", "lugano",
+    "paris gare de lyon", "paris gare du nord", "paris nord",
+    "paris montparnasse", "lyon part dieu", "marseille saint charles",
+    "bordeaux saint jean", "lille europe", "lille flandres",
+    "strasbourg", "toulouse matabiau", "nantes", "nice ville",
+    "madrid atocha", "madrid chamartin", "barcelona sants",
+    "valencia joaquin sorolla", "valencia nord", "sevilla santa justa",
+    "zaragoza delicias", "malaga maria zambrano", "bilbao abando",
 }
 _TIER2_WORDS = ("centrale", "central", "hbf", "hauptbahnhof",
                 "termini", "airport", "aeroporto", "centraal",
@@ -790,6 +797,75 @@ _DOT_IMPORTANCE: dict[str, int] = {
     'uk:wolverhampton': 2, 'uk:worcester foregate street': 2, 'uk:wrexham general': 3, 'uk:york': 2,
 }
 
+# Zoom-tier refinements for UK/EU major hubs & local branches
+# (Gemini cleanup, Dec 2026 — verified against the repo seed
+# tables; tier 1 = show zoomed out, tier 4 = local, zoom in).
+_DOT_IMPORTANCE.update({
+    'ch:lausanne': 1, 'ch:lugano': 1, 'ch:luzern': 1, 'es:bilbao abando': 1,
+    'es:madrid chamartin': 1, 'es:malaga maria zambrano': 1,
+    'es:valencia nord': 1, 'es:zaragoza delicias': 1,
+    'fr:bordeaux saint jean': 1, 'fr:lille europe': 1,
+    'fr:lyon part dieu': 1, 'fr:marseille saint charles': 1, 'fr:nantes': 1,
+    'fr:nice ville': 1, 'fr:paris gare du nord': 1,
+    'fr:paris montparnasse': 1, 'fr:strasbourg': 1,
+    'fr:toulouse matabiau': 1, 'uk:aberystwyth': 4, 'uk:andover': 4,
+    'uk:bodmin parkway': 4, 'uk:bridgend': 4, 'uk:bristol temple meads': 1,
+    'uk:canterbury west': 4, 'uk:cardiff central': 1, 'uk:carmarthen': 4,
+    'uk:chippenham': 4, 'uk:didcot parkway': 4, 'uk:eastleigh': 4,
+    'uk:exeter central': 4, 'uk:fareham': 4, 'uk:folkestone central': 4,
+    'uk:hastings': 4, 'uk:havant': 4, 'uk:kidderminster': 4,
+    'uk:leamington spa': 4, 'uk:liskeard': 4, 'uk:llandudno junction': 4,
+    'uk:neath': 4, 'uk:newbury': 4, 'uk:newcastle': 1, 'uk:newton abbot': 4,
+    'uk:redditch': 4, 'uk:rhyl': 4, 'uk:solihull': 4, 'uk:st austell': 4,
+    'uk:stroud': 4, 'uk:telford central': 4, 'uk:tiverton parkway': 4,
+    'uk:totnes': 4, 'uk:truro': 4, 'uk:westbury': 4,
+    'uk:wrexham general': 4, 'uk:york': 1,
+})
+
+
+# Verified board codes for major hubs (from darwin / europe /
+# france / austria / spain / switzerland seed tables) so clicking
+# or /api/network resolves immediately without an extra search.
+_DOT_CODES: dict[str, str] = {
+    "it:roma termini": "S08409",
+    "it:milano centrale": "S01700", "it:napoli centrale": "S09218",
+    "it:venezia s lucia": "S02593", "it:venezia santa lucia": "S02593",
+    "it:venezia mestre": "S02589", "it:torino porta nuova": "S00243",
+    "it:firenze smn": "S00343", "it:firenze santa maria novella": "S00343",
+    "it:bologna centrale": "S00402", "it:verona porta nuova": "S00616",
+    "it:genova piazza principe": "S00820", "it:bari centrale": "S01111",
+    "it:trieste centrale": "S03317", "it:treviso centrale": "S02712",
+    "it:ancona": "S07113", "it:reggio calabria centrale": "S11781",
+    "de:berlin hbf": "8011160", "de:munchen hbf": "8000261",
+    "de:hamburg hbf": "8002549", "de:frankfurt main hbf": "8000105",
+    "de:koln hbf": "8000207", "de:stuttgart hbf": "8000096",
+    "de:dusseldorf hbf": "8000086", "de:leipzig hbf": "8010205",
+    "de:hannover hbf": "8000152",
+    "at:wien hbf": "8103000", "at:salzburg hbf": "8100002",
+    "at:innsbruck hbf": "8100108", "at:linz donau hbf": "8100013",
+    "at:graz hbf": "8100173", "at:klagenfurt hbf": "8100085",
+    "at:villach hbf": "8100147",
+    "ch:zurich hb": "8503000", "ch:bern": "8507000",
+    "ch:geneve": "8501008", "ch:basel sbb": "8500010",
+    "ch:luzern": "8505000", "ch:lugano": "8505300",
+    "ch:lausanne": "8501120", "ch:winterthur": "8506000",
+    "ch:st gallen": "8506302",
+    "fr:paris gare de lyon": "87686006", "fr:paris gare du nord": "87271007",
+    "fr:paris montparnasse": "87391003", "fr:paris est": "87113001",
+    "fr:paris saint lazare": "87384008", "fr:paris austerlitz": "87547000",
+    "fr:lyon part dieu": "87723197", "fr:marseille saint charles": "87751008",
+    "fr:bordeaux saint jean": "87581009", "fr:nantes": "87481002",
+    "fr:lille flandres": "87286005", "fr:lille europe": "87223263",
+    "fr:strasbourg": "87212027", "fr:nice ville": "87756056",
+    "fr:toulouse matabiau": "87611004", "fr:montpellier saint roch": "87773002",
+    "es:madrid puerta de atocha almudena grandes": "60000",
+    "es:madrid atocha": "60000", "es:madrid chamartin": "17000",
+    "es:barcelona sants": "71801", "es:valencia joaquin sorolla": "03216",
+    "es:valencia nord": "65000", "es:sevilla santa justa": "51003",
+    "es:malaga maria zambrano": "54413", "es:zaragoza delicias": "04040",
+    "es:bilbao abando": "13200", "es:a coruna": "31412",
+}
+
 
 def _dot_tier(norm_name: str, has_code: bool) -> int:
     if norm_name in _MAJOR_STATIONS:
@@ -802,7 +878,8 @@ def _dot_tier(norm_name: str, has_code: bool) -> int:
 def _display_name(norm_name: str) -> str:
     if norm_name == "l aquila":
         return "L'Aquila"
-    return " ".join(w if len(w) <= 2 else w.capitalize()
+    return " ".join("St" if w == "st"
+                    else (w if len(w) <= 2 else w.capitalize())
                     for w in norm_name.split())
 
 
@@ -819,19 +896,20 @@ def station_dots() -> list[dict]:
             code: str | None = None) -> None:
         if not norm or lat is None or lon is None:
             return
+        resolved_code = code or _DOT_CODES.get(f"{country}:{norm}") or ""
         key = (country, norm)
         existing = dots.get(key)
-        if existing and (existing.get("code") or not code):
+        if existing and (existing.get("code") or not resolved_code):
             return
+        tier = _dot_tier(norm, bool(resolved_code))
         dots[key] = {
             "name": _display_name(norm), "country": country,
             "lat": round(float(lat), 5), "lon": round(float(lon), 5),
-            "code": code or "",
-            "tier": _dot_tier(norm, bool(code)),
+            "code": resolved_code,
+            "tier": tier,
             "imp": _DOT_IMPORTANCE.get(
                 f"{country}:{norm}",
-                1 if _dot_tier(norm, bool(code)) == 1
-                else 3 if _dot_tier(norm, bool(code)) == 2 else 5),
+                1 if tier == 1 else 3 if tier == 2 else 5),
         }
 
     for country, table in _NORM_SEED.items():
@@ -861,8 +939,8 @@ def station_dots() -> list[dict]:
     for d in dots.values():
         place = (d["country"], round(d["lat"], 3), round(d["lon"], 3))
         cur = by_place.get(place)
-        if cur is None or (d["imp"], not d["code"]) < \
-                (cur["imp"], not cur["code"]):
+        if cur is None or (d["imp"], 0 if d["code"] else 1) < \
+                (cur["imp"], 0 if cur["code"] else 1):
             by_place[place] = d
     return sorted(by_place.values(),
                   key=lambda d: (d["imp"], d["country"], d["name"]))

@@ -1,0 +1,192 @@
+#trackMap{height:480px;width:100%;border:1px solid #888;border-radius:6px}
+/* Phone: never full-screen, so the page stays scrollable around
+   the map (one-finger drag on the map itself pans the map). */
+@media (max-width:600px){#trackMap{height:60vh;min-height:320px;max-height:480px}}
+.track-fallback{border:1px solid #888;border-radius:6px;padding:10px}
+.nearby-row{padding:6px 10px;border:1px solid #ccc;border-radius:4px;margin:4px 0;cursor:pointer}
+.nearby-row:hover{background:#eef}
+#trackStops{margin:10px 0}
+.board-table,.stops-table{table-layout:fixed;width:100%;max-width:100%;font-size:13px}
+.board-table td,.board-table th,.stops-table td,.stops-table th{box-sizing:border-box;padding:4px 5px;overflow-wrap:anywhere;vertical-align:top}
+.board-sub{display:block;font-size:12px;color:#555}
+.board-status{font-weight:bold}
+.board-col-train{width:17%}.board-col-time{width:23%}.board-col-place{width:47%}.board-col-platform{width:13%}
+.stops-col-stop{width:37%}.stops-col-time{width:17%}.stops-col-platform{width:12%}.stops-col-status{width:17%}
+.stop-row{cursor:pointer}
+.stop-row:hover{background:#eef}
+.stop-passed{opacity:.45}
+.stop-next{background:#dbeafe;font-weight:bold}
+.stop-next:hover{background:#bfdbfe}
+.stop-origin .stop-name,.stop-destination .stop-name{font-weight:bold}
+.stop-name{overflow-wrap:anywhere}
+.stop-tag{display:inline-block;margin-left:6px;padding:0 6px;border-radius:8px;background:#2563eb;color:#fff;font-size:11px;font-weight:bold;vertical-align:1px;white-space:nowrap}
+.stop-passed .stop-tag{background:#94a3b8}
+button.viewbtn{padding:6px 14px;margin-right:4px;border:1px solid #888;border-radius:6px;background:#eee}
+button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-weight:bold}
+#trackDiagram{position:relative}
+#trackLine{position:relative;border:1px solid #888;border-radius:6px;overflow:hidden;background:#fbfdff;touch-action:none;cursor:grab}
+#trackLine.line-zoomed{touch-action:none;cursor:grab}
+#trackLine.line-zoomed:active{cursor:grabbing}
+/* Very long/branching routes widen past the container and
+   scroll (by design, unclipped). Make that obvious: a visible
+   scrollbar plus edge shading while there is more to see. */
+#trackLine.line-scrollable{box-shadow:inset -18px 0 14px -12px rgba(11,42,107,.45),inset 18px 0 14px -12px rgba(11,42,107,.45)}
+#trackLine::-webkit-scrollbar{height:10px}
+#trackLine::-webkit-scrollbar-thumb{background:#94a3b8;border-radius:5px}
+#trackLine::-webkit-scrollbar-track{background:#e2e8f0}
+#trackLineInner{position:relative;height:170px;transform-origin:0 0;will-change:transform}
+.track-line{position:absolute;left:20px;right:20px;top:60px;height:4px;background:#2563eb;border-radius:2px}
+.line-dot{position:absolute;cursor:pointer;transform:translate(-50%,-50%)}
+/* One marker language everywhere: stations are small hollow
+   circles; trains are orange triangles pointing the way they
+   travel. No blue shade coding — the only station variation is
+   a subtle fade once the tracked train has passed, plus a halo
+   ring on the selected/hub station. */
+/* Counter-scale: --lzc = fitScale/scale, set by
+   applyLineTransform, so text/shapes stay the same SCREEN size
+   at any zoom (James 12:55) — only positions spread. */
+#trackLineInner .station-marker,#trackLineInner .station-hollow{width:calc(9px*var(--lzc,1));height:calc(9px*var(--lzc,1));border-width:calc(2px*var(--lzc,1))}
+#trackLineInner .station-marker.line-station-small{width:calc(7px*var(--lzc,1));height:calc(7px*var(--lzc,1))}
+#trackLineInner .line-station-hub{width:calc(11px*var(--lzc,1));height:calc(11px*var(--lzc,1));box-shadow:0 0 0 calc(2px*var(--lzc,1)) #fff,0 0 0 calc(4px*var(--lzc,1)) #0b2a6b}
+#trackLineInner .line-train{width:calc(15px*var(--lzc,1));height:calc(15px*var(--lzc,1))}
+#trackLineInner .line-train-tracked{width:calc(20px*var(--lzc,1));height:calc(20px*var(--lzc,1))}
+#trackLineInner .station-graph-label,#trackLineInner .line-train-label,#trackLineInner .line-label,#trackLineInner .branch-label,#trackLineInner .line-row-label{font-size:calc(11px*var(--lzc,1));line-height:calc(13px*var(--lzc,1))}
+.station-marker,.station-hollow{box-sizing:border-box;width:9px;height:9px;border-radius:50%;background:#fff;border:2px solid #2563eb}
+.station-marker.line-station-small{width:7px;height:7px}
+.line-station-passed{opacity:.42;border-color:#94a3b8;background:#f8fafc}
+.line-station-selected,.line-station-hub{box-shadow:0 0 0 3px #fff,0 0 0 5px #0b2a6b}
+.train-marker{background:transparent;border:none;box-shadow:none;line-height:0}
+.train-marker svg{display:block;width:100%;height:100%;overflow:visible;pointer-events:none}
+.nearby-train-icon.train-direction-left svg{transform:rotate(180deg)}
+.line-train{width:15px;height:15px;z-index:3}
+.line-train-tracked{width:20px;height:20px;z-index:4}
+/* Not yet departed: shown at its origin terminus, faded so it
+   reads as waiting to leave rather than running. */
+.train-not-departed{opacity:.6}
+.nearby-train-icon{display:inline-block;width:14px;height:14px;vertical-align:-2px;margin-right:5px;line-height:0}
+.nearby-train-icon svg{display:block;width:100%;height:100%}
+/* Leaflet divIcons: strip Leaflet's default white box. */
+.map-station-icon,.map-train-icon{background:transparent;border:none}
+.map-station-marker{display:block;box-sizing:border-box;width:14px;height:14px;border-radius:50%;background:#fff;border:2px solid #2563eb;cursor:pointer}
+.map-station-marker.map-station-small{width:11px;height:11px}
+.map-station-marker.line-station-passed{opacity:.42;border-color:#94a3b8;background:#f8fafc}
+.map-station-marker.line-station-selected,.map-station-marker.line-station-hub{box-shadow:0 0 0 3px #fff,0 0 0 5px #0b2a6b}
+.map-train-marker{display:block;line-height:0;cursor:pointer;filter:drop-shadow(0 1px 1px rgba(0,0,0,.35))}
+.map-train-marker svg{display:block;width:100%;height:100%;overflow:visible}
+.line-row-label{position:absolute;font-size:11px;line-height:13px;font-weight:bold;color:#333;white-space:nowrap}
+.branch-line{position:absolute;height:3px;border-radius:2px}
+.branch-connector{position:absolute;height:3px;border-radius:2px;transform-origin:0 50%}
+.branch-label{position:absolute;font-size:11px;line-height:13px;font-weight:bold;overflow-wrap:break-word}
+/* Station-view graph: shared segments are single edges between
+   station nodes; branches fork/merge at shared stations. */
+.station-graph-edge{position:absolute;border-radius:2px;transform-origin:0 50%;z-index:0}
+.station-graph-node{z-index:2}
+.station-graph-label{position:absolute;font-size:11px;line-height:13px;text-align:center;overflow-wrap:break-word;color:#333;pointer-events:none;z-index:5;text-shadow:0 0 3px #fbfdff,0 0 3px #fbfdff,0 1px 2px #fbfdff}
+.line-zoom-controls{position:absolute;top:8px;right:8px;z-index:1001;display:none;gap:4px}
+.line-zoom-controls button{min-width:40px;min-height:40px;padding:6px 10px;font-size:18px;line-height:1;border:1px solid #888;border-radius:6px;background:rgba(255,255,255,.94);box-shadow:0 1px 4px rgba(0,0,0,.18)}
+.line-zoom-controls button:disabled{opacity:.4;cursor:not-allowed}
+.line-zoom-controls .line-fit-btn{font-size:13px;font-weight:bold}
+.station-graph-label-hub{font-weight:bold;color:#0b2a6b;z-index:6;background:rgba(251,253,255,.82);border-radius:4px}
+
+.line-label{position:absolute;transform:translateX(-50%);font-size:11px;line-height:13px;text-align:center;width:72px;overflow-wrap:break-word;color:#333}
+.line-train-label{position:absolute;transform:translateX(-50%);font-size:11px;line-height:13px;font-weight:bold;text-align:center;width:72px;white-space:nowrap;color:#b45309}
+#trackSearchResults div{padding:6px 4px;cursor:pointer}
+#trackSearchResults div:hover{background:#eef}
+#trackSearchResults div.search-status{cursor:default;color:#555;font-size:14px}
+#trackSearchResults div.search-status:hover{background:none}
+#trackSearchResults div.search-group-head{cursor:default;font-weight:bold;color:#0b2a6b;padding:10px 4px 2px}
+#trackSearchResults div.search-group-head:hover{background:none}
+#trackSearchResults div.search-chips{cursor:default;display:flex;flex-wrap:wrap;gap:6px;padding:6px 4px}
+#trackSearchResults div.search-chips:hover{background:none}
+#trackSearchResults .search-chip{border:1px solid #94a3b8;border-radius:999px;background:#fff;padding:4px 12px;cursor:pointer;font-size:14px}
+#trackSearchResults .search-chip.active{background:#0b2a6b;color:#fff;border-color:#0b2a6b}
+#trackSearchResults div.search-more{color:#0b2a6b;font-size:14px}
+#trackHint{display:flex;gap:8px;align-items:flex-start;margin:6px 0;color:#334155;font-size:14px}
+#trackHint button{padding:0 6px;line-height:1.4}
+#wakeNote,#trackUpdating,#diagramStatus{margin:6px 0;color:#475569;font-size:14px}
+.loading-note{color:#475569}
+.skeleton-row{height:14px;margin:8px 0;border-radius:4px;background:linear-gradient(90deg,#e2e8f0,#f1f5f9,#e2e8f0);background-size:200% 100%;animation:skeleton-pulse 1.2s ease-in-out infinite}
+@keyframes skeleton-pulse{0%{background-position:100% 0}100%{background-position:-100% 0}}
+.track-mode-toggle{display:flex;gap:0;margin:12px 0 8px}
+.track-mode-toggle button{flex:1;padding:9px 14px;border:1px solid #888;background:#eee;font-size:16px}
+.track-mode-toggle button:first-child{border-radius:6px 0 0 6px}
+.track-mode-toggle button:last-child{border-radius:0 6px 6px 0}
+.track-mode-toggle button + button{border-left:none}
+.track-mode-toggle button.active{background:#2563eb;color:#fff;border-color:#2563eb;font-weight:bold}
+/* Search field (layout inspiration: National Rail "Plan a
+   Journey", our own palette): one joined bordered rounded
+   field, small label inside the top, borderless input, clear
+   × when text is present, one big action button below. */
+.track-search{display:flex;flex-direction:column;gap:8px;margin:8px 0}
+.track-search-field{position:relative;border:1px solid #888;border-radius:8px;background:#fff;padding:6px 40px 7px 10px}
+.track-search-field label{display:block;font-size:12px;color:#475569}
+.track-search-field input{width:100%;box-sizing:border-box;border:none;padding:1px 0;font-size:16px;background:transparent;color:inherit}
+.track-search-field input:focus{outline:none}
+.track-search-field:focus-within{box-shadow:inset 0 0 0 2px #2563eb}
+.track-search-clear{position:absolute;right:4px;top:50%;transform:translateY(-50%);width:32px;height:32px;padding:0;border:none;border-radius:50%;background:transparent;color:#475569;font-size:20px;line-height:1;cursor:pointer}
+.track-search-clear:hover{background:#eef}
+.track-search-action{padding:12px 18px;border:1px solid #2563eb;border-radius:8px;background:#2563eb;color:#fff;font-size:17px;font-weight:bold;cursor:pointer}
+.track-search-action:hover{background:#1d4ed8}
+.track-controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:8px 0}
+.track-controls .spacer{flex:1}
+.zoom-controls{display:inline-flex;gap:4px;align-items:center}
+.zoom-controls button{min-width:40px;min-height:40px;padding:6px 10px;font-size:18px;line-height:1;border:1px solid #888;border-radius:6px;background:#eee}
+.zoom-controls button:disabled{opacity:.4;cursor:not-allowed}
+#lodHint{margin:0;color:#475569}
+#diagramStatusSlot{min-height:46px;margin:4px 0}
+#diagramStatusSlot p{margin:0;line-height:20px}
+.lod-label{background:rgba(255,255,255,.85);border:1px solid #cbd5e1;border-radius:4px;padding:0 4px;font-size:11px;font-weight:bold;color:#b45309;box-shadow:none}
+.lod-label:before{display:none}
+.ferry-label-visible{display:block;background:rgba(255,255,255,.95);border:1.5px solid #b45309;border-radius:5px;padding:2px 7px;font-size:13px;font-weight:bold;color:#92400e;white-space:nowrap;box-shadow:0 1px 4px rgba(0,0,0,.25);z-index:1200}
+.ferry-label-marker{background:none;border:none}
+.station-graph-label.ferry-label-visible{font-size:12px;text-align:center}
+#trackLineInner .station-graph-label.ferry-label-visible{font-size:calc(12px*var(--lzc,1));line-height:calc(15px*var(--lzc,1))}
+.lod-station-label{color:#0b2a6b;font-weight:normal}
+.jump-to{display:inline-flex;gap:4px;align-items:center;white-space:nowrap}
+.jump-to input{min-width:0}
+.replay-panel{margin:8px 0 10px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc}
+.replay-panel.replay-active{border:2px solid #b45309;background:#fffbeb}
+.replay-panel.replay-active #replayClock{color:#92400e}
+.replay-meta{display:flex;justify-content:space-between;gap:10px;align-items:baseline;flex-wrap:wrap}
+#replayClock{font-weight:bold;font-size:15px}
+#replayDayLabel{color:#555;font-size:12px}
+#replaySlider{display:block;width:100%;margin:8px 0 2px;accent-color:#2563eb}
+.replay-scale{display:flex;justify-content:space-between;color:#555;font-size:12px}
+.replay-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px}
+.replay-actions .replay-hint{color:#555;font-size:12px}
+#replayLiveBtn.active{background:#15803d;border-color:#15803d;color:#fff;font-weight:bold}
+.board-filters{display:flex;gap:12px;flex-wrap:wrap;margin:8px 0}
+.board-filters input{max-width:190px}
+#trackDetails{border:1px solid #888;border-radius:6px;padding:10px;margin:10px 0;background:#fff}
+#trackDetails table{margin-top:6px}
+.detail-row{cursor:pointer}.detail-row:hover{background:#eef}
+.legend{display:flex;flex-wrap:wrap;gap:4px 16px;align-items:center;font-size:12px;color:#333;margin:6px 0}
+.legend .legend-item{display:inline-flex;align-items:center;gap:4px;white-space:nowrap}
+.legend .sw{display:inline-block;vertical-align:middle;margin:0}
+.legend .legend-line{width:16px;height:4px;border-radius:2px}
+.legend .legend-line-dashed{height:0;border-top:3px dashed #0b2a6b;background:transparent}
+.legend .legend-train{width:15px;height:15px;line-height:0}
+.legend .legend-train-tracked{width:19px;height:19px}
+.legend .legend-train svg{display:block;width:100%;height:100%;overflow:visible}
+.legend .legend-station{box-sizing:border-box;width:12px;height:12px;border-radius:50%;background:#fff;border:2px solid #2563eb}
+.legend .legend-station-passed{background:#f8fafc;border-color:#94a3b8;opacity:.42}
+.legend .legend-station-small{width:8px;height:8px}
+.other-station-dot{display:block;border-radius:50%;background:#e2e8f0;border:2px solid #64748b;box-sizing:border-box;cursor:pointer;margin:auto}
+.other-station-dot-tier1{background:#fff;border-color:#334155}
+.other-station-icon{display:flex;align-items:center;justify-content:center;background:transparent;border:none;cursor:pointer}
+html{scrollbar-gutter:stable}
+body{font-family:system-ui,sans-serif;max-width:900px;margin:2em auto;padding:0 1em}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 10px;text-align:left}
+th{background:#f0f0f0}
+.banner{padding:6px 10px;border-radius:6px;margin:.7em 0;font-weight:bold;font-size:14px}
+.banner.demo{background:#fff3cd;border:1px solid #e6c200}
+.banner.live{background:#d4edda;border:1px solid #28a745}
+.pane{display:none}.pane.active{display:block}
+.tab-row{display:flex;flex-wrap:wrap;gap:4px}
+button.tab{padding:8px 16px;cursor:pointer;border:1px solid #888;border-radius:6px 6px 0 0;background:#eee;white-space:nowrap}
+button.tab.active{background:#fff;font-weight:bold;border-bottom-color:#fff}
+button.tab:disabled{opacity:.45;cursor:not-allowed}
+.cancelled{color:#c00;font-weight:bold}.late{color:#b60}.ontime{color:#080}
+input,select{padding:6px;margin:2px}button{padding:6px 12px;cursor:pointer}
+#searchResults div{padding:4px;cursor:pointer}#searchResults div:hover{background:#eef}
+small{color:#555}

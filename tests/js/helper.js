@@ -1,8 +1,9 @@
-// Shared jsdom harness helper. The page under test is extracted
-// fresh from app.py's DASHBOARD_HTML on every run, so the JS
-// regression tests always exercise the committed frontend —
-// never a stale snapshot (the old /tmp harnesses loaded a
-// page.html copy that silently aged).
+// Shared jsdom harness helper. The page under test is assembled
+// fresh from static/dashboard.html + static/dashboard.js on every
+// run, so the JS regression tests always exercise the committed
+// frontend — never a stale snapshot (the old /tmp harnesses loaded
+// a page.html copy that silently aged, and the pre-extraction
+// helper parsed app.py's DASHBOARD_HTML, which no longer exists).
 const fs = require('fs');
 const path = require('path');
 
@@ -21,20 +22,19 @@ function summary(label) {
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 function dashboardHtml() {
-  // Evaluate the Python string literal properly (escapes and
-  // all) instead of slicing raw source, which corrupts \' etc.
-  const {execFileSync} = require('child_process');
-  const appPy = path.join(__dirname, '..', '..', 'app.py');
-  const code = 'import ast,sys;'
-    + 'tree=ast.parse(open(sys.argv[1]).read());'
-    + '[sys.stdout.write(ast.literal_eval(n.value))'
-    + ' for n in tree.body if isinstance(n,ast.Assign)'
-    + ' and any(getattr(t,"id","")=="DASHBOARD_HTML"'
-    + ' for t in n.targets)]';
-  const html = execFileSync('python3', ['-W', 'ignore', '-c', code, appPy],
-    {encoding: 'utf8', maxBuffer: 8 * 1024 * 1024});
-  if (!html.includes('trackLineInner')) {
-    throw new Error('DASHBOARD_HTML extraction failed');
+  // Shell + script from static/, with the asset cache-buster
+  // resolved the same way app.py does (SHA-256 of css+js).
+  const crypto = require('crypto');
+  const root = path.join(__dirname, '..', '..');
+  const css = fs.readFileSync(path.join(root, 'static', 'dashboard.css'), 'utf8');
+  const js = fs.readFileSync(path.join(root, 'static', 'dashboard.js'), 'utf8');
+  const digest = crypto.createHash('sha256')
+    .update(css).update(js).digest('hex').slice(0, 10);
+  let html = fs.readFileSync(
+    path.join(root, 'static', 'dashboard.html'), 'utf8');
+  html = html.replace(/__ASSET_V__/g, digest);
+  if (!html.includes('trackLineInner') || !js.includes('trackLineInner')) {
+    throw new Error('static dashboard extraction failed');
   }
   return html;
 }
@@ -48,6 +48,14 @@ function loadPage({fetch: fetchStub, hash, width}) {
     () => '<script>' + leaflet.replace(/<\/script>/g, '<\\/script>')
       + '</script>');
   html = html.replace(/<link[^>]*leaflet[^>]*>/, '');
+  // jsdom does not fetch external scripts: inline the dashboard
+  // JS (same file the server serves at /static/dashboard.js).
+  const js = fs.readFileSync(
+    path.join(__dirname, '..', '..', 'static', 'dashboard.js'), 'utf8');
+  html = html.replace(
+    /<script src="\/static\/dashboard\.js[^"]*"><\/script>/,
+    () => '<script>' + js.replace(/<\/script>/g, '<\\/script>')
+      + '</script>');
   const dom = new JSDOM(html, {
     url: 'http://localhost/' + (hash || ''),
     runScripts: 'dangerously', pretendToBeVisual: true,
