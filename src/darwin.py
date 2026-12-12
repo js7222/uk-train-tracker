@@ -308,6 +308,36 @@ _ARRDEP_SERVICES: dict = {}
 _ARRDEP_SERVICE_TTL = 120.0
 
 
+# Darwin serviceID trailing segment is the board station's TIPLOC
+# (7 chars, underscore-padded), NOT its name: "11597348VICTRIC_"
+# is London Victoria, "11595476THBDGS__" is Three Bridges,
+# "11597578ECROYDN_" is East Croydon. Collected from live
+# GetArrDepBoardWithDetails boards on 12 Dec 2026 for every
+# station in FALLBACK_STATIONS / demo routes that had services
+# (Dorking, Faygate and Redhill had none at the time, so they
+# rely on the name fallback below). A station can have several
+# TIPLOCs (Clapham Junction CLPHMJC/CLPHMJM, London Bridge
+# LNDNBDC/LNDNBDE, St Pancras STPANCI/STPXBOX).
+_SERVICE_ID_TIPLOCS = {
+    "BEDFDM": "BDM", "BHAMNWS": "BHM", "BLFR": "BFR",
+    "BLNGHM": "BIL", "BOGNORR": "BOG", "BRGHTN": "BTN",
+    "CANONST": "CST", "CHCHSTR": "CCH", "CHRSTSH": "CHH",
+    "CHRX": "CHX", "CLPHMJC": "CLJ", "CLPHMJM": "CLJ",
+    "CRAWLEY": "CRW", "EBOURNE": "EBN", "ECROYDN": "ECR",
+    "EDINBUR": "EDB", "EUSTON": "EUS", "GLGC": "GLC",
+    "GLGCLL": "GLC", "GTWK": "GTW", "GUILDFD": "GLD",
+    "HORSHAM": "HRH", "HOVE": "HOV", "HYWRDSH": "HHE",
+    "IFIELD": "IFI", "KNGX": "KGX", "LEWES": "LWS",
+    "LIVSTLL": "LST", "LNDNBDC": "LBG", "LNDNBDE": "LBG",
+    "LTLHMPT": "LIT", "LUTOAPY": "LTN", "MNCRPIC": "MAN",
+    "PADTLL": "PAD", "PADTON": "PAD", "PHBR": "PMH",
+    "PULBRO": "PUL", "SOTON": "SOU", "STANAIR": "SSD",
+    "STPANCI": "STP", "STPXBOX": "STP", "SVNOAKS": "SEV",
+    "THBDGS": "TBD", "VICTRIC": "VIC", "VICTRIE": "VIC",
+    "WATRLMN": "WAT", "WOKING": "WOK", "WORTHNG": "WRH",
+}
+
+
 def _norm_station_key(name: str) -> str:
     """Station name as it appears in a serviceID trailing segment:
     uppercased, no spaces or punctuation ("London Victoria" ->
@@ -318,13 +348,16 @@ def _norm_station_key(name: str) -> str:
 def _station_crs_from_service_id(service_id: str) -> str | None:
     """Board station CRS parsed from a serviceID trailing segment,
     e.g. "11597854HORSHAM_" -> "HRH". The segment is the board
-    station NAME, so it is mapped through the built-in station
-    list (plus demo-route destinations). None when unknown."""
+    station's TIPLOC (see _SERVICE_ID_TIPLOCS); the name lookup
+    below is only a fallback for stations with no recorded
+    TIPLOC. None when unknown."""
     token = str(service_id or "").strip()
-    match = re.match(r"^\d+([A-Z]+)_?$", token)
+    match = re.match(r"^\d+([A-Z]+)_*$", token)
     if not match:
         return None
     key = match.group(1)
+    if key in _SERVICE_ID_TIPLOCS:
+        return _SERVICE_ID_TIPLOCS[key]
     if not hasattr(_station_crs_from_service_id, "_lookup"):
         lookup: dict[str, str] = {}
         names = {crs: name for name, crs in FALLBACK_STATIONS}
@@ -333,8 +366,22 @@ def _station_crs_from_service_id(service_id: str) -> str | None:
                 names.setdefault(_crs, _name)
         for _crs, _name in names.items():
             lookup.setdefault(_norm_station_key(_name), _crs)
+            # "VICTORIA" without the "LONDON" prefix: a TIPLOC
+            # is a truncation of the short name, not the full
+            # one ("VICTRIC" is a prefix of VICTORIA, not of
+            # LONDONVICTORIA).
+            short = _norm_station_key(_name)
+            if short.startswith("LONDON"):
+                lookup.setdefault(short[len("LONDON"):], _crs)
         _station_crs_from_service_id._lookup = lookup  # type: ignore[attr-defined]
-    return _station_crs_from_service_id._lookup.get(key)  # type: ignore[attr-defined]
+    lookup = _station_crs_from_service_id._lookup  # type: ignore[attr-defined]
+    if key in lookup:
+        return lookup[key]
+    # Prefix of a known name (TIPLOC truncates at 7 chars).
+    for name_key, crs in lookup.items():
+        if name_key.startswith(key) or key.startswith(name_key):
+            return crs
+    return None
 
 
 def _arrdep_cache_service(raw: dict, board_crs: str, board_name: str) -> None:

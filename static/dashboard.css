@@ -165,6 +165,7 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 #replayDayLabel{color:#555;font-size:12px}
 #replaySlider{display:block;width:100%;margin:8px 0 2px;accent-color:#2563eb}
 .replay-scale{display:flex;justify-content:space-between;color:#555;font-size:12px}
+.replay-date-note{display:block;margin:4px 0 6px;color:#92400e;font-size:12px}
 .replay-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:6px}
 .replay-actions .replay-hint{color:#555;font-size:12px}
 #replayLiveBtn.active{background:#15803d;border-color:#15803d;color:#fff;font-weight:bold}

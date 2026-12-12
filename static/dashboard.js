@@ -1741,8 +1741,6 @@ function clearReplayUnlessFor(selectionKey) {
   stopReplayTimer();
   replay = null;
   replaySelectionKey = null;
-  document.getElementById('replayDate').value = '';
-  document.getElementById('replayTime').value = '';
   updateReplayControls();
 }
 // Does this route call at this station? Code/name match with
@@ -3128,31 +3126,46 @@ function selectedReplaySpeed() {
   const speed = el ? parseInt(el.value, 10) : 1;
   return [1, 5, 15, 60].indexOf(speed) >= 0 ? speed : 1;
 }
-// What the date/time fields hold, as a timestamp (null when no date
-// is set). The fields are the user's statement of intent: a past
-// time there means replay, whether they press Play or Track. They
-// are read in the same timezone as the slider/readout.
+// What the date field holds, as a timestamp (null when no date
+// is set). Jump-to is ONE date box (James, 12 Dec 2026: two
+// boxes looked like a range, and the time box was redundant):
+// the time of day comes from the clock already on screen — the
+// replay clock when scrubbing, otherwise now — so picking a
+// date jumps to that date at the current time of day, and the
+// slider sets the time within the day. Read in the same
+// timezone as the slider/readout.
 function replayInputsMs() {
-  const date = document.getElementById('replayDate').value;
-  const time = document.getElementById('replayTime').value || '00:00';
+  const dateEl = document.getElementById('replayDate');
+  const date = dateEl ? dateEl.value : '';
   if (!date) return null;
   const d = date.split('-').map(Number);
-  const t = time.split(':').map(Number);
-  if (d.length !== 3 || d.some(isNaN) || t.some(isNaN)) return null;
-  return zonedDateTimeToMs(d[0], d[1], d[2], t[0] || 0, t[1] || 0,
-    t[2] || 0, replayTimeZone());
+  if (d.length !== 3 || d.some(isNaN)) return null;
+  const clockMs = replay ? replay.atMs : Date.now();
+  const t = zonedParts(clockMs, replayTimeZone());
+  return zonedDateTimeToMs(d[0], d[1], d[2], t.hour, t.minute,
+    t.second, replayTimeZone());
+}
+// Replay is today-only: live Darwin/boards have no historical
+// data, so a past date cannot be replayed. Show that plainly
+// in the replay panel instead of silently doing nothing.
+function showReplayDateNote() {
+  const el = document.getElementById('replayDateNote');
+  if (!el) return;
+  el.textContent = 'Replay is for today only — past dates aren\u2019t available.';
+  el.style.display = '';
+}
+function hideReplayDateNote() {
+  const el = document.getElementById('replayDateNote');
+  if (el) el.style.display = 'none';
 }
 function syncReplayInputs(ms) {
   const dateEl = document.getElementById('replayDate');
-  const timeEl = document.getElementById('replayTime');
-  if (!dateEl || !timeEl) return;
+  if (!dateEl) return;
   // Never overwrite a precise jump the user is typing.
-  if (document.activeElement === dateEl
-      || document.activeElement === timeEl) return;
+  if (document.activeElement === dateEl) return;
   const p = zonedParts(ms, replayTimeZone());
   const pad = n => String(n).padStart(2, '0');
   dateEl.value = p.year + '-' + pad(p.month) + '-' + pad(p.day);
-  timeEl.value = pad(p.hour) + ':' + pad(p.minute);
 }
 // Position of a train at a clock time, mirroring the server's
 // interpolation (route.py): at a station within 2 minutes of its
@@ -3304,6 +3317,12 @@ function updateReplayControls() {
   }
   const startEl = document.getElementById('replayStartLabel');
   if (startEl) startEl.textContent = formatZonedTime(startMs, timeZone, false);
+  // The slider spans the day so far: midnight to now, never
+  // beyond now (James, 12 Dec 2026). The end label is the
+  // literal word "Now" — the max is recomputed every tick, so
+  // the label must say what the bound actually is.
+  const endEl = document.getElementById('replayEndLabel');
+  if (endEl) endEl.textContent = 'Now';
   btn.textContent = !replay || replay.playing ? 'Pause' : 'Play';
   btn.setAttribute('aria-label', !replay
     ? 'Pause live time' : replay.playing ? 'Pause replay' : 'Play replay');
@@ -3314,8 +3333,12 @@ function updateReplayControls() {
   }
   if (replay) {
     document.getElementById('replaySpeed').value = String(replay.speed);
-    syncReplayInputs(replay.atMs);
   }
+  // The single Jump-to date box always shows the selected date:
+  // today in Live mode, the replay date while replaying (James,
+  // 12 Dec 2026). syncReplayInputs skips the box while the user
+  // is typing in it.
+  syncReplayInputs(replay ? replay.atMs : nowMs);
 }
 function stopReplayTimer() {
   if (replay && replay.timer) { clearInterval(replay.timer); replay.timer = null; }
@@ -3491,20 +3514,28 @@ function goLive() {
   stopReplayTimer();
   replay = null;
   replaySelectionKey = null;
-  document.getElementById('replayDate').value = '';
-  document.getElementById('replayTime').value = '';
+  hideReplayDateNote();
   updateReplayControls();
   refreshLivePositionsFromData();
   updateHash();
   reanchorActiveView();
 }
-// Changing the date/time fields is a precise jump: it re-seeks an
+// Changing the date field is a precise jump: it re-seeks an
 // active replay (preserving play state) or enters replay paused
 // at that moment. Positions move immediately; nearby/boards then
-// re-anchor cache-aware in the background.
+// re-anchor cache-aware in the background. Replay is today-only
+// (live boards have no historical data): a past date shows a
+// plain note and leaves the view alone, instead of silently
+// doing nothing.
 function replaySeek() {
+  hideReplayDateNote();
   const atMs = replayInputsMs();
   if (atMs == null) return;
+  if (atMs < startOfZonedDayMs(Date.now(), replayTimeZone())) {
+    showReplayDateNote();
+    syncReplayInputs(Date.now());
+    return;
+  }
   applyReplay(atMs, replay ? replay.speed : selectedReplaySpeed(),
     replay ? replay.playing : false);
 }
@@ -6726,6 +6757,7 @@ function renderStationPlaceholder() {
       interactive: false})
     .addTo(trackLayerGroup);
   trackMapStationMarkers.push({marker: marker, expectedTs: null,
+    name: trackSelected.name,
     isSel: false, isHub: true, small: false, passedShown: false});
   trackMap.invalidateSize();
   renderOtherStationDots();
@@ -6915,6 +6947,120 @@ function clearOfHubLabel(display) {
   try { out = trackMap.containerPointToLatLng([pt.x, newY]); }
   catch (e) { return display; }
   return [out.lat, out.lng];
+}
+// Train-label / station-label collision (12 Dec 2026, East
+// Croydon): a train's permanent label sits above its triangle,
+// and a train at a station puts that label straight over the
+// station's name — the OSM tile prints the name just above the
+// station point, and the app's own station tooltip does the
+// same, so every drawn station point counts as a keep-clear
+// box whether or not the app gave it a permanent label at this
+// tier. A label that would overlap one is flipped below its
+// triangle; if that side collides too it drops to hover-only,
+// so no station name is ever obscured. Triangles never move —
+// this is labels only.
+function stationLabelBoxesPx() {
+  const boxes = [];
+  const hub = hubLabelBoxPx();
+  if (hub) boxes.push(hub);
+  const add = (lat, lon, name) => {
+    if (!validLatLon([lat, lon]) || !name) return;
+    let p;
+    try { p = trackMap.latLngToContainerPoint([lat, lon]); }
+    catch (e) { return; }
+    const halfW = Math.min(110, Math.max(34,
+      (String(name).length * 6.5 + 12) / 2));
+    boxes.push({left: p.x - halfW, right: p.x + halfW,
+      top: p.y - 34, bottom: p.y - 4});
+  };
+  (trackMapStationMarkers || []).forEach(m => {
+    const ll = m.marker && m.marker.getLatLng
+      && m.marker.getLatLng();
+    if (ll) add(ll.lat, ll.lng, m.name);
+  });
+  // Other-station dots carry their name in the marker title.
+  try {
+    if (otherStationLayer && otherStationLayer.eachLayer) {
+      otherStationLayer.eachLayer(layer => {
+        if (layer && layer.getLatLng && layer.options
+            && layer.options.title) {
+          const ll = layer.getLatLng();
+          add(ll.lat, ll.lng, layer.options.title);
+        }
+      });
+    }
+  } catch (e) { /* dots layer not up yet */ }
+  return boxes;
+}
+function trainLabelBoxPx(pt, text, direction) {
+  // lod-label: 11px bold, ~6.5px/char + padding, ~19px tall.
+  // Leaflet puts a 'top' tooltip's bottom edge ~12px above the
+  // marker point (20px triangle + gap), a 'bottom' tooltip's
+  // top edge ~12px below it.
+  const w = Math.min(260, Math.max(30,
+    String(text).length * 6.5 + 10));
+  const h = 19;
+  return direction === 'bottom'
+    ? {left: pt.x - w / 2, right: pt.x + w / 2,
+       top: pt.y + 12, bottom: pt.y + 12 + h}
+    : {left: pt.x - w / 2, right: pt.x + w / 2,
+       top: pt.y - 12 - h, bottom: pt.y - 12};
+}
+function boxesOverlapPx(a, b, margin) {
+  const m = margin || 0;
+  return a.left - m < b.right && a.right + m > b.left
+    && a.top - m < b.bottom && a.bottom + m > b.top;
+}
+// 'top' (default), 'bottom' (flipped clear of a station name)
+// or null (both sides collide: hover-only).
+function trainLabelDirection(display, text) {
+  if (!trackMap || !display) return 'top';
+  let pt;
+  try { pt = trackMap.latLngToContainerPoint(display); }
+  catch (e) { return 'top'; }
+  if (!pt || !isFinite(pt.x) || !isFinite(pt.y)) return 'top';
+  const boxes = stationLabelBoxesPx();
+  if (!boxes.length) return 'top';
+  const hits = dir => boxes.some(b => boxesOverlapPx(
+    trainLabelBoxPx(pt, text, dir), b, 2));
+  if (!hits('top')) return 'top';
+  if (!hits('bottom')) return 'bottom';
+  return null;
+}
+function trainLabelTooltipOptions(display, text) {
+  const dir = trainLabelDirection(display, text);
+  if (!dir) return {};
+  return {permanent: true, direction: dir, className: 'lod-label',
+    interactive: false};
+}
+// Map label for a train (12 Dec 2026, East Croydon): UK trains
+// show their destination ("Brighton") instead of the cryptic
+// operator rsid ("TL444000") or bare RID digits ("11587639") —
+// the rsid means nothing to a passenger reading the map, the
+// destination does. Only when the destination is known, from
+// data already in the payload (board service destination /
+// route destination); otherwise the old label stands, never
+// an invented one. Other countries keep their train numbers.
+// Board table, nearby list and line view keep boardServiceLabel
+// / t.label — the destination is already a column there.
+function mapTrainLabel(t) {
+  const route = (t && t.route) || {};
+  if (route.country === 'uk') {
+    const dest = (t && t.service && t.service.destination)
+      || route.destination || '';
+    if (dest) return dest;
+  }
+  return (t && t.label) || '';
+}
+function mapTrainTooltipText(t, tier) {
+  const lbl = mapTrainLabel(t);
+  const route = (t && t.route) || {};
+  const dest = (t && t.service && t.service.destination)
+    || route.destination || '';
+  const suffix = t && t.notDeparted ? ' (not yet departed)' : '';
+  if (tier >= 3) return lbl + suffix;
+  if (dest && lbl === dest) return lbl + suffix;
+  return lbl + (dest ? ' \u2192 ' + dest : '') + suffix;
 }
 // One marker for a collapsed cluster (spreadTrainPositions
 // groups with collapsed:true): a train triangle with a "+n"
@@ -7942,6 +8088,7 @@ function renderTrackMap(r, fit, others) {
           .addTo(trackLayerGroup);
         trackMapStationMarkers.push({marker: marker,
           expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
+          name: s.name,
           isSel: !!isSel, isHub: false, small: true,
           passedShown: !!s.passed});
       });
@@ -7975,6 +8122,7 @@ function renderTrackMap(r, fit, others) {
     }
     trackMapStationMarkers.push({marker: marker,
       expectedTs: s.expected_ts != null ? s.expected_ts : s.scheduled_ts,
+      name: s.name,
       isSel: !!isSel, isHub: false, small: ownStopSmall,
       passedShown: !!s.passed});
   });
@@ -8023,17 +8171,15 @@ function renderTrackMap(r, fit, others) {
     const t = trains[i];
     const pos = displayPos[i];
     if (!pos || !validLatLon([pos.lat, pos.lon])) return;
+    const tipText = mapTrainTooltipText(t, tier);
     const marker = L.marker(display,
       {icon: mapTrainIcon(t.route, pos.progress, t.isTracked,
          t.notDeparted),
        // Tracked on top, then same-route (on the main line),
        // then branch trains.
        zIndexOffset: t.isTracked ? 2000 : t.kind === 'same' ? 1500 : 1000})
-      .bindTooltip((tier >= 3 ? t.label
-          : t.label + ' → ' + t.route.destination)
-          + (t.notDeparted ? ' (not yet departed)' : ''),
-        tier >= 3 ? {permanent: true, direction: 'top',
-          className: 'lod-label', interactive: false} : {})
+      .bindTooltip(tipText,
+        tier >= 3 ? trainLabelTooltipOptions(display, tipText) : {})
       .on('click', guardedMarkerClick(() => trackTrain(t.route.service_id, null,
         hintFromRoute(t.route))))
       .addTo(trackLayerGroup);
@@ -8330,6 +8476,7 @@ function renderStationLinesMap(fit) {
           + (n.isHub ? ' lod-hub-label' : ''), interactive: false});
     }
     trackMapStationMarkers.push({marker: marker, expectedTs: null,
+      name: n.name,
       isSel: false, isHub: n.isHub, small: !n.isHub,
       passedShown: false});
   });
@@ -8354,13 +8501,12 @@ function renderStationLinesMap(fit) {
       if (!pos || !validLatLon([pos.lat, pos.lon])) return;
       display = clearOfHubLabel(display);
       drawnTrains++;
+      const tipText = mapTrainTooltipText(t, tier);
       const marker = L.marker(display,
         {icon: mapTrainIcon(t.route, pos.progress, false),
          zIndexOffset: 1000})
-        .bindTooltip(tier >= 3 ? t.label
-            : t.label + ' → ' + t.route.destination,
-          tier >= 3 ? {permanent: true, direction: 'top',
-            className: 'lod-label', interactive: false} : {})
+        .bindTooltip(tipText,
+          tier >= 3 ? trainLabelTooltipOptions(display, tipText) : {})
         .on('click', guardedMarkerClick(() => trackTrain(t.route.service_id, null,
         hintFromRoute(t.route))))
         .addTo(trackLayerGroup);
@@ -10255,6 +10401,18 @@ function setReplayFromHash(params) {
   if (!isNaN(atMs)) {
     let speed = parseInt(params.get('speed') || '1', 10) || 1;
     if ([1, 5, 15, 60].indexOf(speed) < 0) speed = 1;
+    // A shared link to a past date cannot be replayed (today
+    // only): say so plainly and stay live instead of adopting
+    // a replay that shows nothing.
+    if (atMs < startOfZonedDayMs(Date.now(), replayTimeZone())) {
+      showReplayDateNote();
+      stopReplayTimer();
+      replay = null;
+      replaySelectionKey = null;
+      updateReplayControls();
+      return true;
+    }
+    hideReplayDateNote();
     const changed = !replay || replay.atMs !== atMs
       || replay.speed !== speed || replay.playing;
     stopReplayTimer();
@@ -10273,8 +10431,6 @@ function setReplayFromHash(params) {
   stopReplayTimer();
   replay = null;
   replaySelectionKey = null;
-  document.getElementById('replayDate').value = '';
-  document.getElementById('replayTime').value = '';
   document.getElementById('replaySpeed').value = '1';
   updateReplayControls();
   return changed;

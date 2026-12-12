@@ -133,6 +133,20 @@ def canonical_service_key(country: str, service_id) -> str:
             day = datetime.fromtimestamp(
                 ts_ms / 1000, ZoneInfo("Europe/Rome")).date()
             return f"IT:{parts[1]}:{parts[2]}:{day.isoformat()}"
+    if country == "uk":
+        # Darwin serviceIDs are "<RID><TIPLOC of the board
+        # station>" — the SAME train seen on two boards has two
+        # different ids ("11597347VICTRIC_" on the Victoria
+        # board, "11597347HORSHAM_" on the Horsham board).
+        # Exact-string keys let it appear twice in nearby
+        # (once routed at its true position, once board-filled
+        # at the board station) and eat two slots. The RID
+        # (leading digits) identifies the working for the day.
+        # Demo ids ("DEMO-HRH-1430-0") have no leading digits
+        # and key on the exact string as before.
+        m = re.match(r"^(\d+)", sid)
+        if m:
+            return f"UK:{m.group(1)}"
     return sid
 
 

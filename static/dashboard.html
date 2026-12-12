@@ -134,13 +134,13 @@
 <label><input type="checkbox" id="showLabelsToggle" checked onchange="setTrackToggles()"> Labels</label>
 <span class="zoom-controls" role="group" aria-label="Zoom: more detail in, less out"><button type="button" id="zoomOutBtn" aria-label="Zoom out — fewer, most relevant trains" onclick="diagramZoomStep(-1)">−</button><button type="button" id="zoomInBtn" aria-label="Zoom in — more trains and detail" onclick="diagramZoomStep(1)">+</button></span>
 <span class="spacer"></span>
-<span class="jump-to"><label>Jump to <input type="date" id="replayDate" onchange="replaySeek()" aria-label="Replay date"></label>
-<label><input type="time" id="replayTime" onchange="replaySeek()" aria-label="Replay time"></label></span>
+<span class="jump-to"><label>Jump to <input type="date" id="replayDate" onchange="replaySeek()" aria-label="Replay date — jump to a date"></label></span>
 </div>
 <div class="replay-panel" aria-label="Replay controls">
 <div class="replay-meta"><span id="replayClock" aria-live="polite">Live</span><span id="replayDayLabel"></span></div>
+<span id="replayDateNote" class="replay-date-note" style="display:none" aria-live="polite"></span>
 <input id="replaySlider" type="range" min="0" max="0" step="1" value="0" aria-label="Replay time slider" oninput="replaySliderInput()" onchange="replaySliderChange()" onkeydown="replaySliderKeydown(event)" onpointercancel="replaySliderChange()">
-<div class="replay-scale"><span id="replayStartLabel">00:00</span><span>Now</span></div>
+<div class="replay-scale"><span id="replayStartLabel">00:00</span><span id="replayEndLabel">Now</span></div>
 <div class="replay-actions">
 <button id="replayPlayBtn" onclick="toggleReplayPlay()">Pause</button>
 <label><select id="replaySpeed" onchange="setReplaySpeed()" aria-label="Replay speed"><option value="1">1×</option><option value="5">5×</option><option value="15">15×</option><option value="60">60×</option></select></label>

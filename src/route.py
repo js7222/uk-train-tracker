@@ -1765,14 +1765,28 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
         route_wide = n >= 10 or duration_h >= 3 or span_deg >= 3
         sample_indices: list[int] = []
         if route_wide:
-            for frac in (0.25, 0.5, 0.75):
+            # Five samples, not three: with only 1/4, 1/2, 3/4
+            # the stretch far from the tracked train got a
+            # single board — on Victoria -> Portsmouth with the
+            # tracked train near Horsham, the whole London end
+            # (Victoria -> Gatwick, the busiest stretch) had only
+            # the thin Horley board, so no Brighton-line train
+            # ever reached the candidate pool (James, 12 Dec
+            # 2026: "are there no services running between
+            # Croydon and Horley?"). 1/8 and 7/8 cover both ends.
+            for frac in (0.125, 0.25, 0.5, 0.75, 0.875):
                 target = round(frac * (n - 1))
                 # Nearest boardable stop to the fraction point.
+                # No distance guard vs the tracked segment: the
+                # old "within 2 of segment" guard excluded East
+                # Croydon (2 stops from Victoria) even though no
+                # local board covered it, so the London-end sample
+                # landed on thin Purley and no Brighton-line train
+                # ever reached the pool (James, 12 Dec 2026).
+                # dep_indices/sample_indices dedupe is enough.
                 for cand_idx in sorted(
                         range(n), key=lambda i: abs(i - target)):
                     if cand_idx in dep_indices or cand_idx in sample_indices:
-                        continue
-                    if abs(cand_idx - segment_idx) <= 2:
                         continue
                     if stations[cand_idx].get("code") or (
                             stations[cand_idx].get("country")
@@ -1987,6 +2001,31 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
                 pool_keys.add(cand["key"])
                 taken += 1
 
+        # Corridor trains whose terminus is off the tracked route
+        # (e.g. Victoria -> Brighton on a Victoria -> Portsmouth
+        # working) score far below exact same-route trains, so
+        # they never reach the pool on hint alone — yet they are
+        # the trains actually running on the shared stretch
+        # (James, 12 Dec 2026: "are there no services running
+        # between Croydon and Horley?"). Reserve one routing
+        # slot per board for the best off-route-terminus
+        # candidate from that board FIRST, before the sample
+        # reserves below fill the pool with same-direction
+        # trains (the pool cap used to be reached before this
+        # reserve ran at all).
+        for board_idx, _kind in board_specs:
+            if len(pool) >= candidates_cap:
+                break
+            for cand in ranked:
+                if cand["key"] in pool_keys:
+                    continue
+                if cand["board_idx"] != board_idx:
+                    continue
+                if cand["delta"] is not None:
+                    continue
+                pool.append(cand)
+                pool_keys.add(cand["key"])
+                break
         # Route-wide: reserve routing slots for the best
         # candidates from each sampled board first, so corridor
         # trains along the whole route are represented instead of
@@ -1994,7 +2033,7 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
         for sample_idx in sample_indices:
             taken_here = 0
             for cand in ranked:
-                if taken_here >= 3 or len(pool) >= candidates_cap:
+                if taken_here >= 2 or len(pool) >= candidates_cap:
                     break
                 if cand["board_idx"] != sample_idx \
                         or cand["key"] in pool_keys:
@@ -2197,6 +2236,30 @@ def build_nearby(country: str, service_id: str, at: int | None = None,
                                  or (r["shared_stations"] == 1 and r["active"]))]
         for item in reverse_eligible[:2]:
             if len(selected) < MAX_OTHERS:
+                _accept(item)
+        # Corridor reserve (James, 12 Dec 2026): trains that share
+        # a stretch of the tracked route but not its termini
+        # (Victoria -> Brighton on a Victoria -> Portsmouth
+        # working) score below exact same-route trains in every
+        # quarter, so score fill alone leaves whole stretches
+        # empty. Reserve one slot per route quarter for the best
+        # such train (shared>=3), before the far-by-quarter
+        # reserve — the trains actually running on each stretch
+        # stay represented, spread along the route.
+        corridor_by_quarter: dict[int, list] = {}
+        for item in by_score:
+            if id(item) in selected_ids \
+                    or item["match"] == "same-route" \
+                    or item["shared_stations"] < 3:
+                continue
+            quarter = min(3, int(item.get("main_pos", 0)
+                                 / max(1, n - 1) * 4))
+            corridor_by_quarter.setdefault(quarter, []).append(item)
+        for quarter in sorted(corridor_by_quarter):
+            if len(selected) >= MAX_OTHERS:
+                break
+            item = corridor_by_quarter[quarter][0]
+            if id(item) not in selected_ids:
                 _accept(item)
         if route_wide:
             # Spread along the route: reserve slots for the best
