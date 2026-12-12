@@ -460,6 +460,42 @@ def _arrdep_calling_point(cp: dict, now: datetime) -> dict:
     }
 
 
+def _select_portion_group(groups, match_name, match_crs, end):
+    """One calling-point group (one portion of a joining or
+    dividing train). Darwin returns one group per portion:
+    a Bognor portion and a Portsmouth portion joining at
+    Horsham, or one train dividing there into Portsmouth and
+    Bognor portions. Flattening every group drew the train
+    down ALL its portions at once — a fan of straight chords
+    radiating from the join/divide station (live 12 Dec 2026:
+    Bognor -> London Victoria drew Bognor->Horsham, then
+    jumped back to Portsmouth and drew Portsmouth->Horsham,
+    then Horsham->Victoria). Pick the group for the portion
+    the board row shows: previous groups match on their first
+    stop (the portion's origin), subsequent groups on their
+    last stop (the portion's destination). Fall back to the
+    first group when nothing matches."""
+    groups = [g for g in (groups or []) if isinstance(g, dict)]
+    if not groups:
+        return None
+    if len(groups) == 1:
+        return groups[0]
+
+    def _norm(v):
+        return re.sub(r"[^A-Z0-9]", "", str(v or "").upper())
+
+    want_name = _norm(match_name)
+    for g in groups:
+        cps = g.get("callingPoint") or []
+        if not cps:
+            continue
+        point = cps[0] if end == "first" else cps[-1]
+        if (want_name and _norm(point.get("locationName")) == want_name) \
+                or (match_crs and point.get("crs") == match_crs):
+            return g
+    return groups[0]
+
+
 def live_service_details(service_id: str) -> dict:
     """Live Darwin service details, derived from the ArrDep board
     — this product has NO GetServiceDetails endpoint (HTTP 500).
@@ -490,9 +526,16 @@ def live_service_details(service_id: str) -> dict:
     board_crs = entry["board_crs"]
     board_name = entry["board_name"]
     now = datetime.now(ZoneInfo("Europe/London"))
+    # One portion only (see _select_portion_group): the board
+    # row's origin portion before the board station, its
+    # destination portion after it.
+    origin_name, origin_crs = _loc_name(raw.get("origin")), _loc_crs(raw.get("origin"))
+    dest_name, dest_crs = _loc_name(raw.get("destination")), _loc_crs(raw.get("destination"))
     calling = []
-    for group in raw.get("previousCallingPoints") or []:
-        for cp in group.get("callingPoint") or []:
+    prev_group = _select_portion_group(
+        raw.get("previousCallingPoints"), origin_name, origin_crs, "first")
+    if prev_group is not None:
+        for cp in prev_group.get("callingPoint") or []:
             if isinstance(cp, dict):
                 calling.append(_arrdep_calling_point(cp, now))
     # The board station itself: departure side when present,
@@ -521,10 +564,21 @@ def live_service_details(service_id: str) -> dict:
         "arrived": bool(board_actual),
         "departed": bool(board_actual),
     })
-    for group in raw.get("subsequentCallingPoints") or []:
-        for cp in group.get("callingPoint") or []:
+    next_group = _select_portion_group(
+        raw.get("subsequentCallingPoints"), dest_name, dest_crs, "last")
+    if next_group is not None:
+        for cp in next_group.get("callingPoint") or []:
             if isinstance(cp, dict):
                 calling.append(_arrdep_calling_point(cp, now))
+    # A portion group can already end (or start) at the board
+    # station: drop consecutive duplicates so the route never
+    # doubles back on itself.
+    deduped = []
+    for cp in calling:
+        if deduped and cp.get("crs") and cp.get("crs") == deduped[-1].get("crs"):
+            continue
+        deduped.append(cp)
+    calling = deduped
     return {
         "source": "darwin",
         "service_id": raw.get("serviceID") or raw.get("serviceId")

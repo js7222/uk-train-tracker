@@ -1447,6 +1447,13 @@ def _station_board(country: str, station: dict, kind: str = "departure",
 
 def _route_label(country: str, service_id: str) -> str:
     """Short display label for a train, e.g. "IC542", "2978"."""
+    if country == "uk":
+        # Darwin serviceIDs are "11612583THBDGS__" (RID + board
+        # station): the RID digits are the closest thing to a
+        # train number, and the raw id must never be shown as a
+        # label (James, Three Bridges 12 Dec 2026).
+        m = re.match(r"(\d+)", service_id or "")
+        return m.group(1) if m else service_id
     if country == "be" and service_id.startswith("BE.NMBS."):
         return service_id[len("BE.NMBS."):]
     if country == "it":

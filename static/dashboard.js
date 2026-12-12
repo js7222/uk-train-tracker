@@ -994,6 +994,10 @@ let showBranches = false; // "Branches" toggle (Train view, Map +
                           // or hash branches=on.
 let showStations = true;  // "Other stations" toggle (never the
                           // tracked train's own stops — see below)
+let showLabels = true;   // "Labels" toggle (James, 12 Dec 2026):
+                         // map/line text labels on or off. Markers,
+                         // dots and triangles stay; only the text
+                         // goes. Default ON = current behaviour.
 // ------------------------------------------------- zoom level-of-detail
 // James: "When I zoom in I expect to see more trains and when I
 // zoom out less. Pick the ones that are most relevant i.e most
@@ -1588,6 +1592,13 @@ function clearTrackSelection() {
   d.innerHTML = '';
 }
 function applyTrackModeVisibility() {
+  // Labels toggle: a class on the diagram, not a re-render —
+  // the permanent Leaflet tooltips and line-view label divs
+  // are hidden by CSS, markers/dots/triangles untouched.
+  // The station heading and board table live outside
+  // #trackDiagram, so their text never goes away.
+  const diagram = document.getElementById('trackDiagram');
+  if (diagram) diagram.classList.toggle('hide-labels', !showLabels);
   const trainBtn = document.getElementById('trainModeBtn');
   const stationBtn = document.getElementById('stationModeBtn');
   if (trainBtn) {
@@ -2865,6 +2876,7 @@ function setTrackToggles() {
   showOthers = document.getElementById('showOthersToggle').checked;
   showBranches = document.getElementById('showBranchesToggle').checked;
   showStations = document.getElementById('showStationsToggle').checked;
+  showLabels = document.getElementById('showLabelsToggle').checked;
   applyTrackModeVisibility();
   // Re-draw from the data already loaded — no need to re-track.
   // If the others toggle was switched back on, reload the branches.
@@ -4722,7 +4734,7 @@ function selectStationBoardTrains(depsBoard, arrsBoard) {
   add(depsBoard, 'departure');
   add(arrsBoard, 'arrival');
   const describe = c => ({
-    label: c.service.uid || c.service.service_id,
+    label: boardServiceLabel(c.service),
     operator: c.service.operator, traffic: c.traffic,
     soonMins: c.soonMins, serviceId: c.service.service_id});
   // Distributed sampling, not just the six soonest (all
@@ -5512,7 +5524,7 @@ async function computeStationLinesInner(country, key, name, depsBoard,
   // Display rank of each board train (default tier draws top 12).
   const trainRank = new Map();
   rankByRelevance(boardTrains, t => ({
-    label: t.service.uid || t.service.service_id,
+    label: boardServiceLabel(t.service),
     operator: t.service.operator, traffic: t.traffic,
     soonMins: t.soonMins, serviceId: t.service.service_id}))
     .forEach((t, i) => trainRank.set(
@@ -5633,7 +5645,7 @@ async function computeStationLinesInner(country, key, name, depsBoard,
       return {route: route, kind: t.kind, service: t.service,
         traffic: t.traffic, soonMins: t.soonMins,
         fallback: !routed,
-        label: t.service.uid || trackLabel(country, route.service_id)};
+        label: boardServiceLabel(t.service) || trackLabel(country, route.service_id)};
     }).filter(Boolean);
     const realLines = lines.filter(Boolean);
     let useSpines = !realLines.length && spineLines.length;
@@ -6965,6 +6977,14 @@ function renderTrackFallback(r) {
 }
 function trackLabel(country, serviceId) {
   if (country === 'be' && serviceId.indexOf('BE.NMBS.') === 0) return serviceId.slice(8);
+  if (country === 'uk') {
+    // Darwin serviceIDs are "11612583THBDGS__" (RID + board
+    // station): the RID digits are the closest thing to a
+    // train number, and the raw id must never be shown as a
+    // label (James, Three Bridges 12 Dec 2026).
+    const m = /^(\d+)/.exec(serviceId || '');
+    return m ? m[1] : serviceId;
+  }
   if (country === 'it') {
     const parts = serviceId.split(':');
     if (parts.length === 4) return parts[2];
@@ -6986,6 +7006,22 @@ function trackLabel(country, serviceId) {
     if (parts.length >= 3) return parts[2];
   }
   return serviceId;
+}
+// Human label for a board service (station graph / nearby /
+// board table). Darwin services carry an operator rsid
+// (TL439600) when one exists; otherwise the RID digits from
+// the raw serviceID — never the raw "11612583THBDGS__"
+// itself. Other countries' uids are already human (train
+// numbers), so they pass through untouched.
+function boardServiceLabel(service) {
+  if (!service) return '';
+  if (service.rsid) return service.rsid;
+  const id = service.service_id || '';
+  if (/^\d+[A-Z]+_/.test(id)) {
+    const m = /^(\d+)/.exec(id);
+    return m ? m[1] : id;
+  }
+  return service.uid || id;
 }
 // Create the Leaflet map once; shared by the tracked-train view
 // and the station graph. It MUST start with a view: a viewless
@@ -7951,7 +7987,7 @@ function renderTrackMap(r, fit, others) {
   // or a drawn branch) — no-share trains and trains beyond the
   // branch cap stay in the nearby list. Clicking a triangle
   // tracks that train at once, same as clicking its table row.
-  const trains = [{kind: 'tracked', route: r, label: trackLabel(r.country, r.service_id), isTracked: true}]
+  const trains = [{kind: 'tracked', route: r, label: r.uid || trackLabel(r.country, r.service_id), isTracked: true}]
     .concat(fetched.filter(c => c.drawDot)
       .map(c => ({kind: c.cls.kind, route: c.route, label: c.label,
                   isTracked: false,
@@ -8356,6 +8392,115 @@ function renderStationLinesMap(fit) {
           spread: [0, 0], clusterCount: members.length});
       });
     // Truthful count: triangles actually drawn, not tier pool.
+    // Faded lines for route-less other trains (James, 12 Dec
+    // 2026: triangles floating with no line under them): a
+    // drawn train gets its route drawn faded — thin light blue
+    // at 0.4 opacity, clearly fainter than the tracked
+    // dark-blue line and the graph edges, so it reads as
+    // background, not as a second selected route — but ONLY
+    // when none of its route's consecutive station pairs is
+    // already covered by a drawn graph edge. Graph edges are
+    // compressed (pruned stops ride in e.via), so per-segment
+    // comparison would double-draw the same corridor with
+    // slightly different geometry. Geometry is the train's
+    // real route (filled stops + corridor expansion,
+    // sea-guarded, viewport-clipped), never a straight chord;
+    // a train with no derivable route (< 2 drawable points)
+    // stays lineless, and a train sharing a drawn route with
+    // another train draws nothing extra.
+    // Pairs are matched on EITHER code or normalised name:
+    // the same station can arrive with a code in one route
+    // and bare in another (Roma Ostiense is 'S08420' on a
+    // train route and code-less on a rep line), and a
+    // code-only comparison would call a drawn route
+    // uncovered and double-draw it (roma-live regression,
+    // 12 Dec 2026: the Fiumicino chain drawn twice).
+    const normKey = v => String(v || '').toLowerCase()
+      .replace(/[^a-z0-9]/g, '');
+    const pairKeysOf = (x, y) => {
+      const keys = new Set();
+      const cx = normKey(x.code), cy = normKey(y.code);
+      if (cx && cy) {
+        keys.add(cx < cy ? cx + '|' + cy : cy + '|' + cx);
+      }
+      const nx = normKey(x.name), ny = normKey(y.name);
+      if (nx && ny) {
+        keys.add(nx < ny ? nx + '|' + ny : ny + '|' + nx);
+      }
+      return keys;
+    };
+    const coveredPairs = new Set();
+    (graph.edges || []).forEach(e => {
+      const a = graph.nodeById.get(e.a);
+      const b = graph.nodeById.get(e.b);
+      if (!a || !b) return;
+      const seq = [a].concat(e.via || [], [b]);
+      for (let i = 1; i < seq.length; i++) {
+        pairKeysOf(seq[i - 1], seq[i])
+          .forEach(k => coveredPairs.add(k));
+      }
+    });
+    const drawnTrainIdx = new Set();
+    (trackMapTrainMarkers || []).forEach(m => {
+      if (m.clusterCount || !m.route) return;
+      const idx = trains.findIndex(t => t.route === m.route);
+      if (idx >= 0) drawnTrainIdx.add(idx);
+    });
+    drawnTrainIdx.forEach(idx => {
+      const route = trains[idx].route;
+      const stations = (route.stations || [])
+        .filter(s => s && (s.code || s.name));
+      if (stations.length < 2) return;
+      let hasLine = false;
+      for (let i = 1; i < stations.length; i++) {
+        const keys = pairKeysOf(stations[i - 1], stations[i]);
+        for (const k of keys) {
+          if (coveredPairs.has(k)) { hasLine = true; break; }
+        }
+        if (hasLine) break;
+      }
+      if (hasLine) return;
+      const rawPts = filledStationPoints(route.stations,
+        hub.country).filter(validLatLon);
+      if (rawPts.length < 2) return;
+      const expanded = expandCorridor(rawPts);
+      const pts0 = (expanded && expanded.pts) || rawPts;
+      // Corridor expansion can repeat the first point (the hub
+      // emitted twice at the start of a leg): a zero-length
+      // segment in the faded line would duplicate the same
+      // zero-length segment a graph edge already carries at
+      // the hub (roma-live regression, 12 Dec 2026).
+      const pts = [];
+      pts0.forEach(p => {
+        const last = pts[pts.length - 1];
+        if (!last || Math.abs(last[0] - p[0]) > 1e-9
+            || Math.abs(last[1] - p[1]) > 1e-9) pts.push(p);
+      });
+      if (pts.length < 2) return;
+      const clipped = [];
+      for (let i = 1; i < pts.length; i++) {
+        const seg = clipSegment(pts[i - 1], pts[i], 0.05);
+        if (!seg) continue;
+        if (!clipped.length
+            || Math.abs(clipped[clipped.length - 1][0] - seg[0][0]) > 1e-9
+            || Math.abs(clipped[clipped.length - 1][1] - seg[0][1]) > 1e-9) {
+          clipped.push(seg[0]);
+        }
+        clipped.push(seg[1]);
+      }
+      if (clipped.length < 2) return;
+      guardRuns(clipped).forEach(run => {
+        if (run.length < 2) return;
+        L.polyline(run, {color: '#60a5fa', weight: 2,
+          opacity: 0.4, interactive: false,
+          className: 'other-train-faded-line'})
+          .addTo(trackLayerGroup);
+      });
+      for (let i = 1; i < stations.length; i++) {
+        pairKeysOf(stations[i - 1], stations[i])
+          .forEach(k => coveredPairs.add(k));
+      }
+    });
     // Plus network-overlay trains, if the overlay has run:
     // otherwise every refresh tick re-rendering the station
     // lines overwrites the overlay's "Showing X of Y" back to
@@ -8890,7 +9035,7 @@ function renderLineView(r, others) {
     });
     return anchors.sort((a, b) => a.at - b.at);
   };
-  const trains = [{route: r, label: trackLabel(r.country, r.service_id),
+  const trains = [{route: r, label: r.uid || trackLabel(r.country, r.service_id),
     isTracked: true, kind: 'tracked', dirSign: 1,
     anchors: main.map((s, i) => ({at: i, x: mainX(i), y: mainY}))}];
   fetched.filter(c => c.drawDot).forEach(c => trains.push({
@@ -9559,7 +9704,7 @@ function boardRowHtml(country, s, kind) {
   return '<tr class="detail-row" data-service-id="'
     + String(s.service_id).replace(/"/g, '&quot;')
     + '" data-kind="' + kind + '">'
-    + '<td><strong>' + (s.uid || '—') + '</strong></td>'
+    + '<td><strong>' + (boardServiceLabel(s) || '—') + '</strong></td>'
     + '<td>' + s.scheduled
     + (dateLabel ? '<span class="board-sub board-date">'
       + dateLabel + '</span>' : '')
@@ -10014,6 +10159,7 @@ function updateHash() {
       p.set('others', showOthers ? 'on' : 'off');
       p.set('branches', showBranches ? 'on' : 'off');
       p.set('stations', showStations ? 'on' : 'off');
+      p.set('labels', showLabels ? 'on' : 'off');
       if (trackSelected && trackSelected.kind === 'station') {
         p.set('station', trackSelected.key);
         // Carry the display name so a reload/shared link shows
@@ -10185,9 +10331,13 @@ function applyHashState(hashString, initial) {
     if (initial || params.get('stations') != null) {
       showStations = params.get('stations') !== 'off';
     }
+    if (initial || params.get('labels') != null) {
+      showLabels = params.get('labels') !== 'off';
+    }
     document.getElementById('showOthersToggle').checked = showOthers;
     document.getElementById('showBranchesToggle').checked = showBranches;
     document.getElementById('showStationsToggle').checked = showStations;
+    document.getElementById('showLabelsToggle').checked = showLabels;
     const replayChanged = setReplayFromHash(params);
     // Suppress updateHash until the incoming selections replace
     // the old ones; otherwise showPane would write the old state

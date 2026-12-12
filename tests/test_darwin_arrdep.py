@@ -230,5 +230,128 @@ class ArrDepTestCase(unittest.TestCase):
         self.assertEqual(details["service_id"], "11597854HORSHAM_")
 
 
+class PortionsTestCase(unittest.TestCase):
+    """Joining/dividing trains (12 Dec 2026, Three Bridges).
+
+    Darwin returns one calling-point group per portion. The old
+    code flattened every group, so a Bognor + Portsmouth train
+    joining at Horsham drew Bognor->Horsham, jumped back to
+    Portsmouth, drew Portsmouth->Horsham, then Horsham->
+    Victoria: a fan of chords radiating from Horsham. Only
+    the portion the board row shows may be used. Fixture is
+    the real Three Bridges ArrDep payload (two services).
+    """
+    FIXTURE2 = os.path.join(
+        os.path.dirname(__file__), "fixtures",
+        "darwin-arrdep-portions.json")
+
+    def setUp(self):
+        with open(self.FIXTURE2) as fh:
+            self.fixture = json.load(fh)
+        self._old_key = os.environ.get("DARWIN_API_KEY")
+        os.environ["DARWIN_API_KEY"] = "test-key-never-real"
+        self._old_cache = darwin._darwin_cache
+        darwin._darwin_cache = TTLCache()
+        darwin._ARRDEP_SERVICES.clear()
+        self.calls = []
+
+        def fake_urlopen(req, timeout=None):
+            self.calls.append(req)
+            return _FakeResp(self.fixture)
+
+        self._patcher = mock.patch.object(
+            darwin.urllib.request, "urlopen", fake_urlopen)
+        self._patcher.start()
+
+    def tearDown(self):
+        self._patcher.stop()
+        darwin._darwin_cache = self._old_cache
+        darwin._ARRDEP_SERVICES.clear()
+        if self._old_key is None:
+            os.environ.pop("DARWIN_API_KEY", None)
+        else:
+            os.environ["DARWIN_API_KEY"] = self._old_key
+
+    def _points(self, service_id):
+        darwin.live_board("TBD", kind="arrival")
+        details = darwin.live_service_details(service_id)
+        return details["calling_points"]
+
+    def test_joining_train_uses_origin_portion_only(self):
+        # 11595475: Bognor + Portsmouth portions join at Horsham.
+        # Board row origin is Bognor Regis: 10 previous (Bognor
+        # .. Crawley) + Three Bridges + 6 subsequent (Gatwick ..
+        # Victoria) = 17, in travel order, no Portsmouth stop.
+        points = self._points("11595475THBDGS__")
+        names = [p["name"] for p in points]
+        self.assertEqual(len(points), 17)
+        self.assertEqual(names[0], "Bognor Regis")
+        self.assertEqual(names[-1], "London Victoria")
+        self.assertNotIn("Portsmouth Harbour", names)
+        self.assertNotIn("Chichester", names)
+        self.assertEqual(names.count("Horsham"), 1)
+        self.assertEqual(names.count("Three Bridges"), 1)
+        # Travel order: Bognor portion, then the board station,
+        # then the joint run north.
+        self.assertLess(names.index("Horsham"),
+                        names.index("Three Bridges"))
+        self.assertLess(names.index("Three Bridges"),
+                        names.index("Gatwick Airport"))
+
+    def test_dividing_train_uses_destination_portion_only(self):
+        # 11597344: one train divides at Horsham into Portsmouth
+        # and Bognor portions. Board row destination is
+        # Portsmouth Harbour: 6 previous (Victoria .. Gatwick)
+        # + Three Bridges + 15 subsequent (Crawley .. Portsmouth)
+        # = 22, no Bognor-portion stop.
+        points = self._points("11597344THBDGS__")
+        names = [p["name"] for p in points]
+        self.assertEqual(len(points), 22)
+        self.assertEqual(names[0], "London Victoria")
+        self.assertEqual(names[-1], "Portsmouth Harbour")
+        self.assertNotIn("Bognor Regis", names)
+        self.assertNotIn("Christs Hospital", names)
+        self.assertNotIn("Arundel", names)
+        self.assertEqual(names.count("Horsham"), 1)
+        self.assertLess(names.index("Horsham"),
+                        names.index("Barnham"))
+
+    def test_no_portion_jump_in_coordinates(self):
+        # The fan was a geometry bug: consecutive calling points
+        # jumped Portsmouth -> Horsham -> Portsmouth. With one
+        # portion, no consecutive pair may span the whole
+        # Portsmouth-Horsham gap twice in opposite directions:
+        # Horsham appears once, and the stop before it on the
+        # joining train is Christs Hospital (Bognor portion),
+        # not Chichester/Barnham from the Portsmouth portion.
+        points = self._points("11595475THBDGS__")
+        names = [p["name"] for p in points]
+        self.assertEqual(names[names.index("Horsham") - 1],
+                         "Christs Hospital")
+
+
+class RouteLabelTestCase(unittest.TestCase):
+    # Raw Darwin serviceIDs must never be shown as a label
+    # (James, Three Bridges 12 Dec 2026): the RID digits are
+    # the closest thing to a train number.
+    def test_uk_darwin_label_is_rid_digits(self):
+        from src.route import _route_label
+        self.assertEqual(_route_label("uk", "11612583THBDGS__"),
+                         "11612583")
+        self.assertEqual(_route_label("uk", "11595475THBDGS__"),
+                         "11595475")
+
+    def test_uk_non_darwin_label_unchanged(self):
+        from src.route import _route_label
+        self.assertEqual(_route_label("uk", "DEMO-HRH-2100-1"),
+                         "DEMO-HRH-2100-1")
+
+    def test_other_countries_unchanged(self):
+        from src.route import _route_label
+        self.assertEqual(_route_label("it", "IT:S02593:84:1"), "84")
+        self.assertEqual(_route_label("fr", "FR:9242:20261206"),
+                         "9242")
+
+
 if __name__ == "__main__":
     unittest.main()

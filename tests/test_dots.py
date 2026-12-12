@@ -44,6 +44,41 @@ class TestStationDots(unittest.TestCase):
                    round(d["lon"], 3)) for d in self.dots]
         self.assertEqual(len(places), len(set(places)))
 
+    def test_uk_southern_thameslink_locals_seeded(self):
+        # 12 Dec 2026: Bognor/Portsmouth portions via Horsham
+        # and Thameslink north via St Pancras left a dozen stops
+        # unmapped ("8 stops not shown on the map") — the route
+        # chorded past them and the position snapped to the
+        # nearest mapped stop. All 32 locals now resolve
+        # locally (Nominatim railway-station results), by CRS
+        # and by name, with sane coords on their lines.
+        cases = {
+            "ARU": (50.84, -0.55), "AMY": (50.90, -0.54),
+            "PUL": (50.96, -0.52), "BIG": (51.02, -0.45),
+            "CHH": (51.05, -0.36), "HLS": (50.83, -1.06),
+            "EMS": (50.85, -0.94), "SOB": (50.85, -0.91),
+            "FSB": (50.84, -0.82), "BOH": (50.84, -0.85),
+            "NUT": (50.85, -0.88), "WBL": (50.85, -0.97),
+            "BAB": (51.06, -0.14), "WVF": (50.96, -0.12),
+            "BUG": (50.95, -0.13), "HSK": (50.92, -0.15),
+            "PRP": (50.85, -0.16), "FLT": (52.00, -0.49),
+            "HLN": (51.96, -0.50), "LEA": (51.91, -0.46),
+            "HPD": (51.82, -0.35), "SAC": (51.75, -0.33),
+            "WHP": (51.55, -0.19), "ZFD": (51.52, -0.10),
+            "CTK": (51.52, -0.10), "FPK": (51.56, -0.11),
+            "HIT": (51.95, -0.27), "LET": (51.98, -0.23),
+            "BDK": (51.99, -0.19), "AWM": (52.03, -0.11),
+            "RYS": (52.05, -0.03), "CMS": (52.17, 0.13),
+            "ECR": (51.38, -0.09), "GTW": (51.16, -0.16),
+            "LTN": (51.87, -0.40),
+        }
+        for code, (lat, lon) in cases.items():
+            hit = geo.geocode_station("", "uk", code=code,
+                                      network=False)
+            self.assertIsNotNone(hit, code)
+            self.assertAlmostEqual(hit[0], lat, places=1)
+            self.assertAlmostEqual(hit[1], lon, places=1)
+
     def test_gallipoli_and_ferry_ports_seeded(self):
         # Gallipoli was unmapped (Lecce stub floated
         # disconnected); Villa San Giovanni / Messina Marittima

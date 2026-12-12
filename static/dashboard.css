@@ -138,6 +138,18 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 #diagramStatusSlot p{margin:0;line-height:20px}
 .lod-label{background:rgba(255,255,255,.85);border:1px solid #cbd5e1;border-radius:4px;padding:0 4px;font-size:11px;font-weight:bold;color:#b45309;box-shadow:none}
 .lod-label:before{display:none}
+/* Labels toggle off (James, 12 Dec 2026): hide the text labels
+   on the map and line diagrams — station names, train numbers,
+   the ferry pill — but keep every marker, dot and triangle.
+   Hover/tap tooltips are not permanent labels, so they still
+   identify a marker on demand. The station heading and board
+   table sit outside #trackDiagram and are never hidden. */
+#trackDiagram.hide-labels .leaflet-tooltip.lod-label,
+#trackDiagram.hide-labels .station-graph-label,
+#trackDiagram.hide-labels .line-row-label,
+#trackDiagram.hide-labels .branch-label,
+#trackDiagram.hide-labels .line-train-label,
+#trackDiagram.hide-labels .ferry-label-marker{display:none !important}
 .ferry-label-visible{display:block;background:rgba(255,255,255,.95);border:1.5px solid #b45309;border-radius:5px;padding:2px 7px;font-size:13px;font-weight:bold;color:#92400e;white-space:nowrap;box-shadow:0 1px 4px rgba(0,0,0,.25);z-index:1200}
 .ferry-label-marker{background:none;border:none}
 .station-graph-label.ferry-label-visible{font-size:12px;text-align:center}

@@ -1,0 +1,797 @@
+{
+ "crs": "TBD",
+ "locationName": "Three Bridges",
+ "generatedAt": "2026-12-12T13:41:59.3310925+00:00",
+ "trainServices": [
+  {
+   "previousCallingPoints": [
+    {
+     "callingPoint": [
+      {
+       "locationName": "London Victoria",
+       "crs": "VIC",
+       "st": "13:05",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 12,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Clapham Junction",
+       "crs": "CLJ",
+       "st": "13:12",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 12,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "East Croydon",
+       "crs": "ECR",
+       "st": "13:22",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 12,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Purley",
+       "crs": "PUR",
+       "st": "13:27",
+       "at": "13:29",
+       "isCancelled": false,
+       "length": 12,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Horley",
+       "crs": "HOR",
+       "st": "13:38",
+       "at": "13:41",
+       "isCancelled": false,
+       "length": 12,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Gatwick Airport",
+       "crs": "GTW",
+       "st": "13:42",
+       "et": "13:44",
+       "isCancelled": false,
+       "length": 12,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      }
+     ],
+     "serviceType": "train",
+     "serviceChangeRequired": false,
+     "assocIsCancelled": false
+    }
+   ],
+   "subsequentCallingPoints": [
+    {
+     "callingPoint": [
+      {
+       "locationName": "Crawley",
+       "crs": "CRW",
+       "st": "13:50",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 12,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Horsham",
+       "crs": "HRH",
+       "st": "13:59",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Barnham",
+       "crs": "BAA",
+       "st": "14:31",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Chichester",
+       "crs": "CCH",
+       "st": "14:39",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Fishbourne (West Sussex)",
+       "crs": "FSB",
+       "st": "14:43",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Bosham",
+       "crs": "BOH",
+       "st": "14:46",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Nutbourne",
+       "crs": "NUT",
+       "st": "14:50",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Southbourne",
+       "crs": "SOB",
+       "st": "14:53",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Emsworth",
+       "crs": "EMS",
+       "st": "14:56",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Warblington",
+       "crs": "WBL",
+       "st": "14:59",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Havant",
+       "crs": "HAV",
+       "st": "15:01",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Hilsea",
+       "crs": "HLS",
+       "st": "15:08",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Fratton",
+       "crs": "FTN",
+       "st": "15:12",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Portsmouth & Southsea",
+       "crs": "PMS",
+       "st": "15:16",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Portsmouth Harbour",
+       "crs": "PMH",
+       "st": "15:20",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      }
+     ],
+     "serviceType": "train",
+     "serviceChangeRequired": false,
+     "assocIsCancelled": false
+    },
+    {
+     "callingPoint": [
+      {
+       "locationName": "Horsham",
+       "crs": "HRH",
+       "st": "13:59",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Christs Hospital",
+       "crs": "CHH",
+       "st": "14:10",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Billingshurst",
+       "crs": "BIG",
+       "st": "14:16",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Pulborough",
+       "crs": "PUL",
+       "st": "14:23",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Amberley",
+       "crs": "AMY",
+       "st": "14:29",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Arundel",
+       "crs": "ARU",
+       "st": "14:33",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Ford",
+       "crs": "FOD",
+       "st": "14:39",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Barnham",
+       "crs": "BAA",
+       "st": "14:44",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Bognor Regis",
+       "crs": "BOG",
+       "st": "14:52",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      }
+     ],
+     "serviceType": "train",
+     "serviceChangeRequired": false,
+     "assocIsCancelled": false
+    }
+   ],
+   "futureCancellation": false,
+   "futureDelay": false,
+   "origin": [
+    {
+     "locationName": "London Victoria",
+     "crs": "VIC",
+     "assocIsCancelled": false
+    }
+   ],
+   "destination": [
+    {
+     "locationName": "Portsmouth Harbour",
+     "crs": "PMH",
+     "via": "via Horsham",
+     "assocIsCancelled": false
+    },
+    {
+     "locationName": "Bognor Regis",
+     "crs": "BOG",
+     "via": "via Horsham",
+     "assocIsCancelled": false
+    }
+   ],
+   "sta": "13:46",
+   "eta": "On time",
+   "std": "13:46",
+   "etd": "13:48",
+   "platform": "3",
+   "operator": "Southern",
+   "operatorCode": "SN",
+   "isCircularRoute": false,
+   "isCancelled": false,
+   "filterLocationCancelled": false,
+   "serviceType": "train",
+   "length": 12,
+   "detachFront": false,
+   "isReverseFormation": false,
+   "serviceID": "11597344THBDGS__"
+  },
+  {
+   "previousCallingPoints": [
+    {
+     "callingPoint": [
+      {
+       "locationName": "Bognor Regis",
+       "crs": "BOG",
+       "st": "12:56",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Barnham",
+       "crs": "BAA",
+       "st": "13:03",
+       "at": "13:05",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Ford",
+       "crs": "FOD",
+       "st": "13:08",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Arundel",
+       "crs": "ARU",
+       "st": "13:14",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Amberley",
+       "crs": "AMY",
+       "st": "13:18",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Pulborough",
+       "crs": "PUL",
+       "st": "13:24",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Billingshurst",
+       "crs": "BIG",
+       "st": "13:31",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Christs Hospital",
+       "crs": "CHH",
+       "st": "13:37",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Horsham",
+       "crs": "HRH",
+       "st": "13:50",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Crawley",
+       "crs": "CRW",
+       "st": "13:59",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      }
+     ],
+     "serviceType": "train",
+     "serviceChangeRequired": false,
+     "assocIsCancelled": false
+    },
+    {
+     "callingPoint": [
+      {
+       "locationName": "Portsmouth Harbour",
+       "crs": "PMH",
+       "st": "12:28",
+       "at": "12:30",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Portsmouth & Southsea",
+       "crs": "PMS",
+       "st": "12:32",
+       "at": "12:34",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Fratton",
+       "crs": "FTN",
+       "st": "12:36",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Hilsea",
+       "crs": "HLS",
+       "st": "12:40",
+       "at": "12:42",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Havant",
+       "crs": "HAV",
+       "st": "12:47",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Warblington",
+       "crs": "WBL",
+       "st": "12:49",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Emsworth",
+       "crs": "EMS",
+       "st": "12:52",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Southbourne",
+       "crs": "SOB",
+       "st": "12:56",
+       "at": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Nutbourne",
+       "crs": "NUT",
+       "st": "12:58",
+       "at": "13:00",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Bosham",
+       "crs": "BOH",
+       "st": "13:01",
+       "at": "13:03",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Fishbourne (West Sussex)",
+       "crs": "FSB",
+       "st": "13:05",
+       "at": "13:07",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Chichester",
+       "crs": "CCH",
+       "st": "13:09",
+       "at": "13:11",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Barnham",
+       "crs": "BAA",
+       "st": "13:17",
+       "at": "13:19",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Horsham",
+       "crs": "HRH",
+       "st": "13:50",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 4,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      }
+     ],
+     "serviceType": "train",
+     "serviceChangeRequired": false,
+     "assocIsCancelled": false
+    }
+   ],
+   "subsequentCallingPoints": [
+    {
+     "callingPoint": [
+      {
+       "locationName": "Gatwick Airport",
+       "crs": "GTW",
+       "st": "14:09",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Horley",
+       "crs": "HOR",
+       "st": "14:13",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Purley",
+       "crs": "PUR",
+       "st": "14:26",
+       "et": "Cancelled",
+       "isCancelled": true,
+       "length": 8,
+       "detachFront": false,
+       "cancelReason": "This service has been cancelled because of a points failure",
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "East Croydon",
+       "crs": "ECR",
+       "st": "14:31",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "Clapham Junction",
+       "crs": "CLJ",
+       "st": "14:41",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      },
+      {
+       "locationName": "London Victoria",
+       "crs": "VIC",
+       "st": "14:49",
+       "et": "On time",
+       "isCancelled": false,
+       "length": 8,
+       "detachFront": false,
+       "affectedByDiversion": false,
+       "rerouteDelay": 0
+      }
+     ],
+     "serviceType": "train",
+     "serviceChangeRequired": false,
+     "assocIsCancelled": false
+    }
+   ],
+   "futureCancellation": true,
+   "futureDelay": false,
+   "origin": [
+    {
+     "locationName": "Bognor Regis",
+     "crs": "BOG",
+     "assocIsCancelled": false
+    },
+    {
+     "locationName": "Portsmouth Harbour",
+     "crs": "PMH",
+     "assocIsCancelled": false
+    }
+   ],
+   "destination": [
+    {
+     "locationName": "London Victoria",
+     "crs": "VIC",
+     "via": "via Gatwick Airport",
+     "assocIsCancelled": false
+    }
+   ],
+   "sta": "14:03",
+   "eta": "On time",
+   "std": "14:04",
+   "etd": "On time",
+   "platform": "2",
+   "operator": "Southern",
+   "operatorCode": "SN",
+   "isCircularRoute": false,
+   "isCancelled": false,
+   "filterLocationCancelled": false,
+   "serviceType": "train",
+   "length": 8,
+   "detachFront": false,
+   "isReverseFormation": false,
+   "serviceID": "11595475THBDGS__"
+  }
+ ]
+}
