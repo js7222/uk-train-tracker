@@ -273,6 +273,34 @@ function infoHtml(d) {
     /between London Victoria and East Croydon/.test(html),
     'info=' + html.replace(/<[^>]+>/g, ' ').slice(0, 200));
 
+  // 11. Details rebuilt from the last board row (11600218
+  // Victoria -> Littlehampton, 12 Dec 2026): the train had
+  // dropped off its origin board, so the route rebuild failed
+  // and "Updated" froze at 15:41:45. The payload now carries
+  // details_stale with a FRESH generated_at — the header must
+  // say the times are as of the last board row instead of
+  // letting the fresh "Updated" pose as live data, and must
+  // NOT say "waiting for an update" (a refresh did happen).
+  const staleAsOf = new Date((nowS - 900) * 1000).toISOString();
+  const staleTracked = {...TRACKED,
+    generated_at: new Date(nowS * 1000).toISOString(),
+    details_stale: true, details_as_of: staleAsOf};
+  w.updateTrackInfo(staleTracked, nowMs);
+  html = infoHtml(d);
+  const asOfHm = staleAsOf.slice(11, 16);
+  check('stale-details header says live updates unavailable',
+    /live updates unavailable/.test(html),
+    'info=' + html.replace(/<[^>]+>/g, ' ').slice(0, 240));
+  check('stale-details header gives the last-board-row time',
+    html.includes('times as of ' + asOfHm),
+    'info=' + html.replace(/<[^>]+>/g, ' ').slice(0, 240));
+  check('stale-details header does not say waiting for an update',
+    !/waiting for an update/.test(html),
+    'info=' + html.replace(/<[^>]+>/g, ' ').slice(0, 240));
+  check('stale-details header still shows the fresh Updated time',
+    html.includes('Updated ' + hhmmss(nowS)),
+    'info=' + html.replace(/<[^>]+>/g, ' ').slice(0, 240));
+
   summary('harness-uk-live-position');
   dom.window.close();
 })();

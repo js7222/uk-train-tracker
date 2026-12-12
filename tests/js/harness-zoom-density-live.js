@@ -210,8 +210,14 @@ async function waitFor(fn, t) {
   const hint = (d.getElementById('lodHint') || {textContent: ''})
     .textContent;
   const shown = parseInt((hint.match(/Showing (\d+) of/) || [])[1] || '0', 10);
-  check('zoom 6 hint counts network trains', hintOk && shown >= 10,
-    'hint=' + hint);
+  // The counter counts triangles drawn (a collapsed "+n" cluster
+  // badge counts as one marker), not trains represented — so
+  // "Showing 3 of 21" with 1 hub cluster + 2 network markers
+  // is correct here (James, 12 Dec 2026).
+  const markersDrawn = d.querySelectorAll('[data-marker="train"]').length;
+  check('zoom 6 hint counts markers drawn (hub + network)',
+    hintOk && shown === markersDrawn && / of 21/.test(hint),
+    'hint=' + hint + ' markers=' + markersDrawn);
   // A later station re-render (refresh tick) must not reset
   // the hint to hub-only.
   if (typeof w.renderStationLinesMap === 'function') {
@@ -221,12 +227,14 @@ async function waitFor(fn, t) {
       .textContent;
     const shown2 = parseInt(
       (hint2.match(/Showing (\d+) of/) || [])[1] || '0', 10);
+    const markers2 = d.querySelectorAll('[data-marker="train"]').length;
     // Exact hub count may shift a tier between renders; what
-    // must survive is the network total and network trains
-    // in the shown count (hub-only would be "of 18").
+    // must survive is the network total and the counter
+    // equalling the markers drawn (hub-only would be "of 18").
     check('hint still counts network trains after re-render',
-      / of 21/.test(hint2) && shown2 >= 10,
-      'before=' + hint + ' after=' + hint2);
+      / of 21/.test(hint2) && shown2 === shown
+        && shown2 === markers2,
+      'before=' + hint + ' after=' + hint2 + ' markers=' + markers2);
   } else {
     check('renderStationLinesMap exposed', false, 'not a function');
   }

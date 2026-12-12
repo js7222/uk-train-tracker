@@ -1239,6 +1239,36 @@ function setLodHint(shown, total, noun, suffix) {
   el.style.display = 'block';
 }
 function clearLodHint() { setLodHint(0, 0, 'trains'); }
+// Triangles actually drawn on the map, in the current
+// viewport: the "Showing X of Y" hint must equal this, not the
+// number of trains the code intended to draw (James, 12 Dec
+// 2026: "Showing 10 of 16" with one triangle drawn; replay
+// showed 8 claimed, 4 drawn). A collapsed "+n" cluster badge
+// counts as ONE marker — it shows its train count itself, and
+// zooming in splits it. Trains with no marker (invalid
+// position) or off-screen do not count; the tracked train does
+// (it is a triangle on the map). Callers record each marker's
+// latLng in trackMapTrainMarkers.
+function countDrawnTrainMarkers() {
+  // The counter counts triangles actually drawn on the map
+  // layer (a collapsed "+n" cluster badge counts as ONE
+  // marker — it shows its train count itself; zooming in
+  // splits it), not trains the code intended to draw and
+  // not trains represented. The station view's fit is
+  // hub-centred and bounded by design, so drawn markers
+  // legitimately sit off-screen ("Far legs run off-map
+  // faded; zooming out reveals them") — a viewport filter
+  // here undercounted (Roma fit: 3 of 8 drawn, 12 Dec 2026)
+  // and made the hint depend on fit timing. No bounds:
+  // trackMapTrainMarkers only holds markers drawn in the
+  // current render, each with a recorded latLng.
+  let n = 0;
+  (trackMapTrainMarkers || []).forEach(m => {
+    if (!m || !m.marker || !m.latLng || !validLatLon(m.latLng)) return;
+    n++;
+  });
+  return n;
+}
 function updateZoomButtons() {
   const out = document.getElementById('zoomOutBtn');
   const inn = document.getElementById('zoomInBtn');
@@ -3426,7 +3456,14 @@ function refreshPositions() {
   trackMapTrainMarkers.forEach(m => {
     const p = positionAt(m.route, clock);
     if (!p || p.lat == null || p.lon == null || !m.marker) return;
-    if (m.marker.setLatLng) m.marker.setLatLng([p.lat + m.spread[0], p.lon + m.spread[1]]);
+    // The spread offset is fixed at draw time: as the train
+    // advances around a bend it carries the marker off the
+    // line (11597348 0.99km off live, 12 Dec 2026). Re-snap
+    // onto the route every tick so the triangle stays on it.
+    const latLng = snapDisplayToRoute(
+      [p.lat + m.spread[0], p.lon + m.spread[1]],
+      m.route, m.route.country);
+    if (m.marker.setLatLng) m.marker.setLatLng(latLng);
     if (m.marker.setIcon) m.marker.setIcon(mapTrainIcon(m.route,
       p.progress, m.isTracked, p.status === 'not yet departed'));
   });
@@ -3819,6 +3856,18 @@ function updateTrackInfo(r, clockMs) {
     if (!Number.isNaN(genMs) && Date.now() - genMs > 300000) {
       staleNote = ' · waiting for an update';
     }
+  }
+  // Darwin details rebuilt from the last board row that listed
+  // the train (it has dropped off its origin board, so no fresh
+  // delay/expected times exist): the payload was built just now
+  // and "Updated" is honest, but the TIMES are as of the last
+  // board row — say so, with that row's time, instead of
+  // letting the fresh "Updated" pose as live data (11600218
+  // Victoria -> Littlehampton, 12 Dec 2026).
+  if (!replay && !anchoredPayload && r.details_stale) {
+    const asOf = (r.details_as_of || '').slice(11, 16);
+    staleNote = ' · live updates unavailable — times as of '
+      + (asOf || updated || '');
   }
   const delayPart = (anchoredPayload || r.delay_minutes == null) ? ''
     : ' · ' + delayLabel(r.delay_minutes);
@@ -5260,21 +5309,28 @@ function corridorWaypoints(country, from, to) {
         d.lon - (from.lon + t * dLon));
       return {t: t, dist: dist, imp: dotImportance(d), d: d};
     })
-    .filter(x => x.t > 0.005 && x.t < 0.995
-      && x.dist < (len > 2 ? Math.min(1.6, 0.22 * len)
-        : Math.min(0.95, Math.max(0.34, 0.38 * len)))
+    .filter(x => x.t > 0.02 && x.t < 0.98
+      && x.dist < corridorDeviationCap(len)
       && straitCandidateOk(from.lat, from.lon, to.lat, to.lon,
         x.d.lat, x.d.lon));
   const chain = (typeof corridorChain === 'function')
     ? corridorChain([from.lat, from.lon], [to.lat, to.lon], cands)
     : null;
-  const picked = (chain && chain.length ? chain
+  let picked = (chain && chain.length ? chain
       : pickCorridorCandidates(cands.filter(x =>
           x.t > 0.02 && x.t < 0.98
-          && x.dist < Math.max(0.34, 0.22 * len)), len, 14))
+          && x.dist < corridorDeviationCap(len)), len, 14))
     .map(x => ({name: x.d.name, code: x.d.code || '',
       lat: x.d.lat, lon: x.d.lon, mapped: true,
       _waypoint: true, _t: x.t}));
+  // A picked set that detours wildly (wrong railway) is worse
+  // than no waypoints: drop it and draw the straight spine
+  // (see corridorDetourTooLong).
+  if (picked.length && corridorDetourTooLong(
+      [from.lat, from.lon], [to.lat, to.lon],
+      picked.map(w => [w.lat, w.lon]))) {
+    picked = [];
+  }
   if (!ferry.length) return picked;
   // Ferry ports in progress order among the other waypoints.
   const withT = ferry.map(w => ({...w,
@@ -7053,6 +7109,113 @@ function clearOfHubLabel(display) {
   catch (e) { return display; }
   return [out.lat, out.lng];
 }
+// A train triangle must sit ON its own route line (James,
+// Three Bridges + 16:05 Victoria -> Portsmouth, 12 Dec 2026):
+// spread offsets and the hub-label nudge pushed triangles
+// kilometres off their lines (11612514 Peterborough 4.4km off
+// at Three Bridges; 11612518 4.1km off). Snap a display
+// position to the nearest point on the train's own drawn
+// polyline (calling points + corridor expansion — the same
+// geometry the line is drawn with), so a triangle can slide
+// along its line but never leave it.
+function nearestPointOnPolyline(lat, lon, pts) {
+  const kx = Math.cos(lat * Math.PI / 180) * 111.32;
+  const px = lon * kx, py = lat * 111.32;
+  let best = null, bestD2 = Infinity;
+  for (let i = 1; i < pts.length; i++) {
+    const ax = pts[i - 1][1] * kx, ay = pts[i - 1][0] * 111.32,
+      bx = pts[i][1] * kx, by = pts[i][0] * 111.32;
+    const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+    let t = len2 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    const cx = ax + t * dx, cy = ay + t * dy;
+    const d2 = (px - cx) * (px - cx) + (py - cy) * (py - cy);
+    if (d2 < bestD2) {
+      bestD2 = d2;
+      best = [cy / 111.32, cx / kx];
+    }
+  }
+  return best;
+}
+const routeDrawnPointsCache = new WeakMap();
+function routeDrawnPoints(route, country) {
+  if (!route || !route.stations) return null;
+  // Corridor expansion depends on the dots dataset, which
+  // loads once per page: a cached entry computed before the
+  // dots arrived (chord-only) is stale once they land.
+  const dotsLoaded = !!(stationDotsData && stationDotsData.length);
+  const cached = routeDrawnPointsCache.get(route);
+  if (cached && cached.dotsLoaded === dotsLoaded) return cached.pts;
+  const filled = filledStationPoints(route.stations, country)
+    .filter(validLatLon);
+  if (filled.length < 2) return null;
+  const expanded = expandCorridor(filled);
+  const pts = (expanded && expanded.pts && expanded.pts.length >= 2)
+    ? expanded.pts : filled;
+  // expandCorridor can repeat the first point of a leg.
+  const out = [];
+  pts.forEach(p => {
+    const last = out[out.length - 1];
+    if (!last || Math.abs(last[0] - p[0]) > 1e-9
+        || Math.abs(last[1] - p[1]) > 1e-9) out.push(p);
+  });
+  const result = out.length >= 2 ? out : null;
+  routeDrawnPointsCache.set(route, {pts: result, dotsLoaded});
+  return result;
+}
+function snapDisplayToRoute(display, route, country) {
+  if (!display || !validLatLon(display)) return display;
+  const pts = routeDrawnPoints(route, country);
+  if (!pts) return display;
+  return nearestPointOnPolyline(display[0], display[1], pts)
+    || display;
+}
+// Like clearOfHubLabel, but the marker stays ON its route: if
+// the snapped position falls inside the hub label box, slide
+// ALONG the line to the nearest point outside the box (sampled
+// in screen px) instead of dropping straight down off the line
+// (Three Bridges, 12 Dec 2026: two triangles floating south of
+// the hub, off their lines). Falls back to the old behaviour
+// when no on-line point clears the box.
+function clearOfHubLabelOnLine(display, routePts) {
+  if (!display || !trackMap || !routePts || routePts.length < 2) {
+    return clearOfHubLabel(display);
+  }
+  const box = hubLabelBoxPx();
+  if (!box) return display;
+  let pt;
+  try { pt = trackMap.latLngToContainerPoint(display); }
+  catch (e) { return display; }
+  const r = 12;
+  if (pt.x + r < box.left || pt.x - r > box.right
+      || pt.y + r < box.top || pt.y - r > box.bottom) return display;
+  // Sample the line in ~4px steps and take the nearest sample
+  // outside the box.
+  let best = null, bestD2 = Infinity;
+  for (let i = 1; i < routePts.length; i++) {
+    let a, b;
+    try {
+      a = trackMap.latLngToContainerPoint(routePts[i - 1]);
+      b = trackMap.latLngToContainerPoint(routePts[i]);
+    } catch (e) { continue; }
+    const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+    const steps = Math.max(1, Math.ceil(segLen / 4));
+    for (let k = 0; k <= steps; k++) {
+      const x = a.x + (b.x - a.x) * k / steps;
+      const y = a.y + (b.y - a.y) * k / steps;
+      if (x + r < box.left || x - r > box.right
+          || y + r < box.top || y - r > box.bottom) {
+        const d2 = (x - pt.x) * (x - pt.x) + (y - pt.y) * (y - pt.y);
+        if (d2 < bestD2) { bestD2 = d2; best = [x, y]; }
+      }
+    }
+  }
+  if (!best) return clearOfHubLabel(display);
+  let out;
+  try { out = trackMap.containerPointToLatLng(best); }
+  catch (e) { return display; }
+  return [out.lat, out.lng];
+}
 // Train-label / station-label collision (12 Dec 2026, East
 // Croydon): a train's permanent label sits above its triangle,
 // and a train at a station puts that label straight over the
@@ -7648,9 +7811,11 @@ async function renderNetworkOverlay() {
     // it keeps reading "Showing 10 of 13" at zoom 10.
     if (trackMode === 'station' && stationLines
         && stationLines.trains) {
-      const hubDrawn = (trackMapTrainMarkers || [])
-        .reduce((s, m) => s + (m.clusterCount || 1), 0);
-      setLodHint(hubDrawn, stationLines.trains.length, 'trains');
+      // Hub part of the hint counts triangles drawn (see
+      // countDrawnTrainMarkers); network trains are added
+      // separately below.
+      setLodHint(countDrawnTrainMarkers(),
+        stationLines.trains.length, 'trains');
     }
     return;
   }
@@ -7661,10 +7826,20 @@ async function renderNetworkOverlay() {
   // from the station board, and its slot in the server's
   // round-robin would otherwise crowd out the next Italian hub
   // (Milano/Venezia/Napoli) that actually adds new trains.
+  // Fall back to the selected station: on a cold load the
+  // overlay can run before the board lands (stationLines
+  // null), and with an empty hub name the hub-origin train
+  // slipped through — the count then dropped 4->3 when the
+  // board arrived and the exclusion finally applied
+  // (Roma, 12 Dec 2026).
   const hubName = (stationLines && stationLines.hub
-    && stationLines.hub.name) || '';
+    && stationLines.hub.name)
+    || (trackSelected && trackSelected.kind === 'station'
+      && trackSelected.name) || '';
   const hubCountry = (stationLines && stationLines.hub
-    && stationLines.hub.country) || '';
+    && stationLines.hub.country)
+    || (trackSelected && trackSelected.kind === 'station'
+      && trackSelected.country) || '';
   let url = '/api/network?south=' + sw.lat.toFixed(2)
     + '&west=' + sw.lng.toFixed(2) + '&north=' + ne.lat.toFixed(2)
     + '&east=' + ne.lng.toFixed(2) + '&zoom=' + zoom;
@@ -7723,12 +7898,13 @@ async function renderNetworkOverlay() {
   // trains returned — so "Showing X of Y" counts everything
   // visible, not just the hub pool.
   if (trackMode === 'station' && stationLines && stationLines.trains) {
-    // Count TRAINS represented, not markers: a collapsed "+n"
-    // cluster marker stands for n trains (live 12 Dec 2026:
-    // the overlay read marker count and the hint dropped to
-    // "Showing 3 of 21" after the Roma cluster collapsed).
-    const hubDrawn = (trackMapTrainMarkers || [])
-      .reduce((s, m) => s + (m.clusterCount || 1), 0);
+    // Triangles drawn, not trains represented: a collapsed "+n"
+    // cluster badge counts as one marker (it shows its train
+    // count itself; zooming in splits it). This reverses the
+    // earlier member-counting (Roma, 12 Dec 2026) per James's
+    // instruction that the counter must equal the triangles
+    // actually drawn.
+    const hubDrawn = countDrawnTrainMarkers();
     const total = stationLines.trains.length + (r.trains || []).length;
     setLodHint(hubDrawn + netTrains.length, total, 'trains');
   }
@@ -7739,6 +7915,12 @@ async function renderNetworkOverlay() {
       spreadRadiusDeg(spanLat));
     const drawOneNet = (i, display) => {
       const t = netTrains[i];
+      // Network trains are estimated along their straight
+      // hub->destination edge (that is the line actually drawn
+      // for them): snap the spread position back onto that
+      // straight segment, not the corridor-expanded line.
+      display = nearestPointOnPolyline(display[0], display[1],
+        [[t.from_lat, t.from_lon], [t.to_lat, t.to_lon]]) || display;
       display = clearOfHubLabel(display);
       const routeLike = {service_id: t.service_id || '',
         uid: t.label, operator: t.operator, country: t.country,
@@ -7762,6 +7944,12 @@ async function renderNetworkOverlay() {
     };
     drawSpreadMarkers(spread, () => false, drawOneNet,
       (members, centre) => {
+        // Cluster of estimated network trains: keep its centre
+        // on the first member's edge, clearing the hub label.
+        const first = netTrains[members[0]];
+        centre = nearestPointOnPolyline(centre[0], centre[1],
+          [[first.from_lat, first.from_lon],
+           [first.to_lat, first.to_lon]]) || centre;
         centre = clearOfHubLabel(centre);
         const marker = L.marker(centre,
           {icon: clusterMarkerIcon(members.length), zIndexOffset: 900})
@@ -7938,6 +8126,40 @@ function corridorChain(p, q, cands) {
   }
   return travelled < total * 1.75 ? picked : null;
 }
+// A corridor waypoint must lie close to the chord between its
+// endpoints: a station far off the chord is on a different
+// railway. The old 0.34deg floor admitted Watford Junction
+// (0.25deg off a 0.35deg leg) and St Albans City onto the
+// Finsbury Park -> Stevenage leg (live 12 Dec 2026), and the
+// chain then bent the Horsham -> Peterborough line through
+// them. Long legs keep the generous coastal cap (0.22*len,
+// capped at 1.6deg): genuine coastal bends run to ~0.42deg
+// off a 1.98deg leg (Roma -> Ancona via Foligno), and the
+// Trieste coastal hubs to ~0.26deg off a 1.47deg leg.
+function corridorDeviationCap(len) {
+  // Genuine bends top out at a 0.23 deviation/length ratio
+  // (Taormina off the Reggio->Siracusa chord, 12 Dec 2026);
+  // wrong-railway hubs sit at 0.47+ (St Albans 0.50, Watford
+  // 0.71 off Finsbury Park->Stevenage). 0.30 splits them.
+  // Near-endpoint hubs are excluded separately by the t-floor
+  // below (West Hampstead Thameslink is only 0.25 off the
+  // chord but sits at t=0.02, essentially on the origin).
+  return Math.min(1.6, 0.30 * len);
+}
+// A corridor detour must stay within 30% of the direct leg
+// (+5km slack): Finsbury Park -> Stevenage via Watford/St
+// Albans/Harpenden was 57km for a 38km leg (1.50x, live 12 Dec
+// 2026) and Paddington -> Bristol via Salisbury 1.41x, while
+// genuine coastal bends top out ~1.24x (Roma -> Ancona).
+function corridorDetourTooLong(from, to, pts) {
+  const direct = segKm(from, to);
+  let path = 0, prev = from;
+  (pts || []).concat([to]).forEach(p => {
+    path += segKm(prev, p);
+    prev = p;
+  });
+  return path > direct * 1.30 + 5;
+}
 // A long straight segment between sparse stops (Firenze->Roma
 // on a Frecciarossa stopping pattern) reads as a chord cutting
 // across country — James: "It shouldn't be straight. It should
@@ -7965,14 +8187,16 @@ function corridorHubPoints(p, q) {
       const dist = Math.hypot(d.lat - projLat, d.lon - projLon);
       return {t: t, dist: dist, imp: dotImportance(d), d: d};
     })
-    .filter(x => x.t > 0.005 && x.t < 0.995
+    .filter(x => x.t > (len > 2 ? 0.02 : 0.08) && x.t < 0.92
       // Long sparse segments (Reggio->Roma) bend far from the
       // chord along the coast; a 0.28deg cap excluded every
       // Calabria hub and chorded the Tyrrhenian. L-shaped
       // coasts (Reggio->Catanzaro) deviate 0.3deg+; the chain
       // below, not the deviation cap, keeps picks coastal.
-      && x.dist < (len > 2 ? Math.min(1.6, 0.22 * len)
-        : Math.min(0.95, Math.max(0.34, 0.38 * len)))
+      // The cap is proportional to the leg (see
+      // corridorDeviationCap): a fixed floor admitted
+      // off-line hubs on short legs.
+      && x.dist < corridorDeviationCap(len)
       && straitCandidateOk(p[0], p[1], q[0], q[1],
         x.d.lat, x.d.lon));
   const chain = corridorChain(p, q, cands);
@@ -7980,11 +8204,16 @@ function corridorHubPoints(p, q) {
       ? chain
       : pickCorridorCandidates(cands.filter(x =>
           x.t > (len > 2 ? 0.02 : 0.08) && x.t < 0.92
-          && x.dist < (len > 2
-            ? Math.min(0.95, 0.22 * len)
-            : Math.min(0.28, Math.max(0.10, 0.25 * len)))),
+          && x.dist < corridorDeviationCap(len)),
         len, 16))
     .map(x => ({pt: [x.d.lat, x.d.lon], t: x.t}));
+  // A picked set that detours wildly (wrong railway, e.g. the
+  // Finsbury Park -> Stevenage leg via Watford) is worse than
+  // no hubs at all: drop it and draw the honest chord.
+  if (picked.length
+      && corridorDetourTooLong(p, q, picked.map(x => x.pt))) {
+    picked.length = 0;
+  }
   ferry.forEach(w => picked.push({pt: [w.lat, w.lon],
     t: ((w.lat - p[0]) * dLat + (w.lon - p[1]) * dLon) / len2}));
   return picked
@@ -8019,9 +8248,25 @@ function expandCorridor(pts) {
     let hubs = depth < 3 && (depth === 0 || parentKm > 25)
       ? corridorHubPoints(q, p) : [];
     if (hubs.length) {
-      const seqKm = [q].concat(hubs, [p]).reduce((acc, pt, j, arr) =>
-        j ? acc + segKm(arr[j - 1], pt) : acc, 0);
-      if (seqKm > parentKm * 1.45 + 5) hubs = [];
+      // Second line of defence behind the guard inside
+      // corridorHubPoints: a hub set that detours wildly is
+      // worse than a straight chord (see corridorDetourTooLong).
+      // Ferry ports are the real crossing, not a corridor
+      // guess, so the guard never drops them: Reggio->Messina
+      // via Villa San Giovanni + Messina Marittima is 1.8x
+      // the strait chord (12 Dec 2026) and the guard would
+      // otherwise erase the traghetto and draw one 11km
+      // dashed chord instead of the two short ferry hops.
+      const ferryPts = ferryWaypoints(q[0], q[1], p[0], p[1])
+        .map(w => [w.lat, w.lon]);
+      const isFerryPt = h => ferryPts.some(f =>
+        Math.abs(f[0] - h[0]) < 1e-9
+        && Math.abs(f[1] - h[1]) < 1e-9);
+      const nonFerry = hubs.filter(h => !isFerryPt(h));
+      if (nonFerry.length
+          && corridorDetourTooLong(q, p, nonFerry)) {
+        hubs = ferryPts.slice();
+      }
     }
     if (hubs.length) {
       const seq = [q].concat(hubs, [p]);
@@ -8276,6 +8521,10 @@ function renderTrackMap(r, fit, others) {
     const t = trains[i];
     const pos = displayPos[i];
     if (!pos || !validLatLon([pos.lat, pos.lon])) return;
+    // Spread can push the triangle off its line: snap it back
+    // onto the train's own route (a no-op for the tracked
+    // train, whose position already interpolates along it).
+    display = snapDisplayToRoute(display, t.route, t.route.country);
     const tipText = mapTrainTooltipText(t, tier);
     const marker = L.marker(display,
       {icon: mapTrainIcon(t.route, pos.progress, t.isTracked,
@@ -8288,14 +8537,21 @@ function renderTrackMap(r, fit, others) {
       .on('click', guardedMarkerClick(() => trackTrain(t.route.service_id, null,
         hintFromRoute(t.route))))
       .addTo(trackLayerGroup);
+    const markerEl = marker.getElement && marker.getElement();
+    if (markerEl) markerEl.dataset.serviceId = t.route.service_id;
     trackMapTrainMarkers.push({marker: marker, route: t.route,
       isTracked: t.isTracked, kind: t.kind,
       notDeparted: !!t.notDeparted,
+      latLng: [display[0], display[1]],
       spread: [display[0] - pos.lat, display[1] - pos.lon]});
   };
   drawSpreadMarkers(spread, i => trains[i].isTracked, drawOneTrain,
     (members, centre) => {
       const labels = members.map(i => trains[i].label).join(', ');
+      // A collapsed cluster stands at one station shared by its
+      // members: snap its centre onto the first member's line.
+      centre = snapDisplayToRoute(centre,
+        trains[members[0]].route, trains[members[0]].route.country);
       const marker = L.marker(centre, {icon: clusterMarkerIcon(members.length),
         zIndexOffset: 1000})
         .bindTooltip(members.length + ' trains here (' + labels
@@ -8303,14 +8559,25 @@ function renderTrackMap(r, fit, others) {
           {direction: 'top', interactive: false})
         .on('click', guardedMarkerClick(() => zoomInOnCluster(centre)))
         .addTo(trackLayerGroup);
+      const markerEl = marker.getElement && marker.getElement();
+      if (markerEl) {
+        markerEl.dataset.serviceIds = members
+          .map(i => trains[i].route.service_id).join(',');
+      }
       trackMapTrainMarkers.push({marker: marker,
         route: trains[members[0]].route, isTracked: false,
         kind: 'same', notDeparted: false, spread: [0, 0],
+        latLng: [centre[0], centre[1]],
         clusterCount: members.length});
     });
   // Own stops are never hidden, so the hint is trains-only.
-  if (showOthers && fetched.shownOthers < fetched.totalOthers) {
-    setLodHint(fetched.shownOthers, fetched.totalOthers, 'trains',
+  // The counter counts triangles actually drawn (tracked
+  // included), not the number the code intended to draw —
+  // see countDrawnTrainMarkers.
+  const drawnMarkers = countDrawnTrainMarkers();
+  const totalTrains = 1 + (fetched.totalOthers || 0);
+  if (showOthers && drawnMarkers < totalTrains) {
+    setLodHint(drawnMarkers, totalTrains, 'trains',
       !showBranches && fetched.hiddenByBranches
         ? 'branches off' : null);
   } else {
@@ -8599,13 +8866,21 @@ function renderStationLinesMap(fit) {
       spreadRadiusDeg(spanLat));
     document.getElementById('trackSpreadNote').style.display =
       spread.spread ? 'block' : 'none';
-    let drawnTrains = 0;
     const drawOneStationTrain = (i, display) => {
       const t = trains[i];
       const pos = displayPos[i];
       if (!pos || !validLatLon([pos.lat, pos.lon])) return;
-      display = clearOfHubLabel(display);
-      drawnTrains++;
+      // Snap onto the train's own route line first, then clear
+      // the hub label ALONG the line — the old drop straight
+      // down landed triangles kilometres off their lines
+      // (11612518 4.1km off at Three Bridges, 12 Dec 2026).
+      const routePts = routeDrawnPoints(t.route, t.route.country);
+      display = routePts
+        ? nearestPointOnPolyline(display[0], display[1], routePts)
+        : display;
+      display = routePts
+        ? clearOfHubLabelOnLine(display, routePts)
+        : clearOfHubLabel(display);
       const tipText = mapTrainTooltipText(t, tier);
       const marker = L.marker(display,
         {icon: mapTrainIcon(t.route, pos.progress, false),
@@ -8621,15 +8896,23 @@ function renderStationLinesMap(fit) {
         if (t.fallback) markerEl.dataset.fallback = 'board-spine';
       }
       trackMapTrainMarkers.push({marker: marker, route: t.route,
-        isTracked: false,
+        isTracked: false, latLng: [display[0], display[1]],
         spread: [display[0] - pos.lat, display[1] - pos.lon]});
     };
     drawSpreadMarkers(spread, () => false, drawOneStationTrain,
       (members, centre) => {
-        // A collapsed cluster still counts every train it
-        // stands for in the "Showing X of Y" hint.
-        centre = clearOfHubLabel(centre);
-        drawnTrains += members.length;
+        // A collapsed cluster stands at one station shared by
+        // its members: snap its centre onto the first member's
+        // line, clearing the hub label along it.
+        const firstRoute = trains[members[0]].route;
+        const routePts = routeDrawnPoints(firstRoute,
+          firstRoute.country);
+        centre = routePts
+          ? nearestPointOnPolyline(centre[0], centre[1], routePts)
+          : centre;
+        centre = routePts
+          ? clearOfHubLabelOnLine(centre, routePts)
+          : clearOfHubLabel(centre);
         const labels = members.map(i => trains[i].label).join(', ');
         const marker = L.marker(centre,
           {icon: clusterMarkerIcon(members.length), zIndexOffset: 1000})
@@ -8638,9 +8921,15 @@ function renderStationLinesMap(fit) {
             {direction: 'top', interactive: false})
           .on('click', guardedMarkerClick(() => zoomInOnCluster(centre)))
           .addTo(trackLayerGroup);
+        const markerEl = marker.getElement && marker.getElement();
+        if (markerEl) {
+          markerEl.dataset.serviceIds = members
+            .map(i => trains[i].route.service_id).join(',');
+        }
         trackMapTrainMarkers.push({marker: marker,
           route: trains[members[0]].route, isTracked: false,
-          spread: [0, 0], clusterCount: members.length});
+          spread: [0, 0], latLng: [centre[0], centre[1]],
+          clusterCount: members.length});
       });
     // Truthful count: triangles actually drawn, not tier pool.
     // Faded lines for route-less other trains (James, 12 Dec
@@ -8759,7 +9048,10 @@ function renderStationLinesMap(fit) {
     // even after the overlay fetched 12 trains).
     const netDrawn = (window._networkTrains || []).length;
     const netTotal = window._networkTotal || 0;
-    setLodHint(drawnTrains + netDrawn,
+    // The counter counts triangles actually drawn in view
+    // (see countDrawnTrainMarkers), not trains the code
+    // intended to draw.
+    setLodHint(countDrawnTrainMarkers() + netDrawn,
       (stationLines.trains || []).length + netTotal, 'trains');
   } else {
     document.getElementById('trackSpreadNote').style.display = 'none';

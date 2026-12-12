@@ -155,7 +155,10 @@ async function waitFor(fn, t) {
   // Zoom out to 6: graduated cap 8-9 hub trains + network trains.
   // The hub cluster collapses into one "+n" marker at this zoom
   // (spreading it would fling triangles kilometres into the
-  // sea); the hint still counts every train it stands for.
+  // sea); the hint counts the MARKER, not the trains it stands
+  // for — a collapsed badge counts as one (James, 12 Dec 2026:
+  // the counter must equal the triangles actually drawn).
+  // The graduated cap still shows in the badge's own number.
   map.setZoom(6);
   await sleep(1200);
   const z6Count = trainMarkers(d).length;
@@ -176,23 +179,36 @@ async function waitFor(fn, t) {
     !(w._networkTrains || []).some(t => t.origin === 'Roma Termini'));
   const hint6 = (d.getElementById('lodHint') || {textContent: ''})
     .textContent;
-  check('zoom 6 hint counts network trains',
-    /Showing 10 of 21/.test(hint6), 'hint=' + hint6);
+  const shown6 = parseInt((hint6.match(/Showing (\d+) of/) || [])[1] || '0', 10);
+  check('zoom 6 hint counts markers drawn',
+    shown6 === z6Count && / of 21/.test(hint6),
+    'hint=' + hint6 + ' markers=' + z6Count);
   const gap6 = minGap(markerPts(d, w));
   check('zoom 6 markers not stacked on top of each other', gap6 >= 10,
     'minGap=' + gap6);
-  // Zoom out to 5: fewer trains shown than at 6 (marker counts
-  // stay flat — everything collapses into the one cluster — so
-  // compare the hint's shown count, which counts trains).
+  // Zoom out to 5: the graduated cap drops (8 -> 6 hub trains),
+  // which now shows in the cluster badge's number, not the hint
+  // — the hint counts markers drawn, and the marker count stays
+  // flat (one cluster + network) across 5 and 6.
   map.setZoom(5);
   await sleep(1200);
   const hint5 = (d.getElementById('lodHint') || {textContent: ''})
     .textContent;
   const shown5 = parseInt((hint5.match(/Showing (\d+) of/) || [])[1] || '0', 10);
-  const shown6 = parseInt((hint6.match(/Showing (\d+) of/) || [])[1] || '0', 10);
-  check('zoom 5 shows fewer trains than zoom 6', shown5 < shown6,
-    'z5=' + hint5 + ' z6=' + hint6);
-  check('zoom 5 still shows >=6 trains', shown5 >= 6, 'z5=' + hint5);
+  const markers5 = trainMarkers(d).length;
+  const z5Net = (w._networkTrains || []).length;
+  const z5Clustered = clusterCount();
+  const z5Badges = d.querySelectorAll('[data-cluster]').length;
+  // Trains represented at zoom 5: cluster members + individual
+  // hub markers (network markers excluded).
+  const represented5 = z5Clustered + (markers5 - z5Badges - z5Net);
+  check('zoom 5 hint counts markers drawn', shown5 === markers5,
+    'hint=' + hint5 + ' markers=' + markers5);
+  check('zoom 5 cluster stands for fewer trains than zoom 6',
+    z5Clustered < z6Clustered,
+    'z5cluster=' + z5Clustered + ' z6cluster=' + z6Clustered);
+  check('zoom 5 still represents >=6 trains', represented5 >= 6,
+    'represented=' + represented5 + ' z5=' + hint5);
   const gap5 = minGap(markerPts(d, w));
   check('zoom 5 markers not stacked on top of each other', gap5 >= 10,
     'minGap=' + gap5);

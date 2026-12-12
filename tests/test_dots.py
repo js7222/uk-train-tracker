@@ -79,6 +79,29 @@ class TestStationDots(unittest.TestCase):
             self.assertAlmostEqual(hit[0], lat, places=1)
             self.assertAlmostEqual(hit[1], lon, places=1)
 
+    def test_ecml_stations_seeded(self):
+        # 12 Dec 2026: the 16:25 Horsham -> Peterborough line
+        # bent through Watford Junction and St Albans because
+        # the dots had NO East Coast Main Line station between
+        # Finsbury Park and Stevenage, so no on-line candidate
+        # could win the corridor. Welwyn Garden City, Hatfield,
+        # Potters Bar and Knebworth now resolve locally by CRS
+        # and by name, with sane coords on the ECML.
+        cases = {
+            "WGC": (51.80, -0.20), "HAT": (51.76, -0.22),
+            "PBR": (51.70, -0.19), "KBW": (51.87, -0.19),
+        }
+        for code, (lat, lon) in cases.items():
+            hit = geo.geocode_station("", "uk", code=code,
+                                      network=False)
+            self.assertIsNotNone(hit, code)
+            self.assertAlmostEqual(hit[0], lat, places=1)
+            self.assertAlmostEqual(hit[1], lon, places=1)
+        names = {d["name"] for d in geo.station_dots()}
+        for name in ("Welwyn Garden City", "Hatfield",
+                     "Potters Bar", "Knebworth"):
+            self.assertIn(name, names)
+
     def test_gallipoli_and_ferry_ports_seeded(self):
         # Gallipoli was unmapped (Lecce stub floated
         # disconnected); Villa San Giovanni / Messina Marittima

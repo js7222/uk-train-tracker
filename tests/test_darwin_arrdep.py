@@ -10,9 +10,11 @@ from the board payload. Uses the real captured payload in
 tests/fixtures/darwin-arrdep-hrh.json (Horsham, 12 Dec 2026
 13:13 GMT). No network: urlopen is stubbed.
 """
+import copy
 import json
 import os
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -351,6 +353,117 @@ class RouteLabelTestCase(unittest.TestCase):
         self.assertEqual(_route_label("it", "IT:S02593:84:1"), "84")
         self.assertEqual(_route_label("fr", "FR:9242:20261206"),
                          "9242")
+
+
+class LastKnownDetailsTestCase(unittest.TestCase):
+    """A running train drops off its origin board minutes after
+    departure (12 Dec 2026: 11600218 Victoria -> Littlehampton
+    showed "Updated 15:41:45 · waiting for an update" at 15:55,
+    and /api/route then 502ed "service '11600218VICTRIC_' is
+    not on the VIC board" — every route rebuild failed, so the
+    data froze at the last successful build). A train's calling
+    points do not change once it is running, so the last board
+    row that listed it is reused, flagged details_stale, and
+    the rebuild succeeds instead of failing for the rest of
+    the journey. Uses the real Horsham fixture; the payload
+    returned by the stub is mutable so the service can be made
+    to drop off the board between calls.
+    """
+
+    SERVICE = "11597854HORSHAM_"
+
+    def setUp(self):
+        with open(FIXTURE) as fh:
+            self.payload = json.load(fh)
+        self._old_key = os.environ.get("DARWIN_API_KEY")
+        os.environ["DARWIN_API_KEY"] = "test-key-never-real"
+        self._old_cache = darwin._darwin_cache
+        darwin._darwin_cache = TTLCache()
+        darwin._ARRDEP_SERVICES.clear()
+        darwin._LAST_KNOWN_DETAILS.clear()
+        self.calls = []
+
+        def fake_urlopen(req, timeout=None):
+            self.calls.append(req)
+            return _FakeResp(self.payload)
+
+        self._patcher = mock.patch.object(
+            darwin.urllib.request, "urlopen", fake_urlopen)
+        self._patcher.start()
+
+    def tearDown(self):
+        self._patcher.stop()
+        darwin._darwin_cache = self._old_cache
+        darwin._ARRDEP_SERVICES.clear()
+        darwin._LAST_KNOWN_DETAILS.clear()
+        if self._old_key is None:
+            os.environ.pop("DARWIN_API_KEY", None)
+        else:
+            os.environ["DARWIN_API_KEY"] = self._old_key
+
+    def _drop_from_board(self):
+        """Simulate the service leaving the board: no cached
+        row, and the next board fetch no longer lists it."""
+        darwin._ARRDEP_SERVICES.clear()
+        darwin._darwin_cache = TTLCache()
+        self.payload["trainServices"] = [
+            s for s in self.payload.get("trainServices") or []
+            if (s.get("serviceID") or s.get("serviceId")) != self.SERVICE]
+
+    def test_falls_back_to_last_known_when_off_board(self):
+        live = darwin.live_service_details(self.SERVICE)
+        self.assertNotIn("details_stale", live)
+        self.assertEqual(len(live["calling_points"]), 19)
+        self._drop_from_board()
+        stale = darwin.live_service_details(self.SERVICE)
+        self.assertTrue(stale.get("details_stale"))
+        self.assertTrue(stale.get("details_as_of"))
+        self.assertEqual(stale["destination"], "London Victoria")
+        self.assertEqual(stale["origin"], "Horsham")
+        self.assertEqual(len(stale["calling_points"]), 19)
+        self.assertEqual(stale["calling_points"][0]["name"], "Horsham")
+        self.assertEqual(
+            stale["calling_points"][-1]["name"], "London Victoria")
+        # The fallback keeps working on repeat polls.
+        again = darwin.live_service_details(self.SERVICE)
+        self.assertTrue(again.get("details_stale"))
+
+    def test_never_seen_service_still_raises(self):
+        self._drop_from_board()
+        with self.assertRaises(RuntimeError):
+            darwin.live_service_details(self.SERVICE)
+
+    def test_expired_last_known_raises(self):
+        darwin.live_service_details(self.SERVICE)
+        entry = darwin._LAST_KNOWN_DETAILS[self.SERVICE]
+        entry["at"] = (time.monotonic()
+                       - darwin._LAST_KNOWN_DETAILS_TTL - 1)
+        self._drop_from_board()
+        with self.assertRaises(RuntimeError):
+            darwin.live_service_details(self.SERVICE)
+
+    def test_route_build_succeeds_from_last_known(self):
+        # Full path: build_route must succeed (and flag the
+        # payload) once the service has left the board, so the
+        # page keeps refreshing instead of freezing / 502ing.
+        from src import route
+        first = route.build_route("uk", self.SERVICE)
+        self.assertFalse(first.get("details_stale"))
+        self.assertEqual(first["destination"], "London Victoria")
+        self._drop_from_board()
+        second = route.build_route("uk", self.SERVICE)
+        self.assertTrue(second.get("details_stale"))
+        self.assertTrue(second.get("details_as_of"))
+        self.assertEqual(second["destination"], "London Victoria")
+        self.assertIn("Live updates unavailable", second.get("note", ""))
+        self.assertEqual(len(second["stations"]),
+                         len(first["stations"]))
+        # Freshly built: generated_at is now, not the last
+        # board row's time.
+        from datetime import datetime as _dt
+        gen = _dt.fromisoformat(second["generated_at"])
+        self.assertLess(abs((gen - _dt.now().astimezone()).total_seconds()),
+                        120)
 
 
 if __name__ == "__main__":

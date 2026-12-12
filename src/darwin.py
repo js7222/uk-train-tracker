@@ -308,6 +308,54 @@ _ARRDEP_SERVICES: dict = {}
 _ARRDEP_SERVICE_TTL = 120.0
 
 
+# Last-known calling points per service, keyed by serviceID:
+# {"raw", "board_crs", "board_name", "at" (monotonic),
+#  "as_of" (wall-clock ISO)}. A Darwin board only lists a
+# departure for a few minutes after it leaves, so a train that
+# has been running for a while is no longer on its origin
+# board — and live_service_details used to raise for it, which
+# made every background refresh of its route fail, freezing
+# "Updated" at the last successful build (12 Dec 2026:
+# 11600218 Victoria -> Littlehampton stuck at 15:41:45, then
+# /api/route 502ing outright once the stale cache entry was
+# evicted). The calling points of a running train do not
+# change — only its live delay/expected times do — so when
+# the board no longer lists the service, details are rebuilt
+# from the last board row that did, flagged details_stale so
+# the page says so honestly instead of pretending the times
+# are live. Entries live 4h (longer than any UK journey here)
+# and the dict is capped; a service never seen still raises.
+_LAST_KNOWN_DETAILS: dict = {}
+_LAST_KNOWN_DETAILS_TTL = 4 * 3600.0
+_LAST_KNOWN_DETAILS_CAP = 500
+
+
+def _stash_last_known(raw: dict, board_crs: str, board_name: str) -> None:
+    service_id = raw.get("serviceID") or raw.get("serviceId") or ""
+    if not service_id:
+        return
+    if len(_LAST_KNOWN_DETAILS) >= _LAST_KNOWN_DETAILS_CAP:
+        _LAST_KNOWN_DETAILS.pop(next(iter(_LAST_KNOWN_DETAILS)), None)
+    _LAST_KNOWN_DETAILS[service_id] = {
+        "raw": raw,
+        "board_crs": board_crs,
+        "board_name": board_name,
+        "at": time.monotonic(),
+        "as_of": datetime.now(ZoneInfo("Europe/London")).isoformat(
+            timespec="seconds"),
+    }
+
+
+def _last_known_details(service_id: str) -> dict | None:
+    entry = _LAST_KNOWN_DETAILS.get(service_id)
+    if entry is None:
+        return None
+    if time.monotonic() - entry["at"] > _LAST_KNOWN_DETAILS_TTL:
+        del _LAST_KNOWN_DETAILS[service_id]
+        return None
+    return entry
+
+
 # Darwin serviceID trailing segment is the board station's TIPLOC
 # (7 chars, underscore-padded), NOT its name: "11597348VICTRIC_"
 # is London Victoria, "11595476THBDGS__" is Three Bridges,
@@ -543,35 +591,10 @@ def _select_portion_group(groups, match_name, match_crs, end):
     return groups[0]
 
 
-def live_service_details(service_id: str) -> dict:
-    """Live Darwin service details, derived from the ArrDep board
-    — this product has NO GetServiceDetails endpoint (HTTP 500).
-    The service is taken from the board cache populated by a
-    board the user just viewed; otherwise the board station is
-    parsed from the serviceID trailing segment and that board is
-    fetched. Calling points are previousCallingPoints + the
-    board station itself + subsequentCallingPoints, in travel
-    order. Raises RuntimeError when the service is not found."""
-    entry = _arrdep_cached_service(service_id)
-    if entry is None:
-        station_crs = _station_crs_from_service_id(service_id)
-        if station_crs is None:
-            raise RuntimeError(
-                "Darwin details unavailable: cannot tell which "
-                f"station board {service_id!r} belongs to")
-        raw = _darwin_cache.get_or_fetch(
-            ("arrdep-board", station_crs, 20, "", ""),
-            DARWIN_CACHE_TTL_SECONDS,
-            lambda: _fetch_arrdep_board(
-                station_crs, {"numRows": 20}))
-        entry = _arrdep_cached_service(service_id)
-        if entry is None:
-            raise RuntimeError(
-                "Darwin details unavailable: service "
-                f"{service_id!r} is not on the {station_crs} board")
-    raw = entry["raw"]
-    board_crs = entry["board_crs"]
-    board_name = entry["board_name"]
+def _details_from_raw(raw: dict, board_crs: str, board_name: str) -> dict:
+    """Calling points for one raw ArrDep service row, in travel
+    order: previousCallingPoints + the board station itself +
+    subsequentCallingPoints, one portion only."""
     now = datetime.now(ZoneInfo("Europe/London"))
     # One portion only (see _select_portion_group): the board
     # row's origin portion before the board station, its
@@ -629,7 +652,7 @@ def live_service_details(service_id: str) -> dict:
     return {
         "source": "darwin",
         "service_id": raw.get("serviceID") or raw.get("serviceId")
-        or service_id,
+        or "",
         "operator": raw.get("operator", ""),
         "scheduled": scheduled,
         "expected": expected,
@@ -639,6 +662,49 @@ def live_service_details(service_id: str) -> dict:
         "destination": _loc_name(raw.get("destination")),
         "calling_points": calling,
     }
+
+
+def live_service_details(service_id: str) -> dict:
+    """Live Darwin service details, derived from the ArrDep board
+    — this product has NO GetServiceDetails endpoint (HTTP 500).
+    The service is taken from the board cache populated by a
+    board the user just viewed; otherwise the board station is
+    parsed from the serviceID trailing segment and that board is
+    fetched. Calling points are previousCallingPoints + the
+    board station itself + subsequentCallingPoints, in travel
+    order. Raises RuntimeError when the service is not found —
+    except when it was seen on a board recently (see
+    _LAST_KNOWN_DETAILS): a running train drops off its origin
+    board minutes after departure, and its calling points do
+    not change, so the last board row is reused, flagged
+    details_stale, instead of failing the route rebuild."""
+    entry = _arrdep_cached_service(service_id)
+    if entry is None:
+        station_crs = _station_crs_from_service_id(service_id)
+        if station_crs is None:
+            raise RuntimeError(
+                "Darwin details unavailable: cannot tell which "
+                f"station board {service_id!r} belongs to")
+        raw = _darwin_cache.get_or_fetch(
+            ("arrdep-board", station_crs, 20, "", ""),
+            DARWIN_CACHE_TTL_SECONDS,
+            lambda: _fetch_arrdep_board(
+                station_crs, {"numRows": 20}))
+        entry = _arrdep_cached_service(service_id)
+    if entry is None:
+        known = _last_known_details(service_id)
+        if known is not None:
+            details = _details_from_raw(
+                known["raw"], known["board_crs"], known["board_name"])
+            details["details_stale"] = True
+            details["details_as_of"] = known["as_of"]
+            return details
+        raise RuntimeError(
+            "Darwin details unavailable: service "
+            f"{service_id!r} is not on the {station_crs} board")
+    _stash_last_known(entry["raw"], entry["board_crs"], entry["board_name"])
+    return _details_from_raw(entry["raw"], entry["board_crs"],
+                             entry["board_name"])
 
 
 # ---------------------------------------------------------------- demo

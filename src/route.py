@@ -1384,6 +1384,16 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
 
     if details.get("cross_border_note"):
         note = (note + " " + details["cross_border_note"]).strip()
+    # Darwin details rebuilt from the last board row that listed
+    # the train (it has dropped off its origin board): the
+    # calling points are unchanged, but the delay/expected times
+    # are as of that row, not live. Say so — the client shows it
+    # next to "Updated" — instead of letting a freshly built
+    # payload pose as live data.
+    details_stale = bool(details.get("details_stale"))
+    if details_stale:
+        note = (note + " Live updates unavailable — showing last "
+                "reported times.").strip()
     return {
         "source": details.get("source", "darwin" if country == "uk" else country),
         "country": country,
@@ -1400,6 +1410,8 @@ def build_route(country: str, service_id: str, at: int | None = None) -> dict:
         "delay_minutes": delay,
         "cancelled": bool(details.get("cancelled")),
         "generated_at": now.isoformat(timespec="seconds"),
+        "details_stale": details_stale,
+        "details_as_of": details.get("details_as_of") or "",
         # The moment this payload describes (anchor for replay /
         # tonight's nearby, else now). The client must never
         # present a future anchor as the live "Updated" time.
