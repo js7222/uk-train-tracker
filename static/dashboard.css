@@ -94,7 +94,11 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .station-graph-edge{position:absolute;border-radius:2px;transform-origin:0 50%;z-index:0}
 .station-graph-node{z-index:2}
 .station-graph-label{position:absolute;font-size:11px;line-height:13px;text-align:center;overflow-wrap:break-word;color:#333;pointer-events:none;z-index:5;text-shadow:0 0 3px #fbfdff,0 0 3px #fbfdff,0 1px 2px #fbfdff}
-.line-zoom-controls{position:absolute;top:8px;right:8px;z-index:1001;display:none;gap:4px}
+/* Line zoom buttons live in the controls row above the diagram,
+   not overlaid on it: absolutely positioned over the diagram
+   they covered station labels and dots whenever the diagram
+   was panned (e.g. "St Albans" partly hidden, 13 Dec 2026). */
+.line-zoom-controls{display:none;gap:4px}
 .line-zoom-controls button{min-width:40px;min-height:40px;padding:6px 10px;font-size:18px;line-height:1;border:1px solid #888;border-radius:6px;background:rgba(255,255,255,.94);box-shadow:0 1px 4px rgba(0,0,0,.18)}
 .line-zoom-controls button:disabled{opacity:.4;cursor:not-allowed}
 .line-zoom-controls .line-fit-btn{font-size:13px;font-weight:bold}

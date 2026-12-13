@@ -965,6 +965,10 @@ let trackMapTrainMarkers = [];   // [{marker, route, spread:[dlat, dlon]}]
 let trackLineTrainDots = [];     // [{el, labelEl, route, place, isTracked, width}]
 let trackMapStationMarkers = []; // [{marker, expectedTs, isSel}]
 let trackLineStationDots = [];   // [{el, expectedTs, isSel, isHub}]
+// Station/route label elements in train line view [{el}]:
+// hidden while a triangle covers them (see
+// updateLineTrainLabelOverlap), reappearing when it moves on.
+let trackLineStationLabels = [];
 // Sequence guard for background /api/nearby loads: only the latest
 // one may touch the list or the map, so a slow reply for a previous
 // train (or an earlier refresh) can never overwrite the current one.
@@ -1319,6 +1323,13 @@ function updateZoomButtons() {
   const overlay = document.getElementById('lineZoomControls');
   if (overlay) {
     overlay.style.display = trackView === 'line' ? 'inline-flex' : 'none';
+  }
+  // One zoom group per view: in Line view the line controls
+  // already carry −/Fit/+, so the map −/+ would sit beside
+  // them doing the same job.
+  const mapZoom = document.getElementById('mapZoomControls');
+  if (mapZoom) {
+    mapZoom.style.display = trackView === 'line' ? 'none' : '';
   }
 }
 // Zoom buttons: in Map view they drive Leaflet (LOD follows the
@@ -2221,7 +2232,14 @@ function rankStationResults(list, q) {
     if (n === needle) return 0;
     if (n.indexOf(needle) === 0) return 1;
     if (n.split(' ').some(w => w.indexOf(needle) === 0)) return 2;
-    return 3;
+    // A multi-word query that appears mid-name ("St Pancras"
+    // in "London St Pancras (Intl)") is a far better hit than
+    // a name that merely shares a first word — without this
+    // tier it ranked the same as no match at all, so a flood
+    // of weak "St..." prefix matches crowded it out entirely
+    // (13 Dec 2026).
+    if (n.indexOf(needle) >= 0) return 3;
+    return 4;
   };
   return list.map((s, i) => ({s: s, i: i, rank: rank(s.name)}))
     .sort((a, b) => a.rank - b.rank || a.i - b.i)
@@ -2281,10 +2299,23 @@ async function fetchStationSearchResultsUpstream(q, onProgress) {
             .map(s => ({...s, country: country})), q);
         batch.forEach(s => {
           const k = stationSearchNorm(s.name);
-          if (!k || seen.has(k) || shown.length >= 10) return;
+          if (!k || seen.has(k)) return;
           seen.add(k);
           shown.push(s);
         });
+        // Keep the best 10 by match quality across ALL
+        // countries, re-ranked on every landing: a slow
+        // country's exact hit must displace a fast country's
+        // flood of weak prefix matches (typing "St Pancras"
+        // returned only Italian "St..." stations, 13 Dec 2026:
+        // ViaggiaTreno's "ST" variant floods the list while
+        // Huxley's "London St Pancras (Intl)" was still in
+        // flight, and the old first-come cap of 10 dropped
+        // it). Progressive rendering still updates on each
+        // emit, now in match order.
+        const ranked = rankStationResults(shown, q).slice(0, 10);
+        shown.length = 0;
+        shown.push(...ranked);
         const fi = failed.indexOf(country);
         if (fi >= 0) failed.splice(fi, 1);
       })
@@ -8277,6 +8308,42 @@ function updateLineTrainLabelOverlap() {
     d.labelEl.style.display = hidden ? 'none' : '';
     if (!hidden) kept.push(box);
   });
+  // Station labels a dot-cleared triangle covers: at high lzc
+  // the triangle is too wide for the gaps between dots, so no
+  // sideways nudge or flip clears it (tracked triangle over
+  // "Balcombe" and "Brighton 20:43", Bedford->Brighton line
+  // view zoomed out twice, 13 Dec 2026). Hide the label until
+  // the triangle moves on — its name stays in the dot title
+  // and the Stops table, and a hidden label is never a lie the
+  // way a covered one is. Same >2px-in-both-dimensions cover
+  // rule as the render-time nudge; re-checked on every tick.
+  // Label width/height are calc(Npx*--lzc) for planned labels
+  // (scale with the current zoom) and plain px for branch
+  // route labels (already fixed at render).
+  const effPx = s => {
+    if (!s) return 0;
+    const m = /([\d.]+)px/.exec(s);
+    if (!m) return 0;
+    return parseFloat(m[1]) * (s.indexOf('calc') >= 0 ? lzc : 1);
+  };
+  const triBoxes = (trackLineTrainDots || [])
+    .filter(dd => dd && dd.el).map(dd => {
+      const x = parseFloat(dd.el.style.left) || 0;
+      const y = parseFloat(dd.el.style.top) || 0;
+      const half = (dd.isTracked ? 10 : 7.5) * lzc;
+      return {l: x - half, r: x + half, t: y - half, b: y + half};
+    });
+  (trackLineStationLabels || []).forEach(rec => {
+    if (!rec || !rec.el) return;
+    const left = parseFloat(rec.el.style.left) || 0;
+    const top = parseFloat(rec.el.style.top) || 0;
+    const box = {l: left, r: left + effPx(rec.el.style.width),
+      t: top, b: top + effPx(rec.el.style.height)};
+    const covered = triBoxes.some(tb =>
+      Math.min(tb.r, box.r) - Math.max(tb.l, box.l) > 2
+      && Math.min(tb.b, box.b) - Math.max(tb.t, box.t) > 2);
+    rec.el.style.display = covered ? 'none' : '';
+  });
 }
 // Map label for a train (12 Dec 2026, East Croydon): UK trains
 // show their destination ("Brighton") instead of the cryptic
@@ -10482,6 +10549,7 @@ function renderLineView(r, others) {
   inner.innerHTML = '';
   trackLineTrainDots = [];
   trackLineStationDots = [];
+  trackLineStationLabels = [];
   const main = r.stations || [];
   const n = main.length;
   const container = document.getElementById('trackLine');
@@ -10947,8 +11015,9 @@ function renderLineView(r, others) {
             return;
           }
           occupiedLabelBoxes.push(box);
-          drawPlannedLabel(inner, plan, seg.y, 'line-label',
-            {name: plan.station.name, labelKind: 'branch-station'});
+          trackLineStationLabels.push({el: drawPlannedLabel(inner,
+            plan, seg.y, 'line-label',
+            {name: plan.station.name, labelKind: 'branch-station'})});
         });
       }
     });
@@ -10962,6 +11031,7 @@ function renderLineView(r, others) {
     lab.dataset.serviceId = c.route.service_id;
     lab.dataset.labelKind = 'branch-route';
     lab.dataset.anchorX = String(c.labelAnchorX);
+    trackLineStationLabels.push({el: lab});
   });
 
   // The main line itself.
@@ -11012,8 +11082,9 @@ function renderLineView(r, others) {
   });
   if (showStations) {
     keptMainLabels.forEach(plan => {
-      drawPlannedLabel(inner, plan, mainY, 'line-label',
-        {name: plan.station.name, labelKind: 'main-station'});
+      trackLineStationLabels.push({el: drawPlannedLabel(inner,
+        plan, mainY, 'line-label',
+        {name: plan.station.name, labelKind: 'main-station'})});
     });
   }
 
@@ -11081,6 +11152,7 @@ function renderLineView(r, others) {
       const triHalf = (t.isTracked ? 10 : 7.5) * lzc;
       const dotR = 8 * lzc + 1;
       let dotClearDy = 0;
+      let dotClearDx = 0;
       for (const d of trackLineStationDots) {
         if (!d || !d.el) continue;
         const dx = parseFloat(d.el.style.left) || 0;
@@ -11088,7 +11160,64 @@ function renderLineView(r, others) {
         if (Math.abs(x - dx) < triHalf + dotR + 1
             && Math.abs(p.y - dy) < triHalf + dotR + 1) {
           const dir = p.y < mainY - 4 ? -1 : 1;
-          dotClearDy = dir * (dotR + triHalf + 2);
+          const shift = dir * (dotR + triHalf + 2);
+          // The shift clears the dot but can push the triangle
+          // onto a station label (line view, 13 Dec 2026: the
+          // tracked triangle below stop 17 sat on the start of
+          // the "London St Pancras (Intl)" label — the shifted
+          // triangle reaches 28*lzc+3 from the line while
+          // station labels start 24*lzc away). Keep it clear
+          // of the label boxes: first a small sideways nudge
+          // along the line to the nearest fully clear slot
+          // (bounded, so the train is never misplaced far,
+          // and clear of neighbouring dots too), then the
+          // other perpendicular direction if that is fully
+          // clear — never across the main line for a branch
+          // train. If nothing clears, keep the dot clear:
+          // the stop number matters more than the label text,
+          // and what is left is at most a <=2px graze of the
+          // label's edge (the arrow's empty corner), not a
+          // cover.
+          const triBox = (ddx, ddy) => ({l: x + ddx - triHalf,
+            r: x + ddx + triHalf,
+            t: p.y + ddy - triHalf, b: p.y + ddy + triHalf});
+          const overlaps = (a, b) => a.l < b.r && b.l < a.r
+            && a.t < b.b && b.t < a.b;
+          const hitsLabel = (ddx, ddy) => occupiedLabelBoxes
+            .some(b => overlaps(triBox(ddx, ddy), b));
+          const dotBoxes = trackLineStationDots
+            .filter(dd => dd && dd.el).map(dd => {
+              const ddx = parseFloat(dd.el.style.left) || 0;
+              const ddy = parseFloat(dd.el.style.top) || 0;
+              return {l: ddx - dotR, r: ddx + dotR,
+                t: ddy - dotR, b: ddy + dotR};
+            });
+          const hitsDot = (ddx, ddy) => dotBoxes
+            .some(b => overlaps(triBox(ddx, ddy), b));
+          dotClearDy = shift;
+          if (hitsLabel(0, shift)) {
+            let nudged = null;
+            for (let nd = 2; nd <= 40; nd += 2) {
+              if (x - nd >= 13 && !hitsLabel(-nd, shift)
+                  && !hitsDot(-nd, shift)) {
+                nudged = -nd; break;
+              }
+              if (x + nd <= width - 13 && !hitsLabel(nd, shift)
+                  && !hitsDot(nd, shift)) {
+                nudged = nd; break;
+              }
+            }
+            if (nudged != null) {
+              dotClearDx = nudged;
+            } else {
+              const flippedY = p.y - shift;
+              const sameSide = Math.abs(p.y - mainY) <= 4
+                || (flippedY - mainY) * (p.y - mainY) > 0;
+              if (sameSide && !hitsLabel(0, -shift)) {
+                dotClearDy = -shift;
+              }
+            }
+          }
           break;
         }
       }
@@ -11099,9 +11228,9 @@ function renderLineView(r, others) {
         labelDy = (p.y < mainY - 4 ? 8 * lzc + 2 : -(23 * lzc + 2))
           - dotClearDy;
       }
-      return {x: x, y: p.y + dotClearDy, labelDy: labelDy,
+      return {x: x + dotClearDx, y: p.y + dotClearDy, labelDy: labelDy,
               labelDx: t.labelDxOverride || 0,
-              angleDeg: p.angleDeg};
+              angleDeg: p.angleDeg, dotClearDy: dotClearDy};
     };
   });
   // Trains at (nearly) the same place — a same-route train
@@ -11176,8 +11305,22 @@ function renderLineView(r, others) {
     const r = 8 * lzcTrain + 1;
     placedBoxes.push({l: x - r, r: x + r, t: y - r, b: y + r});
   });
-  trains.filter(t => t.initial)
-    .map(t => ({t: t, p: t.place(t.isTracked ? replayClockMs() : renderClock)}))
+  const labelPlacements = trains.filter(t => t.initial)
+    .map(t => ({t: t, p: t.place(t.isTracked ? replayClockMs() : renderClock)}));
+  // A dot-cleared triangle sits off the line, in the label
+  // bands: keep train-number labels off it (13 Dec 2026 — the
+  // flip in place() puts the triangle where its own label
+  // would otherwise sit, so the label must move to the free
+  // side). Only dot-cleared triangles: an on-line triangle's
+  // box touches its own label's box by construction, and the
+  // label belongs above it.
+  labelPlacements.forEach(({t, p}) => {
+    if (!p || !p.dotClearDy) return;
+    const half = (t.isTracked ? 10 : 7.5) * lzcTrain;
+    placedBoxes.push({l: p.x - half, r: p.x + half,
+      t: p.y - half, b: p.y + half});
+  });
+  labelPlacements
     .sort((a, b) => a.p.x - b.p.x)
     .forEach(({t, p}) => {
       const onBranch = Math.abs(p.y - mainY) > 4;
@@ -11258,6 +11401,9 @@ function renderLineView(r, others) {
     trackedDot ? parseFloat(trackedDot.el.style.left) : width / 2,
     trackedDot ? parseFloat(trackedDot.el.style.top) : 80,
     'train:' + r.service_id, 620, {minFitScale: 0.92});
+  // Hide any station label a dot-cleared triangle already
+  // covers at render time; the 1s tick re-checks it live.
+  updateLineTrainLabelOverlap();
 }
 // Station graph, line view: one network diagram. Shared
 // segments are single edges, branches fork at shared stations,

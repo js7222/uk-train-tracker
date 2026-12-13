@@ -133,7 +133,8 @@
 <label id="showBranchesWrap"><input type="checkbox" id="showBranchesToggle" onchange="setTrackToggles()"> Branches</label>
 <label><input type="checkbox" id="showStationsToggle" checked onchange="setTrackToggles()"> Other stations</label>
 <label><input type="checkbox" id="showLabelsToggle" checked onchange="setTrackToggles()"> Labels</label>
-<span class="zoom-controls" role="group" aria-label="Zoom: more detail in, less out"><button type="button" id="zoomOutBtn" aria-label="Zoom out — fewer, most relevant trains" onclick="diagramZoomStep(-1)">−</button><button type="button" id="zoomInBtn" aria-label="Zoom in — more trains and detail" onclick="diagramZoomStep(1)">+</button></span>
+<span class="zoom-controls" id="mapZoomControls" role="group" aria-label="Zoom: more detail in, less out"><button type="button" id="zoomOutBtn" aria-label="Zoom out — fewer, most relevant trains" onclick="diagramZoomStep(-1)">−</button><button type="button" id="zoomInBtn" aria-label="Zoom in — more trains and detail" onclick="diagramZoomStep(1)">+</button></span>
+<span class="line-zoom-controls" id="lineZoomControls" role="group" aria-label="Line diagram zoom"><button type="button" id="lineZoomOutBtn" aria-label="Zoom line diagram out" onclick="diagramZoomStep(-1)">−</button><button type="button" class="line-fit-btn" id="lineFitBtn" aria-label="Fit line diagram" onclick="lineZoomFit()">Fit</button><button type="button" id="lineZoomInBtn" aria-label="Zoom line diagram in" onclick="diagramZoomStep(1)">+</button></span>
 <span class="spacer"></span>
 <span class="jump-to"><label>Jump to <input type="date" id="replayDate" onchange="replaySeek()" aria-label="Replay date — jump to a date"></label></span>
 </div>
@@ -154,7 +155,6 @@
 <div id="trackDiagram">
 <div id="trackMap"></div>
 <div id="trackLine" style="display:none"><div id="trackLineInner"></div></div>
-<span class="line-zoom-controls" id="lineZoomControls" role="group" aria-label="Line diagram zoom"><button type="button" id="lineZoomOutBtn" aria-label="Zoom line diagram out" onclick="diagramZoomStep(-1)">−</button><button type="button" class="line-fit-btn" id="lineFitBtn" aria-label="Fit line diagram" onclick="lineZoomFit()">Fit</button><button type="button" id="lineZoomInBtn" aria-label="Zoom line diagram in" onclick="diagramZoomStep(1)">+</button></span>
 <div id="diagramStatusSlot"><p id="diagramStatus" style="display:none" aria-live="polite"></p><p id="lodHint" style="display:none" aria-live="polite"><small></small></p><p id="trackUpdating" style="display:none" aria-live="polite"><small>Updating…</small></p></div>
 <p id="trackSpreadNote" style="display:none"><small>Overlapping trains spread apart.</small></p>
 <p class="legend"><span class="legend-item"><span class="sw legend-line" style="background:#0b2a6b"></span><span id="legendRoute1">tracked route</span></span>
