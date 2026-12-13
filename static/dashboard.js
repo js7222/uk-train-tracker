@@ -3586,10 +3586,12 @@ function refreshPositions() {
     // label below is a separate element and stays upright.
     setTrainMarkerAngle(d.el, p.angleDeg, d.dirSign || 1);
     // Explicit label box (see planStationLabels): left is the
-    // box edge, clamped inside the diagram at the ends.
+    // box edge, clamped inside the diagram at the ends — and
+    // inside the visible viewport on the tick, when the
+    // transform is current (see clampTrainLabelLeft).
     if (d.labelEl) {
-      d.labelEl.style.left = clampLabelLeft(p.x + (p.labelDx || 0),
-        (d.labelWidth || 56) * lineZoomLzc(), d.width) + 'px';
+      d.labelEl.style.left = clampTrainLabelLeft(p.x + (p.labelDx || 0),
+        (d.labelWidth || 56) * lineZoomLzc(), d.width, p.x) + 'px';
       d.labelEl.style.top = (p.y + p.labelDy) + 'px';
     }
   });
@@ -6907,6 +6909,35 @@ function labelBoxHeight(text, width, bold) {
 function clampLabelLeft(centreX, width, diagramWidth) {
   return Math.max(2, Math.min(centreX - width / 2,
     Math.max(2, diagramWidth - width - 2)));
+}
+// Visible diagram window in diagram px, from the current pan/
+// zoom: screenX = diagramX * scale + tx, so the viewport's
+// left edge in diagram px is -tx/scale. Train labels are
+// clamped to the diagram by clampLabelLeft, but a panned view
+// (Fit centres on the tracked train) can still leave a label
+// half off the viewport's edge ("…2496" at Fit, 13 Dec 2026).
+// Pull such a label into view — but only when its triangle is
+// itself visible, so a label for an off-screen train stays
+// with its triangle. Applied on the 1s position tick, when
+// the transform is current; render-time placement keeps the
+// diagram clamp (the fit runs after it, so tx is stale there).
+function lineVisibleWindow() {
+  const container = document.getElementById('trackLine');
+  const cw = container ? (container.clientWidth || 390) : 390;
+  const s = lineZoom.scale || 1;
+  const left = (-(lineZoom.tx || 0)) / s;
+  return {left: left, right: left + cw / s};
+}
+function clampTrainLabelLeft(centreX, width, diagramWidth, triX) {
+  let left = clampLabelLeft(centreX, width, diagramWidth);
+  try {
+    const win = lineVisibleWindow();
+    if (triX >= win.left && triX <= win.right) {
+      left = Math.max(win.left + 2,
+        Math.min(left, win.right - width - 2));
+    }
+  } catch (e) { /* diagram clamp stands */ }
+  return left;
 }
 // Plan station labels for one line (main or branch segment).
 // items: [{station, x, endpoint}] in order. opts: {spacing,
@@ -11196,8 +11227,28 @@ function renderLineView(r, others) {
             .some(b => overlaps(triBox(ddx, ddy), b));
           dotClearDy = shift;
           if (hitsLabel(0, shift)) {
+            // The sideways nudge must never carry the triangle
+            // past the midpoint to a neighbouring stop: at 28px
+            // stop spacing the old 40px cap is 1.4 stops, and a
+            // reader takes the triangle for the wrong stop. Cap
+            // it at half the gap to the nearest stop on the
+            // same line (11615337, 13 Dec 2026); if no slot
+            // clears inside the cap, the flip below — or the
+            // tick hiding the covered label — takes over
+            // instead, and the triangle stays on its own stop.
+            let nudgeCap = 40;
+            for (const dd of trackLineStationDots) {
+              if (!dd || !dd.el) continue;
+              const ddx = parseFloat(dd.el.style.left) || 0;
+              const ddy = parseFloat(dd.el.style.top) || 0;
+              if (Math.abs(ddy - p.y) > 4) continue;
+              const gap = Math.abs(ddx - x);
+              if (gap > 0) {
+                nudgeCap = Math.min(nudgeCap, Math.floor(gap / 2));
+              }
+            }
             let nudged = null;
-            for (let nd = 2; nd <= 40; nd += 2) {
+            for (let nd = 2; nd <= nudgeCap; nd += 2) {
               if (x - nd >= 13 && !hitsLabel(-nd, shift)
                   && !hitsDot(-nd, shift)) {
                 nudged = -nd; break;
@@ -11258,8 +11309,17 @@ function renderLineView(r, others) {
   placedIdx.forEach(i => {
     const p = trains[i].initial;
     const g = groups[groups.length - 1];
+    // Absolute x distance: the list is sorted by (y, x), so a
+    // dot-cleared triangle (different y, so sorted after the
+    // on-line ones) with a much SMALLER x used to pass the old
+    // signed `p.x - last.x < 24` check and join a group of
+    // trains over 100px away — the spread then dragged it
+    // stops ahead of its true position (11615337 below Purley
+    // while at St Pancras, 13 Dec 2026: +89px at fit, +124px
+    // zoomed out twice). Only genuinely proximate triangles
+    // share a spread group.
     if (g && Math.abs(p.y - trains[g[g.length - 1]].initial.y) <= 4
-        && p.x - trains[g[g.length - 1]].initial.x < 24) {
+        && Math.abs(p.x - trains[g[g.length - 1]].initial.x) < 24) {
       g.push(i);
     } else {
       groups.push([i]);
@@ -11401,6 +11461,21 @@ function renderLineView(r, others) {
     trackedDot ? parseFloat(trackedDot.el.style.left) : width / 2,
     trackedDot ? parseFloat(trackedDot.el.style.top) : 80,
     'train:' + r.service_id, 620, {minFitScale: 0.92});
+  // The transform is fresh now, so pull any train label that
+  // sticks out of the viewport's edge into view (11612496 at
+  // Fit, 13 Dec 2026). The 1s tick repeats this as trains
+  // move; labels for off-screen trains stay with their
+  // triangles (see clampTrainLabelLeft).
+  try {
+    trackLineTrainDots.forEach(dd => {
+      if (!dd || !dd.labelEl) return;
+      const triX = parseFloat(dd.el.style.left) || 0;
+      const labW = (dd.labelWidth || 56) * lineZoomLzc();
+      const cur = parseFloat(dd.labelEl.style.left) || 0;
+      dd.labelEl.style.left = clampTrainLabelLeft(
+        cur + labW / 2, labW, dd.width || width, triX) + 'px';
+    });
+  } catch (e) { /* labels keep the diagram clamp */ }
   // Hide any station label a dot-cleared triangle already
   // covers at render time; the 1s tick re-checks it live.
   updateLineTrainLabelOverlap();
