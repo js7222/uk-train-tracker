@@ -224,6 +224,20 @@ class ArrDepTestCase(unittest.TestCase):
         self.assertIsNone(
             darwin._station_crs_from_service_id("nonsense"))
 
+    def test_sutton_and_epsom_tiplocs_resolve(self):
+        # 12 Dec 2026: /api/route for 11597504SUTTON__ (Epsom ->
+        # London Bridge, departing Sutton 22:56) failed with
+        # "cannot tell which station board" once the 120s board
+        # cache expired — SUTTON and EPSM were missing from the
+        # TIPLOC table, although both boards work (SUO and EPS
+        # return their boards live).
+        self.assertEqual(
+            darwin._station_crs_from_service_id("11597504SUTTON__"),
+            "SUO")
+        self.assertEqual(
+            darwin._station_crs_from_service_id("11597496EPSM____"),
+            "EPS")
+
     def test_get_board_and_get_service_details_wrappers(self):
         board = darwin.get_board("HRH", kind="departure")
         self.assertEqual(board["source"], "darwin")
@@ -441,6 +455,33 @@ class LastKnownDetailsTestCase(unittest.TestCase):
         self._drop_from_board()
         with self.assertRaises(RuntimeError):
             darwin.live_service_details(self.SERVICE)
+
+    def test_unknown_crs_falls_back_to_last_known(self):
+        # 12 Dec 2026: live_service_details raised "cannot tell
+        # which station board" for a service whose TIPLOC was
+        # not in the table (Sutton) BEFORE consulting the
+        # last-known stash — so /api/route for 11597504SUTTON__
+        # failed once the 120s board cache expired, although
+        # the train had been seen minutes before. A stashed row
+        # must be used instead of raising, for any unknown CRS.
+        row = copy.deepcopy(
+            [s for s in self.payload.get("trainServices") or []
+             if (s.get("serviceID") or s.get("serviceId"))
+             == self.SERVICE][0])
+        row["serviceID"] = "11597504ZZZZZZZ_"
+        row["origin"] = [{"locationName": "Epsom", "crs": "EPS",
+                          "assocIsCancelled": False}]
+        row["destination"] = [{"locationName": "London Bridge",
+                               "crs": "LBG",
+                               "assocIsCancelled": False}]
+        darwin._stash_last_known(row, "ZZZ", "Nowhere")
+        darwin._ARRDEP_SERVICES.clear()
+        darwin._darwin_cache = TTLCache()
+        details = darwin.live_service_details("11597504ZZZZZZZ_")
+        self.assertTrue(details.get("details_stale"))
+        self.assertEqual(details["origin"], "Epsom")
+        self.assertEqual(details["destination"], "London Bridge")
+        self.assertEqual(len(details["calling_points"]), 19)
 
     def test_route_build_succeeds_from_last_known(self):
         # Full path: build_route must succeed (and flag the

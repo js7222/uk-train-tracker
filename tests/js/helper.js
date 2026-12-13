@@ -39,7 +39,8 @@ function dashboardHtml() {
   return html;
 }
 
-function loadPage({fetch: fetchStub, hash, width, height}) {
+function loadPage({fetch: fetchStub, hash, width, height,
+  sessionStorageSeed}) {
   const {JSDOM} = require('jsdom');
   let html = dashboardHtml();
   const leaflet = fs.readFileSync(
@@ -61,6 +62,14 @@ function loadPage({fetch: fetchStub, hash, width, height}) {
     runScripts: 'dangerously', pretendToBeVisual: true,
     beforeParse(window) {
       window.fetch = fetchStub;
+      // Pre-seed sessionStorage before the page script runs
+      // (a tab that cached an older dots dataset, or a stale
+      // board) — the page reads it during init.
+      if (sessionStorageSeed) {
+        for (const [k, v] of Object.entries(sessionStorageSeed)) {
+          try { window.sessionStorage.setItem(k, v); } catch (e) {}
+        }
+      }
       window.HTMLCanvasElement.prototype.getContext = () => null;
       Object.defineProperty(window.HTMLElement.prototype, 'clientWidth',
         {get() { return width || 800; }});

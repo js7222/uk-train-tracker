@@ -1,6 +1,7 @@
 """Station-dots dataset regressions: dense sourced dots,
 importance tiers by zoom, Ancona/Pescara present and clickable
 (code or resolvable name), no invented/duplicate places."""
+import importlib.util
 import os
 import sys
 import unittest
@@ -313,6 +314,41 @@ class TestStationDots(unittest.TestCase):
                 and abs(d["lat"] - 41.9) < 1.5
                 and abs(d["lon"] - 12.5) < 1.5]
         self.assertGreaterEqual(len(near), 8)
+
+
+@unittest.skipUnless(importlib.util.find_spec("fastapi"),
+                     "fastapi not installed (CI python is stdlib-only; "
+                     "run with the app venv to exercise app.py)")
+class TestStationDotsEndpoint(unittest.TestCase):
+    """GET /api/station-dots carries a ``version`` hash of the
+    payload, so the client can revalidate its session cache:
+    a tab that cached pre-seed dots (Sutton detour via Denmark
+    Hill, 12 Dec 2026) heals itself when the server ships new
+    seeds, instead of drawing the old corridor for the session.
+    The HTTP cache is short (300s, was 86400) so a reload
+    revalidates promptly after a deploy."""
+
+    def test_version_present_stable_and_matching(self):
+        import hashlib
+        import json
+        import app as app_module
+        first = app_module.station_dots_endpoint()
+        second = app_module.station_dots_endpoint()
+        first_body = json.loads(first.body)
+        second_body = json.loads(second.body)
+        self.assertGreater(len(first_body["stations"]), 800)
+        version = first_body.get("version")
+        self.assertIsInstance(version, str)
+        self.assertRegex(version, r"^[0-9a-f]{12}$")
+        self.assertEqual(version, second_body.get("version"))
+        expected = hashlib.sha256(
+            json.dumps(first_body["stations"],
+                       sort_keys=True).encode()).hexdigest()[:12]
+        self.assertEqual(version, expected)
+        self.assertIn("max-age=300",
+                      first.headers.get("Cache-Control", ""))
+        self.assertNotIn("max-age=86400",
+                         first.headers.get("Cache-Control", ""))
 
 
 if __name__ == "__main__":

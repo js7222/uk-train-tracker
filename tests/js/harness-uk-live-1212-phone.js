@@ -404,6 +404,72 @@ function lineChecks(w, d, tag) {
   check(tag + ': every numbered dot paints above any triangle '
     + 'covering it (' + tris.length + ' triangles)',
     covered.length === 0, covered.slice(0, 4).join('; '));
+  // Triangles must not SIT on the numbered dots either: the
+  // z-order above only keeps the number text legible, while
+  // the triangle's shape (bigger than the dot) swallows the
+  // circle (Bedford->Brighton line view zoomed out twice, 12
+  // Dec 2026: triangles on dots 2, 6, 8, 9, 10, 12, 13/14,
+  // 16, 17, 19 — 16 overlaps). Triangles are shifted off the
+  // line when they would touch a dot, so no triangle box may
+  // overlap any dot box at all.
+  const geomHits = [];
+  tris.forEach(t => {
+    dotBoxes.forEach(db => {
+      if (overlap({left: db.box.l, right: db.box.r, top: db.box.t,
+            bottom: db.box.b},
+          {left: t.box.left, right: t.box.right, top: t.box.top,
+            bottom: t.box.bottom}, 0)) {
+        geomHits.push('#' + db.n + ' under a triangle');
+      }
+    });
+  });
+  check(tag + ': no triangle overlaps any numbered dot '
+    + 'geometrically (' + tris.length + ' triangles)',
+    geomHits.length === 0, geomHits.slice(0, 4).join('; '));
+  // Main route label ("Bedford → Brighton") must stay on one
+  // line and clear the origin station label: its box was fixed
+  // px while the font is counter-scaled (11px*--lzc), so at
+  // zoom-out it wrapped to two lines and spilled onto
+  // "Bedford 20:16" (same live view). The box now scales with
+  // --lzc, so the text fits on the planned one line, and the
+  // origin label is dropped rather than drawn on top of it.
+  const mainLab = inner.querySelector('.main-line-label');
+  let mainOk = false, mainWhy = 'missing';
+  if (mainLab) {
+    const mW = /calc\(([\d.]+)px/.exec(mainLab.style.width);
+    const boxW = mW ? parseFloat(mW[1]) * lzc : pxNum(mainLab.style.width);
+    const text = (mainLab.textContent || '').trim();
+    const charW = 6.7 * lzc;
+    let lines = 1, cur = 0;
+    text.split(' ').forEach(word => {
+      const ww = word.length * charW;
+      if (cur === 0) cur = ww;
+      else if (cur + charW + ww <= boxW) cur += charW + ww;
+      else { lines++; cur = ww; }
+    });
+    const mH = /calc\(([\d.]+)px/.exec(mainLab.style.height);
+    const boxH = mH ? parseFloat(mH[1]) * lzc : pxNum(mainLab.style.height);
+    const mainBox = {left: 2, right: 2 + boxW, top: 4,
+      bottom: 4 + boxH};
+    const origin = Array.from(inner.querySelectorAll('.line-label'))
+      .find(el => /^Bedford /.test((el.textContent || '').trim()));
+    let originOk = true;
+    if (origin) {
+      const oL = pxNum(origin.style.left);
+      const oWm = /calc\(([\d.]+)px/.exec(origin.style.width);
+      const oW = oWm ? parseFloat(oWm[1]) * lzc : pxNum(origin.style.width);
+      const oHm = /calc\(([\d.]+)px/.exec(origin.style.height);
+      const oH = oHm ? parseFloat(oHm[1]) * lzc : pxNum(origin.style.height);
+      const oBox = {left: oL, right: oL + oW,
+        top: pxNum(origin.style.top),
+        bottom: pxNum(origin.style.top) + oH};
+      originOk = !overlap(mainBox, oBox, 0);
+    }
+    mainOk = lines === 1 && originOk;
+    mainWhy = 'lines=' + lines + (originOk ? '' : ' origin overlaps');
+  }
+  check(tag + ': main route label on one line, clear of the '
+    + 'origin station label', mainOk, mainWhy);
   return {dots: dots.length, labels: labels.length, sl: sl.length};
 }
 

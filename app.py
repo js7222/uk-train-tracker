@@ -492,11 +492,21 @@ def station_dots_endpoint():
     """Seeded/cached stations as importance-tiered map dots
     (other stations, clickable even when unconnected to the
     route — Ancona from a Venezia->Reggio train). Static-ish:
-    long HTTP cache, gzip; the page also session-caches it."""
+    short HTTP cache + gzip; the page also session-caches it.
+    ``version`` is a hash of the payload: the client revalidates
+    its session cache against it, so a deploy that ships new
+    seeds (Sutton->London Bridge via Sydenham, 12 Dec 2026)
+    cannot leave a tab drawing the old dataset for ever — the
+    24h cache + unversioned session cache did exactly that.
+    max-age is 300s (was 86400) so a reload revalidates the
+    dataset promptly after a deploy."""
+    dots = geo.station_dots()
+    version = hashlib.sha256(
+        json.dumps(dots, sort_keys=True).encode()).hexdigest()[:12]
     return JSONResponse(
-        {"stations": geo.station_dots()},
+        {"stations": dots, "version": version},
         headers={"Cache-Control":
-                 "public, max-age=86400, stale-while-revalidate=604800"})
+                 "public, max-age=300, stale-while-revalidate=3600"})
 
 
 @app.get("/api/network")

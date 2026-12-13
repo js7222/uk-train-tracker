@@ -8563,17 +8563,74 @@ function discoveredStationDots() {
   }
   return found;
 }
+function dotsCacheKey() {
+  // The dots dataset changes only when the server ships new
+  // seeds, which ships with a new JS bundle: key the session
+  // cache by the loaded JS hash so a deploy's fresh dots are
+  // fetched on the next load instead of serving a pre-seed
+  // dataset for ever (Sutton detour via Denmark Hill, 12 Dec
+  // 2026). No hash when the script is inlined (harness) — the
+  // plain key. The payload ``version`` below is the second
+  // line of defence for a tab already open at deploy time.
+  try {
+    const s = document.querySelector(
+      'script[src*="/static/dashboard.js"]');
+    const m = s && /[?&]v=([0-9a-f]+)/.exec(s.src);
+    return m ? 'stationDotsV2:' + m[1] : 'stationDotsV2';
+  } catch (e) { return 'stationDotsV2'; }
+}
+// Re-render the train map once after the dots dataset changed
+// under a rendered route (a stale session cache, or a fetch
+// that landed late). Clears the one-shot flags so the render
+// actually happens; the render itself does not re-trigger it.
+function rerenderForDots() {
+  if (trackMode !== 'train' || trackView !== 'map'
+      || !trackData || !trackData.tracked) return;
+  window._dotsRerenderedFor = null;
+  window._dotsHealFor = null;
+  renderTrackView(trackData.tracked, false, trackData.others || []);
+}
+// Background revalidation of a session-cached dots dataset:
+// the cached copy is returned immediately for a fast first
+// paint, but the server's ``version`` may have moved on (new
+// seeds shipped). A changed version swaps the data in and
+// re-renders, so a tab that cached pre-seed dots heals itself
+// instead of drawing the old corridor for the session.
+function revalidateStationDots(storedVersion) {
+  api('/api/station-dots', 15000).then(r => {
+    const stations = (r && r.stations) || [];
+    const version = (r && r.version) || null;
+    if (!stations.length) return;
+    try {
+      sessionStorage.setItem(dotsCacheKey(),
+        JSON.stringify({v: version, stations: stations}));
+    } catch (e) { /* ignore */ }
+    // No version anywhere (old server / old cache): nothing to
+    // compare, and the data is the same fetch either way.
+    if (version == null && storedVersion == null) return;
+    if (version === storedVersion) return;
+    stationDotsData = stations;
+    rerenderForDots();
+  }).catch(() => { /* keep the cached copy on failure */ });
+}
 function loadStationDots() {
   if (stationDotsData && stationDotsData.length) {
     return Promise.resolve(stationDotsData);
   }
   if (stationDotsPromise) return stationDotsPromise;
   try {
-    const cached = sessionStorage.getItem('stationDotsV2');
+    const cached = sessionStorage.getItem(dotsCacheKey());
     if (cached) {
       const parsed = JSON.parse(cached);
-      if (Array.isArray(parsed) && parsed.length) {
-        stationDotsData = parsed;
+      // New format {v, stations}; the old format was a bare
+      // array (no version — always revalidate, once).
+      const stations = Array.isArray(parsed)
+        ? parsed : (parsed && parsed.stations);
+      const storedVersion = Array.isArray(parsed)
+        ? null : (parsed && parsed.v);
+      if (stations && stations.length) {
+        stationDotsData = stations;
+        revalidateStationDots(storedVersion);
         return Promise.resolve(stationDotsData);
       }
     }
@@ -8589,8 +8646,9 @@ function loadStationDots() {
       if (!stations.length) throw new Error('empty station dots');
       stationDotsData = stations;
       try {
-        sessionStorage.setItem('stationDotsV2',
-          JSON.stringify(stationDotsData));
+        sessionStorage.setItem(dotsCacheKey(),
+          JSON.stringify({v: (r && r.version) || null,
+            stations: stationDotsData}));
       } catch (e) { /* ignore */ }
       return stationDotsData;
     })
@@ -9345,9 +9403,15 @@ function corridorHubPoints(p, q) {
     .map(x => x.pt);
 }
 function expandCorridor(pts) {
-  // Returns {pts, approximate, segments}: pts with hub points
-  // inserted on long segments; segments are per-leaf-leg
-  // {pts, approximate, ferry, label}. Expansion is RECURSIVE:
+  // Returns {pts, approximate, segments, noDots}: pts with hub
+  // points inserted on long segments; segments are per-leaf-leg
+  // {pts, approximate, ferry, label}. ``noDots`` is set when the
+  // dots dataset was missing at expansion time (fetch failing
+  // through a deploy restart): every leaf is then a guess, and
+  // drawRouteSegments dashes the line instead of drawing a
+  // confident solid chord (Sutton->London Bridge drew a solid
+  // chord for four minutes live, 12 Dec 2026, because the dots
+  // had not landed yet). Expansion is RECURSIVE:
   // hub->endpoint sublegs re-expand through their own coastal
   // waypoints (Reggio->Palermo left a 54km subleg, Reggio->
   // Soverato 37km, drawn as one chord). A leaf is approximate
@@ -9413,7 +9477,13 @@ function expandCorridor(pts) {
     }
     out.push(p);
   });
-  return {pts: out, approximate: approximate, segments: segments};
+  // No dots at all: corridorHubPoints returns nothing, so the
+  // whole expansion is stop-to-stop chords. Say so, so the
+  // caller can draw them as approximate (dashed) rather than
+  // as a confident route.
+  const noDots = !stationDotsData || !stationDotsData.length;
+  return {pts: out, approximate: approximate, segments: segments,
+    noDots: noDots};
 }
 // Permanent ferry label: an explicit marker at the strait
 // midpoint, offset above the segment. A permanent Leaflet
@@ -9439,7 +9509,7 @@ function addFerryLabel(group) {
   const el = marker.getElement && marker.getElement();
   if (el) el.dataset.labelKind = 'ferry';
 }
-function drawRouteSegments(expanded, style, group) {
+function drawRouteSegments(expanded, style, group, opts) {
   // Styling is PER SUBSEGMENT, never per segment: the old
   // seg.approximate flag dashed every subsegment of the leg,
   // and with many other trains drawn that fanned pale dashed
@@ -9450,12 +9520,22 @@ function drawRouteSegments(expanded, style, group) {
   // (<=18km, no corridor hub, not crossing sea); everything
   // else solid through stops/coastal waypoints. Long sea
   // approximate subsegments are suppressed by guardRuns.
+  // ``opts.dashNoDots`` (train view only): when the corridor
+  // expanded with no dots dataset at all (``expanded.noDots``),
+  // every non-ferry, non-sea subsegment is a guess, so it
+  // draws dashed instead of as a confident solid chord
+  // (Sutton->London Bridge, 12 Dec 2026). The flag is opt-in
+  // because the station graph's own guard requires that a
+  // dots-less draw show dashed ONLY for ferry crossings
+  // (Reggio strait, harness-reggio-dashed) — the train view
+  // opts in, the graph does not.
+  const noDots = !!(opts && opts.dashNoDots && expanded.noDots);
   (expanded.segments && expanded.segments.length
     ? expanded.segments
     : [{pts: expanded.pts, approximate: expanded.approximate}])
     .forEach(seg => {
       if (seg.pts.length < 2) return;
-      guardRuns(seg.pts, seg.approximate).forEach(guarded => {
+      guardRuns(seg.pts, seg.approximate || noDots).forEach(guarded => {
       let run = [guarded[0]], runKind = null;
       const flush = () => {
         if (run.length < 2) return;
@@ -9473,6 +9553,8 @@ function drawRouteSegments(expanded, style, group) {
         const a = guarded[i - 1], b = guarded[i];
         const kind = isFerryCrossing(a[0], a[1], b[0], b[1])
           ? 'ferry'
+          : noDots && !segmentCrossesSea(a, b)
+            ? 'approx'
           : seg.approximate && segKm(a, b) <= 18
               && !segmentCrossesSea(a, b)
             ? 'approx' : 'solid';
@@ -9516,7 +9598,7 @@ function renderTrackMap(r, fit, others) {
   // thicker where the train has already travelled.
   const mainLine = expandCorridor(poly);
   drawRouteSegments(mainLine, {color: '#0b2a6b', weight: 4},
-    trackLayerGroup);
+    trackLayerGroup, {dashNoDots: true});
   // Travelled portion follows the EXPANDED line, ending at the
   // train's current position — never the raw calling-point
   // polyline. The raw line chords every long leg the train has
@@ -9539,7 +9621,13 @@ function renderTrackMap(r, fit, others) {
     }
   }
   const travelled = travelledPolyline(mainLine.pts || poly, travelledFrac);
-  if (travelled.length > 1) L.polyline(travelled, {color: '#0b2a6b', weight: 6}).addTo(trackLayerGroup);
+  // The travelled overlay follows the same honesty rule as the
+  // main line: while the corridor had no dots, the travelled
+  // stretch is a chord too, so it draws dashed (not a solid
+  // chord over the dashed line) until the heal re-renders it.
+  if (travelled.length > 1) L.polyline(travelled, {color: '#0b2a6b', weight: 6,
+    ...(mainLine.noDots ? {dashArray: '6 6', opacity: 0.7,
+      className: 'approx-segment'} : {})}).addTo(trackLayerGroup);
   // If the corridor had no dots to expand through, this route
   // drew as chords — subscribe to the dots landing and
   // re-render once, instead of waiting for the next poll tick
@@ -9550,12 +9638,12 @@ function renderTrackMap(r, fit, others) {
   // the one-shot flag keeps it to a single re-render per
   // service, so re-renders cannot stack retries. If the fetch
   // failed (a deploy restart returning 502, 12 Dec 2026),
-  // retry every 10s — the poll tick is the backstop.
+  // retry every 10s until the dots land — no cap, so a long
+  // outage cannot strand a chord on screen.
   if (!stationDotsData
       && window._dotsHealFor !== serviceKey(r.service_id)) {
     const myService = r.service_id;
     window._dotsHealFor = serviceKey(myService);
-    let attempts = 0;
     const heal = () => {
       if (trackMode !== 'train' || trackView !== 'map'
           || !trackData || !trackData.tracked
@@ -9584,16 +9672,20 @@ function renderTrackMap(r, fit, others) {
           window._dotsHealFor = null;
           renderTrackView(trackData.tracked, false,
             trackData.others || []);
-        } else if (++attempts <= 12) {
-          setTimeout(heal, 10000);
         } else {
-          // Still missing after ~2 minutes: stop here and let
-          // the poll tick restart the chain on its next render.
-          window._dotsHealFor = null;
+          // No cap on retries: the old 12-attempt cap (~2 min)
+          // plus the poll tick backing off to 240s left a
+          // confident chord on screen for the whole 22:53-22:57
+          // verification window on 12 Dec 2026 (the deploy
+          // restart kept the dots fetch failing). One small
+          // fetch per 10s while this train is displayed is
+          // cheap, and the guard above stops the chain the
+          // moment the user navigates away or the train
+          // changes, so it cannot run away.
+          setTimeout(heal, 10000);
         }
       }).catch(() => {
-        if (++attempts <= 12) setTimeout(heal, 10000);
-        else window._dotsHealFor = null;
+        setTimeout(heal, 10000);
       });
     };
     heal();
@@ -9620,7 +9712,8 @@ function renderTrackMap(r, fit, others) {
       if (expanded.pts.length >= 2) {
         drawRouteSegments(expanded,
           {color: c.color, weight: 3, opacity: 0.9,
-           className: 'branch-line'}, trackLayerGroup);
+           className: 'branch-line'}, trackLayerGroup,
+          {dashNoDots: true});
       }
       // Branch stations are detail: all at the default tier and
       // closer, run endpoints one tier out, none furthest out.
@@ -10693,13 +10786,24 @@ function renderLineView(r, others) {
   };
   const selStation = selStationEarly;
 
+  // The box scales with --lzc like every other label (see
+  // drawPlannedLabel): the font is counter-scaled (11px*--lzc),
+  // so a fixed-px box let the text wrap at zoom-out and spill
+  // down onto the origin station label ("Bedford" / "Bedford
+  // 20:46" / "Brighton" garbled at one spot, Bedford->Brighton
+  // line view zoomed out twice, 12 Dec 2026). A scaled box
+  // keeps the text on the one line the planner allowed for.
   const mainLab = addEl('line-row-label main-line-label', {
-    left: '2px', top: '4px', width: mainLabelWidth + 'px',
-    height: mainLabelHeight + 'px', color: '#0b2a6b',
+    left: '2px', top: '4px',
+    width: 'calc(' + mainLabelWidth + 'px*var(--lzc,1))',
+    height: 'calc(' + mainLabelHeight + 'px*var(--lzc,1))',
+    color: '#0b2a6b',
     whiteSpace: 'normal', overflowWrap: 'break-word'}, mainLabelText);
   mainLab.dataset.labelKind = 'main-route';
-  const fixedLabelBoxes = [{l: 2, r: 2 + mainLabelWidth,
-    t: 4, b: 4 + mainLabelHeight}];
+  const mainLabelLzc = lineZoomLzc();
+  const mainLabelBox = {l: 2, r: 2 + mainLabelWidth * mainLabelLzc,
+    t: 4, b: 4 + mainLabelHeight * mainLabelLzc};
+  const fixedLabelBoxes = [mainLabelBox];
   // Branch route-label boxes are fixed before any branch station
   // label is drawn, so station labels can avoid them (and the
   // main-line labels) instead of stacking unreadably.
@@ -10749,7 +10853,15 @@ function renderLineView(r, others) {
       return pri(a) - pri(b)
         || main.indexOf(a.station) - main.indexOf(b.station);
     });
-    const keptBoxes = [];
+    // The main route label is seeded too: the keep check used
+    // to test station labels only against each other, so the
+    // origin label ("Bedford 20:46") could be kept on top of
+    // the route label ("Bedford → Brighton") at the origin end
+    // (line view zoomed out, 12 Dec 2026). A station label
+    // that would overlap the route label is dropped instead —
+    // its name stays in the dot title and the Stops table, and
+    // the origin name is already in the route label itself.
+    const keptBoxes = [mainLabelBox];
     byPriority.forEach(plan => {
       const box = scaledPlannedLabelBox(plan, mainY, lzcLabels);
       if (keptBoxes.some(b => labelBoxesOverlap(box, b))) return;
@@ -10950,12 +11062,44 @@ function renderLineView(r, others) {
       // an unscaled -18 at zoom-out leaves the label sitting
       // on the dot (Bedford->Brighton, 12 Dec 2026).
       const lzc = lineZoomLzc();
-      let labelDy;
-      if (p.y < mainY - 4) labelDy = 8 * lzc + 2;   // branch above: inward
-      else labelDy = -(23 * lzc + 2);               // main / branch below
-      if (t.labelDyOverride != null) labelDy = t.labelDyOverride;
       const x = Math.max(13, Math.min(p.x + (t.spreadDx || 0), width - 13));
-      return {x: x, y: p.y, labelDy: labelDy,
+      // Dot-clear: a triangle sitting on a numbered stop hides
+      // the stop's circle (Bedford->Brighton line view zoomed
+      // out twice, 12 Dec 2026: orange triangles on dots 2, 6,
+      // 8, 9, 10, 12, 13/14, 16, 17 and the blue tracked one on
+      // dot 19). The dots already paint above the triangles
+      // (z-index 6 over 5/4/3), so the numbers stay legible —
+      // but the triangle's shape swallows the circle. Shift the
+      // triangle perpendicular to the line, below it (away from
+      // the main line for a branch above), just far enough that
+      // its top clears the dot's bottom. The shift is computed
+      // on every call, so it tracks the train as it moves and
+      // clears again once it leaves the dot. The label stays in
+      // its normal band: labelDy is computed from the unshifted
+      // anchor and reduced by the shift, so p.y + labelDy
+      // still lands there.
+      const triHalf = (t.isTracked ? 10 : 7.5) * lzc;
+      const dotR = 8 * lzc + 1;
+      let dotClearDy = 0;
+      for (const d of trackLineStationDots) {
+        if (!d || !d.el) continue;
+        const dx = parseFloat(d.el.style.left) || 0;
+        const dy = parseFloat(d.el.style.top) || 0;
+        if (Math.abs(x - dx) < triHalf + dotR + 1
+            && Math.abs(p.y - dy) < triHalf + dotR + 1) {
+          const dir = p.y < mainY - 4 ? -1 : 1;
+          dotClearDy = dir * (dotR + triHalf + 2);
+          break;
+        }
+      }
+      let labelDy;
+      if (t.labelDyOverride != null) {
+        labelDy = t.labelDyOverride;
+      } else {
+        labelDy = (p.y < mainY - 4 ? 8 * lzc + 2 : -(23 * lzc + 2))
+          - dotClearDy;
+      }
+      return {x: x, y: p.y + dotClearDy, labelDy: labelDy,
               labelDx: t.labelDxOverride || 0,
               angleDeg: p.angleDeg};
     };

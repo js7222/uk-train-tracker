@@ -380,7 +380,8 @@ _SERVICE_ID_TIPLOCS = {
     "LTLHMPT": "LIT", "LUTOAPY": "LTN", "MNCRPIC": "MAN",
     "PADTLL": "PAD", "PADTON": "PAD", "PHBR": "PMH",
     "PULBRO": "PUL", "SOTON": "SOU", "STANAIR": "SSD",
-    "STPANCI": "STP", "STPXBOX": "STP", "SVNOAKS": "SEV",
+    "STPANCI": "STP", "STPXBOX": "STP", "SUTTON": "SUO",
+    "SVNOAKS": "SEV", "EPSM": "EPS",
     "THBDGS": "TBD", "VICTRIC": "VIC", "VICTRIE": "VIC",
     "WATRLMN": "WAT", "WOKING": "WOK", "WORTHNG": "WRH",
 }
@@ -777,6 +778,23 @@ def live_service_details(service_id: str) -> dict:
     if entry is None:
         station_crs = _station_crs_from_service_id(service_id)
         if station_crs is None:
+            # Unknown board station (Sutton was missing from the
+            # TIPLOC table, 12 Dec 2026: /api/route for
+            # 11597504SUTTON__ failed once the 120s board cache
+            # expired, although the train had been seen minutes
+            # before). The board cannot be refetched without a
+            # CRS, so fall back to the last-known details instead
+            # of failing outright — the stash below is the same
+            # fallback used when a known board no longer lists
+            # the service.
+            known = _last_known_details(service_id)
+            if known is not None:
+                details = _details_from_raw(
+                    known["raw"], known["board_crs"],
+                    known["board_name"])
+                details["details_stale"] = True
+                details["details_as_of"] = known["as_of"]
+                return details
             raise RuntimeError(
                 "Darwin details unavailable: cannot tell which "
                 f"station board {service_id!r} belongs to")
