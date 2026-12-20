@@ -129,10 +129,19 @@ SEED_BY_NAME: dict[str, dict[str, tuple[float, float]]] = {
         "brockley": (51.4642287, -0.0376125),
         "burgess hill": (50.9536081, -0.1274304),
         "cambridge south": (52.1740325, 0.1312738),
+        # Brighton main line intermediates (Nominatim railway
+        # results, 20 Dec 2026): without Earlswood/Merstham/
+        # Coulsdon South the Gatwick -> East Croydon corridor
+        # chain detoured via the Caterham branch (Whyteleafe
+        # South/Kenley), and without Selhurst/Thornton Heath
+        # East Croydon -> Clapham Junction zigzagged via Waddon
+        # (James 13:10, 20 Dec 2026).
+        "coulsdon south": (51.3157631, -0.13799),
         "carshalton beeches": (51.3571959, -0.1693507),
         "christs hospital": (51.0508094, -0.3638616),
         "city thameslink": (51.515126, -0.103564),
         "cricklewood": (51.5586206, -0.2123304),
+        "earlswood": (51.2274825, -0.170908),
         "elstree & borehamwood": (51.6531, -0.2802),
         "emsworth": (50.8516544, -0.9385075),
         "farringdon": (51.519964, -0.104555),
@@ -151,6 +160,7 @@ SEED_BY_NAME: dict[str, dict[str, tuple[float, float]]] = {
         "knebworth": (51.8668996, -0.1880670),
         "leagrave": (51.9075061, -0.4577614),
         "letchworth garden city": (51.9803536, -0.2289056),
+        "merstham": (51.2638381, -0.1521106),
         "new cross gate": (51.4752983, -0.0404289),
         "norwood junction": (51.3971695, -0.0746988),
         "nutbourne": (50.8461502, -0.8839188),
@@ -160,10 +170,12 @@ SEED_BY_NAME: dict[str, dict[str, tuple[float, float]]] = {
         "preston park": (50.8460091, -0.1553443),
         "pulborough": (50.9575905, -0.5164713),
         "royston": (52.0531278, -0.0269459),
+        "selhurst": (51.3922136, -0.0886537),
         "southbourne": (50.8481981, -0.9071791),
         "st albans city": (51.7506024, -0.3268051),
         "sutton (london)": (51.3596769, -0.1908861),
         "sydenham": (51.4264604, -0.0531484),
+        "thornton heath": (51.3989438, -0.1005158),
         "waddon": (51.3673338, -0.1174351),
         "wallington": (51.3602348, -0.1505899),
         "warblington": (50.8530006, -0.9680413),

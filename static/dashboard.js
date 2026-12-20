@@ -5443,6 +5443,14 @@ function pickCorridorCandidates(cands, len, maxPick) {
   // penalty, so branch stations (Gorizia) lose to coastal
   // stops on the real line.
   const minT = len < 3 ? 0.05 : Math.max(0.02, 0.35 / len);
+  // NB: the 0.02deg/level importance penalty lets an imp-3
+  // branch station outscore imp-5 stations on the line
+  // (Waddon vs Norbury/Balham, East Croydon -> Clapham
+  // Junction, James 13:10 20 Dec 2026) — but shrinking it
+  // lets imp-5 Denmark Hill onto the Sydenham line and knocks
+  // out Brockley/New Cross Gate (harness-uk-sutton-2031).
+  // The endpoint-aware zigzag drop in the callers is what
+  // removes the Waddon pick; this score stays as tuned.
   const byScore = cands.slice().sort((a, b) =>
     (a.dist + (a.imp - 1) * 0.02)
     - (b.dist + (b.imp - 1) * 0.02));
@@ -5513,7 +5521,8 @@ function corridorWaypoints(country, from, to) {
   }
   // Drop any waypoint that makes the path double back (a
   // station on a neighbouring line near the chord).
-  picked = dropZigzagWaypoints(picked, w => [w.lat, w.lon]);
+  picked = dropZigzagWaypoints(picked, w => [w.lat, w.lon],
+    [from.lat, from.lon], [to.lat, to.lon]);
   if (!ferry.length) return picked;
   // Ferry ports in progress order among the other waypoints.
   const withT = ferry.map(w => ({...w,
@@ -9329,8 +9338,16 @@ function corridorChain(p, q, cands) {
       if (n.t <= nodes[u].t + 0.003 && v !== nodes.length - 1) return;
       const hop = segKm(nodes[u].pt, n.pt);
       if (hop < 1.5 || hop > 70) return;
+      // Deviation penalty in the same units as hop^2: dist is
+      // degrees, and dist*10 made a station 4km off the chord
+      // cost 0.36 against hop costs of tens — branch-line
+      // stations (Whyteleafe South, Caterham branch) were free
+      // on the Gatwick -> East Croydon leg (20 Dec 2026).
+      // (distKm^2)/4 keeps genuine coastal bends (where every
+      // candidate is far off the chord) chainable while making
+      // an off-line detour pay when on-line stations exist.
       const cost = Math.pow(hop, 2)
-        + (n.x ? n.x.dist * 10 : 0);
+        + (n.x ? Math.pow(n.x.dist * 111.32, 2) / 4 : 0);
       if (dist[u] + cost < dist[v]) {
         dist[v] = dist[u] + cost;
         prev[v] = u;
@@ -9403,14 +9420,20 @@ function corridorDetourTooLong(from, to, pts) {
 // apart after spreading 30px of arc). Drop the middle point
 // of any sharp reversal and re-check; endpoints are fixed, so
 // only interior points are candidates.
-function dropZigzagWaypoints(items, getPt) {
+function dropZigzagWaypoints(items, getPt, fromPt, toPt) {
   const out = (items || []).slice();
   let changed = true;
   while (changed) {
     changed = false;
-    for (let i = 1; i < out.length - 1; i++) {
-      const a = getPt(out[i - 1]), b = getPt(out[i]),
-        c = getPt(out[i + 1]);
+    // Endpoints count as neighbours: the first/last waypoint
+    // can zigzag against the leg's own endpoints (East Croydon
+    // -> Waddon -> Norbury turns >90deg at Waddon, James
+    // 13:10 20 Dec 2026) and the old interior-only check never
+    // saw it, because Waddon was the first pick.
+    for (let i = 0; i < out.length; i++) {
+      const a = i === 0 ? fromPt : getPt(out[i - 1]);
+      const b = getPt(out[i]);
+      const c = i === out.length - 1 ? toPt : getPt(out[i + 1]);
       if (!a || !b || !c) continue;
       const kx = Math.cos(b[0] * Math.PI / 180) * 111.32;
       const v1x = (b[1] - a[1]) * kx, v1y = (b[0] - a[0]) * 111.32;
@@ -9483,7 +9506,7 @@ function corridorHubPoints(p, q) {
   // Drop any waypoint that makes the path double back (a
   // station on a neighbouring line that happens to sit near
   // the chord). Ferry waypoints merge in below and are exempt.
-  picked = dropZigzagWaypoints(picked, x => x.pt);
+  picked = dropZigzagWaypoints(picked, x => x.pt, p, q);
   ferry.forEach(w => picked.push({pt: [w.lat, w.lon],
     t: ((w.lat - p[0]) * dLat + (w.lon - p[1]) * dLon) / len2}));
   // Drop genuine near-duplicates only (same station from two
