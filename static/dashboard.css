@@ -78,6 +78,9 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .nearby-train-icon svg{display:block;width:100%;height:100%}
 /* Leaflet divIcons: strip Leaflet's default white box. */
 .map-station-icon,.map-train-icon{background:transparent;border:none}
+/* Station hit box (34px) centres the visual dot: phone-tappable
+   without drawing a bigger circle. */
+.map-station-icon{display:flex;align-items:center;justify-content:center;cursor:pointer}
 .map-station-marker{display:block;box-sizing:border-box;width:14px;height:14px;border-radius:50%;background:#fff;border:2px solid #2563eb;cursor:pointer}
 .map-station-marker.map-station-small{width:11px;height:11px}
 .map-station-marker.line-station-passed{opacity:.42;border-color:#94a3b8;background:#f8fafc}
@@ -169,7 +172,7 @@ button.viewbtn.active{background:#2563eb;color:#fff;border-color:#2563eb;font-we
 .ferry-label-marker{background:none;border:none}
 .station-graph-label.ferry-label-visible{font-size:12px;text-align:center}
 #trackLineInner .station-graph-label.ferry-label-visible{font-size:calc(12px*var(--lzc,1));line-height:calc(15px*var(--lzc,1))}
-.lod-station-label{color:#0b2a6b;font-weight:normal}
+.lod-station-label{color:#0b2a6b;font-weight:normal;cursor:pointer}
 .jump-to{display:inline-flex;gap:4px;align-items:center;white-space:nowrap}
 .jump-to input{min-width:0}
 .replay-panel{margin:8px 0 10px;padding:8px 10px;border:1px solid #cbd5e1;border-radius:8px;background:#f8fafc}

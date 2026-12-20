@@ -1089,6 +1089,9 @@ let mapLodStepsOut = 0;  // steps out from fit zoom; tier alone
 // cannot tell zoom 5 from zoom 6 (both clamp to tier 0), so a
 // zoom step that changes only the graduated cap still re-renders.
 let mapZoomTimer = null;
+let mapGraphRenderBounds = null; // viewport the station graph
+// edges were clipped to at last render (see scheduleGraphViewportRerender)
+let mapGraphRerenderTimer = null;
 let mapUserZoomed = false; // the user has zoomed the map at least
 // once (pinch, buttons, +/-): a zoom the code itself made (fit,
 // placeholder centre) does not count. The first station-lines
@@ -1618,6 +1621,37 @@ function guardedMarkerClick(fn) {
     if (Date.now() < suppressMarkerClickUntil) return;
     fn(event);
   };
+}
+// Provider-derived names/labels reach Leaflet popups and
+// tooltips, whose string content is HTML: escape them so a
+// station name can never inject markup. Idempotent for
+// already-escaped text (label rebinds read getContent back).
+function escHtml(v) {
+  return String(v == null ? '' : v)
+    .replace(/&(?!(amp|lt|gt|quot|#39);)/g, '&amp;')
+    .replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+// A permanent station label is part of the station's tap
+// target, not decoration over it: tapping "Horsham" must select
+// Horsham (the label was interactive:false, so the tap fell
+// through to the map — James 14:26 20 Dec 2026). Interactive
+// tooltip + explicit click, deduped against the marker's own
+// click when Leaflet propagates the tooltip event to it.
+function stationSelectClick(marker, fn) {
+  let lastAt = 0;
+  const select = guardedMarkerClick(() => {
+    const now = Date.now();
+    if (now - lastAt < 600) return;
+    lastAt = now;
+    fn();
+  });
+  marker.on('click', select);
+  return select;
+}
+function bindStationLabelClick(marker, select) {
+  const tt = marker.getTooltip && marker.getTooltip();
+  if (tt && tt.options && tt.options.permanent) tt.on('click', select);
 }
 function addDotClick(el, fn) {
   let downX = null, downY = null, downScroll = 0;
@@ -6538,16 +6572,16 @@ function stationDotPassed(s) {
 }
 function stationDotTitle(s) {
   const when = expectedTime(s) || s.scheduled || '';
-  return s.name + ' — ' + (stationDotPassed(s)
+  return escHtml(s.name) + ' — ' + (stationDotPassed(s)
     ? 'already passed' : 'upcoming stop')
     + (when ? ' · ' + when : '');
 }
 function stationDotPopup(s) {
-  return '<strong>' + s.name + '</strong><br>'
+  return '<strong>' + escHtml(s.name) + '</strong><br>'
     + (stationDotPassed(s) ? 'Already passed' : 'Upcoming stop')
-    + '<br>Scheduled ' + s.scheduled
-    + ' · Expected ' + expectedTime(s)
-    + (s.platform ? '<br>Platform ' + s.platform : '');
+    + '<br>Scheduled ' + escHtml(s.scheduled)
+    + ' · Expected ' + escHtml(expectedTime(s))
+    + (s.platform ? '<br>Platform ' + escHtml(s.platform) : '');
 }
 // Numbered stops (James, 12 Dec 2026): the tracked train's own
 // stops carry their calling-order number inside the marker,
@@ -6625,7 +6659,7 @@ function flipOwnStopLabelsClearOfNumbers() {
       .find(d => d !== dir && clear(d));
     if (!next) return;
     e.marker.unbindTooltip();
-    e.marker.bindTooltip(text, {permanent: true, direction: next,
+    e.marker.bindTooltip(escHtml(text), {permanent: true, direction: next,
       className: 'lod-label lod-station-label', interactive: false});
   });
 }
@@ -6637,12 +6671,17 @@ function mapStationIcon(station, isSel, isHub, small, stopNumber, isNext) {
     + (numbered ? ' map-station-numbered' : '')
     + (numbered && isNext ? ' map-station-next' : '')
     + (isHub ? ' line-station-hub' : isSel ? ' line-station-selected' : '');
-  const size = numbered ? (small ? 17 : 21) : (small ? 11 : 14);
+  // Visual dot stays 11-21px, but the tappable icon box is
+  // phone-sized (34px, 30px numbered): an 11px target under a
+  // train triangle could not be tapped at all (Horsham in the
+  // Ifield station view, James 14:26 20 Dec 2026). CSS centres
+  // the visual dot inside the hit box.
+  const hit = numbered ? 30 : 34;
   return L.divIcon({className: 'map-station-icon',
     html: '<span class="' + cls + '" data-marker="station"'
       + (numbered ? ' data-stop-number="' + stopNumber + '"' : '')
       + '>' + (numbered ? String(stopNumber) : '') + '</span>',
-    iconSize: [size, size], iconAnchor: [size / 2, size / 2]});
+    iconSize: [hit, hit], iconAnchor: [hit / 2, hit / 2]});
 }
 // A train that has not left its origin yet is still drawn — at
 // the terminus stop, faded — never omitted (a same-route train
@@ -7295,7 +7334,7 @@ function renderStationPlaceholder() {
   const marker = L.marker(hubPt,
     {icon: mapStationIcon({name: trackSelected.name}, false, true, false),
      zIndexOffset: 600})
-    .bindTooltip(trackSelected.name, {permanent: true,
+    .bindTooltip(escHtml(trackSelected.name), {permanent: true,
       direction: 'top', className: 'lod-label lod-hub-label',
       interactive: false})
     .addTo(trackLayerGroup);
@@ -7650,11 +7689,31 @@ function placedTrainMarkerPointsPx() {
 // "+n" clusters: a cluster IS a deliberate coincidence, and
 // its position fidelity (near the hub) matters more than
 // separation from a nearby single marker.
-function separateFromPlacedMarkers(display, routePts) {
+function separateFromPlacedMarkers(display, routePts, avoidStations) {
   if (!display || !trackMap) {
     return display;
   }
   const avoid = placedTrainMarkerPointsPx();
+  if (avoidStations) {
+    // A train waiting AT a station (Bedford train at Horsham in
+    // the Ifield view) sat exactly on the station dot and ate
+    // every tap meant for it. Slide it along its line clear of
+    // station dots, like train-train separation, so dot and
+    // triangle are both tappable.
+    let size = null;
+    try { size = trackMap.getSize(); } catch (e) { /* viewless */ }
+    (trackMapStationMarkers || []).forEach(e => {
+      if (!e || !e.marker || !e.marker.getLatLng) return;
+      try {
+        const p = trackMap.latLngToContainerPoint(e.marker.getLatLng());
+        if (p && isFinite(p.x) && isFinite(p.y)
+            && (!size || (p.x > -40 && p.y > -40
+              && p.x < size.x + 40 && p.y < size.y + 40))) {
+          avoid.push(p);
+        }
+      } catch (err) { /* skip */ }
+    });
+  }
   if (!avoid.length) return display;
   let pt;
   try { pt = trackMap.latLngToContainerPoint(display); }
@@ -8119,7 +8178,8 @@ function permanentLabelBoxesPx() {
 // Borehamwood" and "London St Pancras (Intl)" matches "St
 // Pancras". Shared by trainLabelDirection and the graph loop.
 function normLabelText(s) {
-  return String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+  return String(s || '').replace(/&(amp|lt|gt|quot|#39);/g, ' ')
+    .toLowerCase().replace(/[^a-z0-9]/g, '');
 }
 // Is there already a permanent label for this station name
 // near this point (within 60px)? A graph label for a station
@@ -8521,6 +8581,29 @@ function boardServiceLabel(service) {
   }
   return service.uid || id;
 }
+// Station-graph edges are clipped to the viewport at render
+// time (far legs must not fan across the map). Zooming past
+// the top LOD tier or panning therefore left the new viewport
+// with lines clipped to the OLD one — zoom into Horsham from
+// the Ifield view and the corridor line simply was not drawn
+// there (James 14:26 20 Dec 2026; harness-uk-ifield-horsham).
+// When the viewport moves outside the bounds the graph was
+// clipped to, re-render it for the new viewport: retained
+// routes only, no refetch, no refit, pan/zoom untouched.
+function scheduleGraphViewportRerender() {
+  if (!trackMap || trackView !== 'map' || trackMode !== 'station'
+      || !stationLines || !mapGraphRenderBounds) return;
+  let bounds;
+  try { bounds = trackMap.getBounds(); } catch (e) { return; }
+  if (mapGraphRenderBounds.pad(0.04).contains(bounds)) return;
+  clearTimeout(mapGraphRerenderTimer);
+  mapGraphRerenderTimer = setTimeout(() => {
+    if (trackView === 'map' && trackMode === 'station'
+        && stationLines) {
+      renderTrackView(null, false, []);
+    }
+  }, 120);
+}
 // Create the Leaflet map once; shared by the tracked-train view
 // and the station graph. It MUST start with a view: a viewless
 // Leaflet map throws inside getCenter() (pixel origin unset), and
@@ -8621,6 +8704,7 @@ function ensureTrackMap() {
     gestureStart = null;
     scheduleOtherStationDots();
     scheduleNetworkOverlay();
+    scheduleGraphViewportRerender();
   });
   return trackMap;
 }
@@ -8984,15 +9068,18 @@ function renderOtherStationDots() {
           + '" data-imp="' + imp
           + '" style="width:' + size + 'px;height:' + size + 'px"></span>',
         iconSize: [30, 30], iconAnchor: [15, 15]}),
-      zIndexOffset: 650, keyboard: true, title: d.name})
-      .bindTooltip(d.name,
+      // Above train triangles (1000): a dot under a coincident
+      // train could not be tapped (Horsham, 20 Dec 2026).
+      zIndexOffset: 1050, keyboard: true, title: d.name})
+      .bindTooltip(escHtml(d.name),
         labelled
           ? {permanent: true, direction: dotLabelDir,
              className: 'lod-label lod-station-label',
-             interactive: false}
+             interactive: true}
           : {direction: 'top', interactive: false})
-      .on('click', guardedMarkerClick(() => openStationDot(d)))
       .addTo(otherStationLayer);
+    bindStationLabelClick(marker,
+      stationSelectClick(marker, () => openStationDot(d)));
     marker.on('mouseover', () => {
       resolveStationDot(d).then(st => prefetchStationGraph(
         d.country, stationKeyFor(d.country, st), st.name, false))
@@ -9093,7 +9180,7 @@ async function renderNetworkOverlay() {
   (r.routes || []).forEach(rt => {
     L.polyline([[rt.from.lat, rt.from.lon], [rt.to.lat, rt.to.lon]],
       {color: '#3b82f6', weight: 2, opacity: 0.45, interactive: true})
-      .bindTooltip(rt.from.name + ' \u2013 ' + rt.to.name
+      .bindTooltip(escHtml(rt.from.name) + ' \u2013 ' + escHtml(rt.to.name)
         + ' \u00b7 ' + rt.trains + ' train' + (rt.trains === 1 ? '' : 's'),
         {direction: 'top', interactive: false})
       .addTo(networkLayer);
@@ -9161,7 +9248,7 @@ async function renderNetworkOverlay() {
       const marker = L.marker(display,
         {icon: mapTrainIcon(routeLike, t.progress || 0, false),
          zIndexOffset: 900})
-        .bindTooltip(t.label + ' \u2192 ' + t.destination
+        .bindTooltip(escHtml(t.label) + ' \u2192 ' + escHtml(t.destination)
           + ' \u00b7 estimated position',
           {direction: 'top', interactive: false});
       if (t.service_id) {
@@ -9845,7 +9932,7 @@ function renderTrackMap(r, fit, others) {
         const isSel = selStation && (s.code === selStation.key || s.name === selStation.name);
         const marker = L.marker([s.lat, s.lon],
           {icon: mapStationIcon(s, !!isSel, false, true),
-           zIndexOffset: 100})
+           zIndexOffset: 1100, title: s.name})
           .bindPopup(stationDotPopup(s))
           .bindTooltip(stationDotTitle(s))
           .on('click', guardedMarkerClick(() => showStationDetails(c.route.country, s)))
@@ -9900,7 +9987,7 @@ function renderTrackMap(r, fit, others) {
       .addTo(trackLayerGroup);
     if (tier >= 4 && (i === 0 || i === r.stations.length - 1
         || forkMainIdxs.has(i) || isSel)) {
-      marker.bindTooltip(s.name, {permanent: true, direction: 'top',
+      marker.bindTooltip(escHtml(s.name), {permanent: true, direction: 'top',
         className: 'lod-label lod-station-label', interactive: false});
     }
     trackMapStationMarkers.push({marker: marker,
@@ -9969,7 +10056,7 @@ function renderTrackMap(r, fit, others) {
        // Tracked on top, then same-route (on the main line),
        // then branch trains.
        zIndexOffset: t.isTracked ? 2000 : t.kind === 'same' ? 1500 : 1000})
-      .bindTooltip(tipText,
+      .bindTooltip(escHtml(tipText),
         tier >= 3 ? trainLabelTooltipOptions(display, tipText) : {})
       .on('click', guardedMarkerClick(() => trackTrain(t.route.service_id, null,
         hintFromRoute(t.route))))
@@ -9994,7 +10081,7 @@ function renderTrackMap(r, fit, others) {
         trains[members[0]].route, trains[members[0]].route.country);
       const marker = L.marker(centre, {icon: clusterMarkerIcon(members.length),
         zIndexOffset: 1000})
-        .bindTooltip(members.length + ' trains here (' + labels
+        .bindTooltip(members.length + ' trains here (' + escHtml(labels)
           + ') — click to zoom in',
           {direction: 'top', interactive: false})
         .on('click', guardedMarkerClick(() => zoomInOnCluster(centre)))
@@ -10145,6 +10232,7 @@ function renderStationLinesMap(fit) {
   }
   let viewBounds = null;
   try { viewBounds = trackMap.getBounds(); } catch (e) { /* viewless */ }
+  mapGraphRenderBounds = viewBounds;
   const inView = p => !viewBounds
     || viewBounds.pad(0.05).contains(L.latLng(p[0], p[1]));
   // Clip a segment to the viewport (Liang-Barsky in lat/lon).
@@ -10247,7 +10335,7 @@ function renderStationLinesMap(fit) {
         ...(runFerry ? {dashArray: '2 7'} : {}),
         className: 'station-graph-edge'
           + (runFerry ? ' ferry-segment' : '')})
-        .bindTooltip(a.name + ' — ' + b.name + ' · ' + e.count
+        .bindTooltip(escHtml(a.name) + ' — ' + escHtml(b.name) + ' · ' + e.count
           + (e.count === 1 ? ' train' : ' trains'))
         .addTo(trackLayerGroup);
       if (runFerry) {
@@ -10291,11 +10379,16 @@ function renderStationLinesMap(fit) {
     if (showStations && !n.isHub && !graphNodeLodVisible(n, tier)) return;
     const marker = L.marker([n.lat, n.lon],
       {icon: mapStationIcon(n, false, n.isHub, !n.isHub),
-       zIndexOffset: n.isHub ? 600 : 100})
-      .bindPopup('<strong>' + n.name + '</strong>'
+       // Above train triangles (1000): the station dot wins
+       // the tap where a train waits at that station; the
+       // triangle is slid clear along its line (see
+       // separateFromPlacedMarkers) so it stays tappable.
+       zIndexOffset: n.isHub ? 1200 : 1100, title: n.name})
+      .bindPopup('<strong>' + escHtml(n.name) + '</strong>'
         + (n.isHub ? '<br>Routes in and out' : ''))
-      .on('click', guardedMarkerClick(() => showStationDetails(hub.country, n)))
       .addTo(trackLayerGroup);
+    marker._stationSelect = stationSelectClick(marker,
+      () => showStationDetails(hub.country, n));
     if (n.isHub || tier >= 4 || (tier >= 3 && (n.endpoint
         || n.degree !== 2))) {
       labelCandidates.push({marker: marker, node: n});
@@ -10328,7 +10421,7 @@ function renderStationLinesMap(fit) {
       // one — skip it outright rather than flipping below and
       // doubling it (Gatwick Airport, 12 Dec 2026).
       if (hasPermanentLabelNamed(node.name, node.lat, node.lon)) {
-        marker.bindTooltip(node.name,
+        marker.bindTooltip(escHtml(node.name),
           {direction: 'top', interactive: false});
         return;
       }
@@ -10342,11 +10435,14 @@ function renderStationLinesMap(fit) {
       else if (clear(bottomBox)) dir = 'bottom';
       if (dir) {
         placedStationLabelBoxes.push(dir === 'top' ? topBox : bottomBox);
-        marker.bindTooltip(node.name, {permanent: true, direction: dir,
+        marker.bindTooltip(escHtml(node.name), {permanent: true, direction: dir,
           className: 'lod-label lod-station-label'
-            + (node.isHub ? ' lod-hub-label' : ''), interactive: false});
+            + (node.isHub ? ' lod-hub-label' : ''), interactive: true});
+        if (marker._stationSelect) {
+          bindStationLabelClick(marker, marker._stationSelect);
+        }
       } else {
-        marker.bindTooltip(node.name,
+        marker.bindTooltip(escHtml(node.name),
           {direction: 'top', interactive: false});
       }
     });
@@ -10379,12 +10475,12 @@ function renderStationLinesMap(fit) {
       display = routePts
         ? clearOfHubLabelOnLine(display, routePts)
         : clearOfHubLabel(display);
-      display = separateFromPlacedMarkers(display, routePts);
+      display = separateFromPlacedMarkers(display, routePts, true);
       const tipText = mapTrainTooltipText(t, tier);
       const marker = L.marker(display,
         {icon: mapTrainIcon(t.route, pos.progress, false),
          zIndexOffset: 1000})
-        .bindTooltip(tipText,
+        .bindTooltip(escHtml(tipText),
           tier >= 3 ? trainLabelTooltipOptions(display, tipText) : {})
         .on('click', guardedMarkerClick(() => trackTrain(t.route.service_id, null,
         hintFromRoute(t.route))))
@@ -10418,7 +10514,7 @@ function renderStationLinesMap(fit) {
         const labels = members.map(i => trains[i].label).join(', ');
         const marker = L.marker(centre,
           {icon: clusterMarkerIcon(members.length), zIndexOffset: 1000})
-          .bindTooltip(members.length + ' trains here (' + labels
+          .bindTooltip(members.length + ' trains here (' + escHtml(labels)
             + ') — click to zoom in',
             {direction: 'top', interactive: false})
           .on('click', guardedMarkerClick(() => zoomInOnCluster(centre)))
